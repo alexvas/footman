@@ -543,23 +543,23 @@ Every stage evidence artifact is a self-contained summary of checked revision/lo
 Objective: two real participants sharing one namespace cannot overlap on one case-owned name; the waiting peer enters after release. Scope: valid name/deadline, ordinary exclusion/handoff and the full mandatory lifecycle fault matrix for every new tracer acquisition/cleanup branch. Exclude live fixed base, UID policy, dist and additional mutex semantics. No earlier phase dependency. The approved B1 contract and B6 command prerequisites apply.
 
 ### RED
-- [ ] 1.1 Record the approved B1 tracer contract → phase record applies the agreed context value, argument/result types, errors, side effects and sole release authority before test authoring; any deviation requires explicit approval to reopen the contract.
-- [ ] 1.2 Add only necessary callable scaffolding without new behavior → import/compile/call succeeds and absence of exclusion is explicitly documented or unimplemented; no working pool behavior is replaced.
-- [ ] 1.3 Create one real-process exclusion/handoff test → registered node uses direct mutex calls, case-owned name, independent ready/acquired/released observations and bounded timeouts; no inherited fd, internal mock or self-derived expected result.
-- [ ] 1.4 Create tracer acquisition/cleanup controls → test_named_mutex_tracer_cleanup_authority covers operation-plus-close, sole-close, interruption, repeat and independent release/handoff through existing AdmissionSystem/DescriptorOps seams; new acquisitions may not defer their first lifecycle coverage to P3. Freeze failure authority and once-only cleanup criteria with the tracer.
-- [ ] 1.5 Record the focused RED execution → exact registered command, complete output, actual nonzero status and explanation demonstrate missing exclusion rather than setup failure; freeze contract and criterion.
+- [x] 1.1 Record the approved B1 tracer contract → phase record applies the agreed context value, argument/result types, errors, side effects and sole release authority before test authoring; any deviation requires explicit approval to reopen the contract.
+- [x] 1.2 Add only necessary callable scaffolding without new behavior → import/compile/call succeeds and absence of exclusion is explicitly documented or unimplemented; no working pool behavior is replaced.
+- [x] 1.3 Create one real-process exclusion/handoff test → registered node uses direct mutex calls, case-owned name, independent ready/acquired/released observations and bounded timeouts; no inherited fd, internal mock or self-derived expected result.
+- [x] 1.4 Create tracer acquisition/cleanup controls → test_named_mutex_tracer_cleanup_authority covers operation-plus-close, sole-close, interruption, repeat and independent release/handoff through existing AdmissionSystem/DescriptorOps seams; new acquisitions may not defer their first lifecycle coverage to P3. Freeze failure authority and once-only cleanup criteria with the tracer.
+- [x] 1.5 Record the focused RED execution → exact registered command, complete output, actual nonzero status and explanation demonstrate missing exclusion rather than setup failure; freeze contract and criterion.
 
 
 ### GREEN
-- [ ] 1.6 Implement the minimum general same-name exclusion/handoff behavior → tracer passes for independently selected valid names using the existing Admission namespace/system, independent files and no CPU-slot acquisition; explain why no example is special-cased.
-- [ ] 1.7 Document direct API usage and unchanged pool compatibility → current-slice guide names exact invocation/ownership and focused plus existing Admission regression commands pass under the frozen contract.
+- [x] 1.6 Implement the minimum general same-name exclusion/handoff behavior → tracer passes for independently selected valid names using the existing Admission namespace/system, independent files and no CPU-slot acquisition; explain why no example is special-cased.
+- [x] 1.7 Document direct API usage and unchanged pool compatibility → current-slice guide names exact invocation/ownership and focused plus existing Admission regression commands pass under the frozen contract.
 
 
 ### INTROSPECT
-- [ ] 1.8 Review and resolve tracer findings → disposition record covers boundary compliance, real-process oracle, sole ownership, ordinary cleanup and no parallel lock abstraction; any internal edit is followed by the focused check.
+- [x] 1.8 Review and resolve tracer findings → disposition record covers boundary compliance, real-process oracle, sole ownership, ordinary cleanup and no parallel lock abstraction; any internal edit is followed by the focused check.
 
 ### VALIDATE
-- [ ] 1.9 Execute C(P1) after B6 resolution → final candidate evidence contains all mandated commands/statuses and settled cleanup, with required checks passing; no later-slice tests exist yet.
+- [x] 1.9 Execute C(P1) after B6 resolution → final candidate evidence contains all mandated commands/statuses and settled cleanup, with required checks passing; no later-slice tests exist yet.
 
 Completion: P1 RED/GREEN/INTROSPECT/VALIDATE gates pass; deliver approved API record, tracer node/command, implementation/docs and final candidate evidence.
 

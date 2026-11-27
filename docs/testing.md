@@ -2163,6 +2163,32 @@ observation failure plus close failure remains a failure, and a sole-close error
 cannot become fallback. Interruptions, unexpected errors and unclassified I/O
 failures propagate rather than silently lowering capacity.
 
+Use the named mutex directly, with a caller-supplied absolute monotonic deadline:
+
+```python
+with admission.mutex("case_owned_name", deadline=time.monotonic() + 5):
+    run_protected_work()
+```
+
+Entry yields `None`. The single-use context owns and releases its lock through
+foundation descriptor owners. The lock file remains in the shared Admission
+namespace after exit. A named mutex neither acquires a CPU slot nor changes the
+existing `admission.shared_pool.acquire(deadline=...)` behavior.
+
+Run the focused full-source orchestration integration independently of the
+build-input-only smoke:
+
+```sh
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_delivered_orchestrator_integrates_real_build_loader_and_complete_suites -n 1 --dist worksteal --tb=short -q
+```
+
+Run the focused named-mutex exclusion/handoff tracer and its lifecycle controls independently:
+
+```sh
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_excludes_peer_until_release -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_tracer_cleanup_authority -n 1 --dist worksteal --tb=short -q
+```
+
 P11 registers `tests.admission_plugin` once through repository `pytest_plugins`.
 Its session-scoped `admission` fixture returns frozen, resource-free
 `SessionAdmission(shared_pool=AdmissionPool(...))` from `tests.admission_support`.

@@ -31,8 +31,94 @@ from tests.admission_support import (
     CapacityObservationUnavailable,
     PosixAdmissionSystem,
     PosixCapacitySystem,
+    SessionAdmission,
     resolve_admission_capacity,
 )
+
+MUTEX_TRACER_CHILD = """
+import sys
+import time
+from pathlib import Path
+
+from tests.admission_support import AdmissionPool, PosixAdmissionSystem, SessionAdmission
+
+class ObservedSystem(PosixAdmissionSystem):
+    def try_lock_exclusive(self, fd):
+        acquired = super().try_lock_exclusive(fd)
+        if acquired:
+            print('acquired', flush=True)
+        else:
+            print('busy', flush=True)
+            if input() != 'released':
+                raise RuntimeError('missing parent release acknowledgement')
+        return acquired
+
+namespace, name = sys.argv[1:]
+admission = SessionAdmission(shared_pool=AdmissionPool(
+    directory=Path(namespace), capacity=1, system=ObservedSystem(),
+))
+print('ready', flush=True)
+with admission.mutex(name, deadline=time.monotonic() + 10):
+    print('entered', flush=True)
+print('released', flush=True)
+"""
+
+
+def test_named_mutex_excludes_peer_until_release(tmp_path):
+    namespace = tmp_path / "admission"
+    namespace.mkdir()
+    name = "tracer_handoff"
+    admission = SessionAdmission(
+        shared_pool=AdmissionPool(directory=namespace, capacity=1)
+    )
+    events = []
+    partial = bytearray()
+    argv = [sys.executable, "-u", "-c", MUTEX_TRACER_CHILD, str(namespace), name]
+    with ExitStack() as holder:
+        assert (
+            holder.enter_context(admission.mutex(name, deadline=time.monotonic() + 10))
+            is None
+        )
+        with OwnedProcess.launch(
+            argv,
+            stdin_mode="pipe",
+            deadline_seconds=10,
+            grace_seconds=2,
+            popen_kwargs={
+                "cwd": str(Path(__file__).resolve().parents[1]),
+                "env": mcp_wheel_support.clean_environment(),
+            },
+        ) as child:
+
+            def observe(stream, payload):
+                if stream is not ProcessStream.STDOUT:
+                    return
+                partial.extend(payload)
+                while b"\n" in partial:
+                    line, _, rest = partial.partition(b"\n")
+                    partial[:] = rest
+                    event = line.decode()
+                    events.append(event)
+                    if event == "busy":
+                        holder.close()
+                        events.append("parent released")
+                        child.write_stdin(b"released\n", timeout_seconds=1)
+
+            result = child.stream(observe)
+        assert child.wait_cleanup(0).complete
+        assert not result.lifecycle.failures
+        assert result.returncode == 0 and not result.timed_out, result.stderr.decode(
+            "utf-8", "replace"
+        )
+        assert not partial
+        assert events == [
+            "ready",
+            "busy",
+            "parent released",
+            "acquired",
+            "entered",
+            "released",
+        ]
 
 
 class RecordingDescriptors(PosixDescriptorOps):
@@ -177,6 +263,72 @@ def test_pool_admits_and_releases(tmp_path, case):
         assert_released(ops)
         return
 
+    assert_acquisition_cleanup(case, ops, pool.acquire)
+
+
+@pytest.mark.parametrize("case", [*CASES[1:], "namespace-child-open:operation-close"])
+def test_named_mutex_tracer_cleanup_authority(tmp_path, case):
+    if case == "namespace-child-open:operation-close":
+        assert_mutex_namespace_open_cleanup(tmp_path)
+        return
+    ops = RecordingDescriptors(tmp_path)
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(
+            directory=tmp_path, capacity=1, system=RecordingSystem(descriptors=ops)
+        )
+    )
+
+    def acquire(*, deadline):
+        return provider.mutex("tracer_cleanup", deadline=deadline)
+
+    assert_acquisition_cleanup(case, ops, acquire, wrapped_open_error=False)
+
+
+def assert_mutex_namespace_open_cleanup(parent):
+    parent_info = parent.stat()
+    open_error = OSError(errno.EIO, "namespace component open failed")
+    close_error = OSError(errno.EIO, "namespace parent close failed")
+    namespace = parent / "mutex-namespace"
+    namespace.mkdir()
+
+    class FailingChildOpen(RecordingDescriptors):
+        def openat(self, directory_fd, name, flags, mode=0):
+            if directory_fd is not None and name == namespace.name:
+                info = os.fstat(directory_fd)
+                assert (info.st_dev, info.st_ino) == (
+                    parent_info.st_dev,
+                    parent_info.st_ino,
+                )
+                assert self.live[directory_fd][2] == "namespace"
+                raise open_error
+            return super().openat(directory_fd, name, flags, mode)
+
+    ops = FailingChildOpen(parent)
+    ops.parent_release = close_error
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(
+            directory=namespace, capacity=1, system=RecordingSystem(descriptors=ops)
+        )
+    )
+    context = provider.mutex("tracer_cleanup", deadline=time.monotonic() + 5)
+    with pytest.raises(OSError) as caught:
+        with context:
+            pytest.fail("mutex body ran after namespace open failure")
+    assert caught.value is open_error
+    assert any(
+        error is close_error
+        for error in getattr(caught.value, "_transaction_secondary", ())
+    )
+    assert_released(ops)
+    assert ops.events.count(("close", "namespace")) == 1
+    assert not ops.slot_names
+    before = list(ops.closed)
+    context.__exit__(None, None, None)
+    context.__exit__(None, None, None)
+    assert ops.closed == before
+
+
+def assert_acquisition_cleanup(case, ops, acquire, *, wrapped_open_error=True):
     point, fault = case.split(":")
     primary = (
         KeyboardInterrupt("admission interrupted")
@@ -192,13 +344,13 @@ def test_pool_admits_and_releases(tmp_path, case):
     if point != "open":
         ops.release = None if point == "directory" else release
         ops.parent_release = parent_release
-    context = pool.acquire(deadline=time.monotonic() + 5)
+    context = acquire(deadline=time.monotonic() + 5)
     with pytest.raises(BaseException) as caught:
         with context:
             ops.events.append(("entered", "body"))
             if primary is not None:
                 raise primary
-    if point == "open" and isinstance(primary, OSError):
+    if point == "open" and isinstance(primary, OSError) and wrapped_open_error:
         assert isinstance(caught.value, DescriptorError)
         assert caught.value.cause is primary
     else:
@@ -222,8 +374,10 @@ def test_pool_admits_and_releases(tmp_path, case):
     assert ops.closed == before
     # Public fresh acquisition proves failed cleanup did not retain the lock.
     ops.point = ops.primary = ops.release = ops.parent_release = None
-    with pool.acquire(deadline=time.monotonic() + 5):
-        pass
+    ops.events.clear()
+    with acquire(deadline=time.monotonic() + 5):
+        assert ("acquired", "slot") in ops.events
+    assert_released(ops)
     assert_released(ops)
 
 

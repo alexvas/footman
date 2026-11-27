@@ -12,14 +12,16 @@ import re
 import stat
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
+from types import TracebackType
 from typing import Protocol
 
-from footman.filesystem.cleanup import CleanupFailures
+from footman.filesystem.cleanup import CleanupFailures, carry_secondary_diagnostics
 from footman.filesystem.descriptors import (
+    DescriptorError,
     DirectoryDescriptor,
     OwnedDescriptor,
     UnsafeDescriptorError,
@@ -77,6 +79,13 @@ class AdmissionPool:
     @contextmanager
     def acquire(self, *, deadline: int | float) -> Iterator[None]:
         """Acquire one slot within the caller's absolute monotonic deadline."""
+        with self._acquire_lock(deadline=deadline, mutex_name=None):
+            yield None
+
+    @contextmanager
+    def _acquire_lock(
+        self, *, deadline: int | float, mutex_name: str | None
+    ) -> Iterator[None]:
         if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
             raise TypeError("admission deadline must be numeric, not boolean")
         # Integers are finite without converting arbitrarily large values to float.
@@ -84,14 +93,27 @@ class AdmissionPool:
             raise ValueError("admission deadline must be finite")
         system = self.system if self.system is not None else PosixAdmissionSystem()
         ops = system.descriptors
-        label = "session admission slot"
+        label = "session admission slot" if mutex_name is None else "session mutex"
         flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-        with DirectoryDescriptor.open_secure_path(ops, self.directory) as directory:
+        try:
+            directory = DirectoryDescriptor.open_secure_path(ops, self.directory)
+        except UnsafeDescriptorError:
+            raise
+        except DescriptorError as error:
+            if mutex_name is not None and isinstance(error.cause, OSError):
+                carry_secondary_diagnostics(error.cause, error)
+                raise error.cause from None
+            raise
+        with directory:
             while True:
-                for index in range(self.capacity):
+                for index in range(self.capacity if mutex_name is None else 1):
                     if system.monotonic() >= deadline:
                         raise TimeoutError("admission deadline exhausted")
-                    name = f"admission-slot-{index}.lock"
+                    name = (
+                        f"admission-slot-{index}.lock"
+                        if mutex_name is None
+                        else f"admission-mutex-{mutex_name}.lock"
+                    )
                     try:
                         fd = ops.openat(directory.fd, name, flags, 0o600)
                     except OSError as error:
@@ -143,6 +165,45 @@ class SessionAdmission:
     """Resource-free, immutable session provider with one stable pool description."""
 
     shared_pool: AdmissionPool
+
+    def mutex(
+        self, name: str, *, deadline: int | float
+    ) -> AbstractContextManager[None]:
+        """Acquire a named lock in the Admission namespace without a CPU slot."""
+        return _NamedMutex(self.shared_pool, name, deadline)
+
+
+class _NamedMutex(AbstractContextManager[None]):
+    def __init__(self, pool: AdmissionPool, name: str, deadline: int | float) -> None:
+        self._pool = pool
+        self._name = name
+        self._deadline = deadline
+        self._used = False
+        self._active: AbstractContextManager[None] | None = None
+
+    def __enter__(self) -> None:
+        if self._used:
+            raise RuntimeError("admission mutex context is single-use")
+        self._used = True
+        if not isinstance(self._name, str):
+            raise TypeError("admission mutex name must be a string")
+        if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", self._name) is None:
+            raise ValueError("invalid admission mutex name")
+        active = self._pool._acquire_lock(
+            deadline=self._deadline, mutex_name=self._name
+        )
+        active.__enter__()
+        self._active = active
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        active, self._active = self._active, None
+        if active is not None:
+            active.__exit__(exc_type, exc, traceback)
 
 
 class CapacityObservationUnavailable(Exception):

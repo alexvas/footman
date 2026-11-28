@@ -132,7 +132,7 @@ def build(tool, manifest, wrapper):
             require(
                 observed == path, "build output disagrees with predicted destination"
             )
-            selected[path] = hashlib.sha256(tool.read(path)).hexdigest()
+            selected[path] = hashlib.sha256(tool._read_bound_evidence(path)).hexdigest()
         binding = {
             "schema_version": 1,
             "environment": {"python": sys.version, "os": platform.platform()},

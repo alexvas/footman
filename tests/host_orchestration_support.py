@@ -18,6 +18,7 @@ from pathlib import Path
 
 from footman.filesystem.cleanup import CleanupFailures, attach_secondary
 from footman.filesystem.descriptors import DirectoryDescriptor
+from footman.filesystem.operations import DescriptorOps, PosixDescriptorOps
 from tests import host_acceptance_contract_support as h
 from tests import host_expectation_support as expectations
 from tests import mcp_attribution_support as attribution
@@ -201,14 +202,19 @@ def require_direct_success(value):
     h.check(value["status"] == 0, f"direct executable failed: {value['stderr']!r}")
 
 
-def prepare_default_results_base(base, *, on_created=None):
+def prepare_default_results_base(
+    base, *, on_created=None, ops: DescriptorOps | None = None
+):
     """Hand the verified identity to the caller before local releases."""
-    with DirectoryDescriptor.open_secure_path(p.OPS, base.parent) as parent:
+    selected = PosixDescriptorOps() if ops is None else ops
+    with DirectoryDescriptor.open_secure_path(
+        selected, base.parent, require_owner=False
+    ) as parent:
         try:
             parent.stat_child(base.name)
         except FileNotFoundError:
             with parent.create_directory(base.name, mode=0o700) as created_base:
-                info = os.fstat(created_base.fd)
+                info = selected.fstat(created_base.fd)
                 identity = (info.st_dev, info.st_ino)
                 if on_created is not None:
                     on_created(identity)

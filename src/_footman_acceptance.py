@@ -21,7 +21,7 @@ from pathlib import Path
 import footman
 from footman.filesystem.cleanup import CleanupFailures
 from footman.filesystem.descriptors import DirectoryDescriptor, OwnedDescriptor
-from footman.filesystem.operations import PosixDescriptorOps
+from footman.filesystem.operations import DescriptorOps, PosixDescriptorOps
 from footman.process import OwnedProcess, ProcessStream, StreamOutcome
 
 SOURCE_ROOTS = (
@@ -115,35 +115,65 @@ def checked_root(implementation, wrapper):
     return root
 
 
-class Tooling:
+class AcceptanceInputs:
+    """Resource-free acceptance input boundary."""
+
+    def __init__(self, root: str | Path, *, ops: DescriptorOps | None = None):
+        self.root = Path(root)
+        self.ops = PosixDescriptorOps() if ops is None else ops
+
+    def read_child(self, parent: DirectoryDescriptor, name: str) -> bytes:
+        name = parent.child_basename(name)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        label = "acceptance attribution input"
+        fd = self.ops.openat(parent.fd, name, flags)
+        with OwnedDescriptor(self.ops, fd, label=label) as owner:
+            require(
+                stat.S_ISREG(self.ops.fstat(owner.fd).st_mode), "input must be regular"
+            )
+            chunks = []
+            while chunk := self.ops.read(owner.fd, 65536):
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+    def _read_path(self, path: Path, *, shared: bool) -> bytes:
+        with DirectoryDescriptor.open_secure_path(
+            self.ops, path.parent, require_owner=not shared
+        ) as parent:
+            return self.read_child(parent, path.name)
+
+    def read(self, path: str | Path) -> bytes:
+        path = Path(path)
+        return self._read_path(path, shared=_checkout_input(self.root, path))
+
+    def predict(self) -> tuple[Path, Path]:
+        return _predict(self)
+
+    def dist_inventory(self) -> list[dict[str, object]]:
+        return _dist_inventory(self)
+
+
+class Tooling(AcceptanceInputs):
     """One invocation's owners, original deadline and externally retained files."""
 
-    def __init__(self, root, *, timeout_seconds=120):
-        self.root = Path(root)
-        self.ops = PosixDescriptorOps()
+    def __init__(self, root, *, timeout_seconds=120, ops: DescriptorOps | None = None):
+        super().__init__(root, ops=ops)
         self.deadline = time.monotonic() + timeout_seconds
         self.commands = []
         self.owners = []
 
-    def read_child(self, parent, name):
-        name = parent.child_basename(name)
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        label = "acceptance attribution input"
-        fd = os.open(name, flags, dir_fd=parent.fd)
-        with OwnedDescriptor(self.ops, fd, label=label) as owner:
-            require(stat.S_ISREG(os.fstat(owner.fd).st_mode), "input must be regular")
-            chunks = []
-            while chunk := os.read(owner.fd, 65536):
-                chunks.append(chunk)
-            return b"".join(chunks)
-
-    def read(self, path):
-        path = Path(path)
-        with DirectoryDescriptor.open_secure_path(self.ops, path.parent) as parent:
-            return self.read_child(parent, path.name)
-
     def load(self, path):
         return json.loads(self.read(path), object_pairs_hook=unique)
+
+    def _read_bound_evidence(self, path):
+        path = Path(path)
+        require(
+            path.is_absolute() and ".." not in path.parts, "invalid bound evidence path"
+        )
+        return self._read_path(path, shared=True)
+
+    def _load_bound_evidence(self, path):
+        return json.loads(self._read_bound_evidence(path), object_pairs_hook=unique)
 
     def write(self, path, data):
         path = Path(path)
@@ -151,15 +181,15 @@ class Tooling:
             name = parent.child_basename(path.name)
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             label = "acceptance attribution evidence"
-            fd = os.open(name, flags, 0o600, dir_fd=parent.fd)
+            fd = self.ops.openat(parent.fd, name, flags, 0o600)
             with OwnedDescriptor(self.ops, fd, label=label) as owner:
                 remaining = memoryview(data)
                 while remaining:
-                    count = os.write(owner.fd, remaining)
+                    count = self.ops.write(owner.fd, remaining)
                     require(count > 0, "evidence write made no progress")
                     remaining = remaining[count:]
-                os.fsync(owner.fd)
-            os.fsync(parent.fd)
+                self.ops.fsync(owner.fd)
+            self.ops.fsync(parent.fd)
         require(self.read(path) == data, "evidence readback mismatch")
 
     def external(self, path):
@@ -175,6 +205,7 @@ class Tooling:
 
     def inventory(self, roots):
         records = []
+        shared = _shared_root(self.root) and roots in (SOURCE_ROOTS, BUILD_ROOTS)
         excluded = (
             {"__pycache__", ".pytest_cache", ".ruff_cache"}
             if roots == BUILD_ROOTS
@@ -187,7 +218,7 @@ class Tooling:
             if stat.S_ISLNK(info.st_mode):
                 records.append(
                     value
-                    | {"kind": "link", "target": os.readlink(name, dir_fd=parent.fd)}
+                    | {"kind": "link", "target": self.ops.readlinkat(parent.fd, name)}
                 )
             elif stat.S_ISREG(info.st_mode):
                 records.append(
@@ -201,14 +232,16 @@ class Tooling:
                 )
             elif stat.S_ISDIR(info.st_mode):
                 records.append(value | {"kind": "directory"})
-                with parent.open_directory(name) as child:
+                with parent.open_directory(name, require_owner=not shared) as child:
                     for nested in sorted(child.list_names()):
                         if nested not in excluded:
                             visit(child, nested, relative + "/" + nested)
             else:
                 raise ValueError("unsupported identity node: " + relative)
 
-        with DirectoryDescriptor.open_secure_path(self.ops, self.root) as directory:
+        with DirectoryDescriptor.open_secure_path(
+            self.ops, self.root, require_owner=not shared
+        ) as directory:
             for entry in roots:
                 name = entry.rstrip("/")
                 info = directory.stat_child(name)
@@ -306,82 +339,6 @@ class Tooling:
         require(record["status"] == 0, "Git local-change observation failed")
         return bool(record["stdout"])
 
-    def predict(self):
-        profile = tomllib.loads(self.read(self.root / "pyproject.toml").decode())
-        project = profile["project"]
-        require(
-            profile["build-system"]
-            == {"requires": ["hatchling==1.27.0"], "build-backend": "hatchling.build"},
-            "unsupported build backend",
-        )
-        require(
-            project["name"] == "footman"
-            and re.fullmatch(
-                r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
-                project["version"],
-            )
-            and project.get("readme") == "README.md"
-            and not project.get("dynamic"),
-            "unsupported static project profile",
-        )
-        require(
-            profile.get("tool", {}).get("hatch")
-            == {"build": {"targets": {"wheel": {"packages": ["src/footman"]}}}},
-            "unsupported hatch output profile",
-        )
-        require(
-            not any(
-                key.startswith("HATCH_")
-                or (key.startswith("UV_") and key not in BUILD_ENV_ALLOWLIST)
-                for key in os.environ
-            ),
-            "unsupported ambient build settings",
-        )
-        config_home = Path(
-            os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-        )
-        configs = [
-            config_home / "uv/uv.toml",
-            Path("/etc/uv/uv.toml"),
-            self.root / "uv.toml",
-        ]
-        configs.extend(
-            Path(part) / "uv/uv.toml"
-            for part in os.environ.get("XDG_CONFIG_DIRS", "").split(os.pathsep)
-            if part
-        )
-        require(
-            all(path.is_absolute() and not os.path.lexists(path) for path in configs)
-            and "uv" not in profile.get("tool", {}),
-            "unsupported discovered uv configuration",
-        )
-        version = project["version"]
-        return (
-            self.root / "dist" / f"footman-{version}.tar.gz",
-            self.root / "dist" / f"footman-{version}-py3-none-any.whl",
-        )
-
-    def dist_inventory(self):
-        with DirectoryDescriptor.open_secure_path(self.ops, self.root) as directory:
-            if "dist" not in directory.list_names():
-                return []
-            with directory.open_directory("dist") as dist:
-                result = []
-                for name in sorted(dist.list_names()):
-                    info = dist.stat_child(name)
-                    record = {
-                        "path": str(self.root / "dist" / name),
-                        "kind": stat.S_IFMT(info.st_mode),
-                    }
-                    if stat.S_ISREG(info.st_mode):
-                        record["sha256"] = hashlib.sha256(
-                            self.read_child(dist, name)
-                        ).hexdigest()
-                    elif stat.S_ISLNK(info.st_mode):
-                        record["target"] = os.readlink(name, dir_fd=dist.fd)
-                    result.append(record)
-                return result
-
     def command_evidence(self, record, directory, prefix):
         """Describe intended evidence paths without asserting successful writes."""
         result = {
@@ -408,6 +365,100 @@ class Tooling:
         if selected is not None:
             raise selected
         return result
+
+
+def _shared_root(root: Path) -> bool:
+    return root.is_absolute() and ".." not in root.parts
+
+
+def _checkout_input(root: Path, path: Path) -> bool:
+    if not _shared_root(root) or not path.is_relative_to(root):
+        return False
+    parts = path.relative_to(root).parts
+    if not parts or ".." in parts:
+        return False
+    if len(parts) == 1:
+        return parts[0] in {"pyproject.toml", "uv.lock", "README.md"}
+    return parts[0] in {"scripts", "src", "tests", "host_tests"}
+
+
+def _predict(self: AcceptanceInputs) -> tuple[Path, Path]:
+    profile = tomllib.loads(self.read(self.root / "pyproject.toml").decode())
+    project = profile["project"]
+    require(
+        profile["build-system"]
+        == {"requires": ["hatchling==1.27.0"], "build-backend": "hatchling.build"},
+        "unsupported build backend",
+    )
+    require(
+        project["name"] == "footman"
+        and re.fullmatch(
+            r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
+            project["version"],
+        )
+        and project.get("readme") == "README.md"
+        and not project.get("dynamic"),
+        "unsupported static project profile",
+    )
+    require(
+        profile.get("tool", {}).get("hatch")
+        == {"build": {"targets": {"wheel": {"packages": ["src/footman"]}}}},
+        "unsupported hatch output profile",
+    )
+    require(
+        not any(
+            key.startswith("HATCH_")
+            or (key.startswith("UV_") and key not in BUILD_ENV_ALLOWLIST)
+            for key in os.environ
+        ),
+        "unsupported ambient build settings",
+    )
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    configs = [
+        config_home / "uv/uv.toml",
+        Path("/etc/uv/uv.toml"),
+        self.root / "uv.toml",
+    ]
+    configs.extend(
+        Path(part) / "uv/uv.toml"
+        for part in os.environ.get("XDG_CONFIG_DIRS", "").split(os.pathsep)
+        if part
+    )
+    require(
+        all(path.is_absolute() and not os.path.lexists(path) for path in configs)
+        and "uv" not in profile.get("tool", {}),
+        "unsupported discovered uv configuration",
+    )
+    version = project["version"]
+    return (
+        self.root / "dist" / f"footman-{version}.tar.gz",
+        self.root / "dist" / f"footman-{version}-py3-none-any.whl",
+    )
+
+
+def _dist_inventory(self: AcceptanceInputs) -> list[dict[str, object]]:
+    require_owner = not _shared_root(self.root)
+    with DirectoryDescriptor.open_secure_path(
+        self.ops, self.root, require_owner=require_owner
+    ) as directory:
+        if "dist" not in directory.list_names():
+            return []
+        with directory.open_directory("dist", require_owner=require_owner) as dist:
+            result = []
+            for name in sorted(dist.list_names()):
+                info = dist.stat_child(name)
+                record: dict[str, object] = {
+                    "path": str(self.root / "dist" / name),
+                    "kind": stat.S_IFMT(info.st_mode),
+                }
+                if stat.S_ISREG(info.st_mode):
+                    record["sha256"] = hashlib.sha256(
+                        self.read_child(dist, name)
+                    ).hexdigest()
+                elif stat.S_ISLNK(info.st_mode):
+                    record["target"] = self.ops.readlinkat(dist.fd, name)
+                result.append(record)
+            return result
 
 
 def validate_identity(value, roots):
@@ -442,6 +493,7 @@ def compare_binding(tool, manifest, wheel):
     require(manifest.get("revision") == tool.revision(), "stale repository revision")
     require(str(wheel) == manifest.get("wheel_path"), "build wheel path mismatch")
     require(
-        hashlib.sha256(tool.read(wheel)).hexdigest() == manifest.get("wheel_sha256"),
+        hashlib.sha256(tool._read_bound_evidence(wheel)).hexdigest()
+        == manifest.get("wheel_sha256"),
         "wheel_sha256/build digest mismatch",
     )

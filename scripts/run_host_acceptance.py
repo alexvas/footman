@@ -232,11 +232,11 @@ class _Workspace:
             name = parent.child_basename(path.name)
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             label = "host workspace input"
-            fd = os.open(name, flags, dir_fd=parent.fd)
+            fd = self.ops.openat(parent.fd, name, flags)
             with OwnedDescriptor(self.ops, fd, label=label) as owner:
-                _require(stat.S_ISREG(os.fstat(owner.fd).st_mode), "unsafe input")
+                _require(stat.S_ISREG(self.ops.fstat(owner.fd).st_mode), "unsafe input")
                 data = bytearray()
-                while chunk := os.read(owner.fd, 65536):
+                while chunk := self.ops.read(owner.fd, 65536):
                     data.extend(chunk)
                 return bytes(data)
 
@@ -245,15 +245,15 @@ class _Workspace:
             name = parent.child_basename(path.name)
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             label = "host workspace exclusive output"
-            fd = os.open(name, flags, 0o600, dir_fd=parent.fd)
+            fd = self.ops.openat(parent.fd, name, flags, 0o600)
             with OwnedDescriptor(self.ops, fd, label=label) as owner:
                 remaining = memoryview(data)
                 while remaining:
-                    count = os.write(owner.fd, remaining)
+                    count = self.ops.write(owner.fd, remaining)
                     _require(count > 0, "workspace write made no progress")
                     remaining = remaining[count:]
-                os.fsync(owner.fd)
-            os.fsync(parent.fd)
+                self.ops.fsync(owner.fd)
+            self.ops.fsync(parent.fd)
 
     def _generate(self, path, data):
         record = {
@@ -878,7 +878,7 @@ def _execute_prepared_host_leg(leg):
             _require(
                 shutil.which(name) is not None, "missing host prerequisite: " + name
             )
-        manifest = tool.load(leg.source_identity)
+        manifest = tool._load_bound_evidence(leg.source_identity)
         compare_binding(tool, manifest, wheel)
         report.update(
             source_identity=manifest["source_identity"],
@@ -887,7 +887,7 @@ def _execute_prepared_host_leg(leg):
             wheel_sha256=manifest["wheel_sha256"],
         )
         # Archive preflight must still precede all install acquisition.
-        _archive_modules(tool.read(wheel))
+        _archive_modules(tool._read_bound_evidence(wheel))
         for argv in (["git", "--version"], ["docker", "--version"]):
             record = tool.command(argv)
             _require(record["status"] == 0, "host prerequisite failed: " + repr(record))

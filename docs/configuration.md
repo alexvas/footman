@@ -161,6 +161,10 @@ does not imply all non-root commands fail. Footman infers no chown/chmod, provis
 no UID/GID, imposes no root-only execution restriction and propagates access
 errors through the relevant operation's status. Exec uses closed stdin, no TTY,
 exact configured user/argv and normalized copied-snapshot-relative cwd.
+Observed UID/GID and mode describe access conditions; they do not substitute for
+configuration or content identity. The acceptance-only shared-directory read
+roles do not change runtime ownership checks. Simulated foreign metadata and
+Docker-free runs do not establish actual cross-UID access.
 
 ### Sensitive evidence
 

@@ -1,0 +1,75 @@
+# P6 — acceptance inputs and descriptor-effect wiring
+
+## 6.1 — Boundary contract before RED
+
+The authoritative plan is the change's B3 execution contract. This record describes planned interfaces, not passing verification. Existing owner-required behavior, failure precedence, CLI, and report semantics remain in force in P6.
+
+```python
+AcceptanceInputs(root: str | Path, *, ops: DescriptorOps | None = None)
+# Public instance methods:
+read(path: str | Path) -> bytes
+read_child(parent: DirectoryDescriptor, name: str) -> bytes
+predict() -> tuple[Path, Path]
+dist_inventory() -> list[dict[str, object]]
+
+Tooling(root, *, timeout_seconds=120, ops: DescriptorOps | None = None)
+read_accepted_report(path, *, ops: DescriptorOps | None = None)
+inventory(base, *, expected_identity=None, ops: DescriptorOps | None = None)
+ResultsLedger(base, evidence, *, created_base_receipt=None,
+              disposable_venv_profiles=(), quiescence=None,
+              ops: DescriptorOps | None = None)
+prepare_default_results_base(base, *, ops: DescriptorOps | None = None)
+```
+
+`AcceptanceInputs` construction stores root and adapter without filesystem or process activity. It has no command state, deadline or shutdown. Tooling preserves its existing four read/read_child/predict/dist_inventory boundaries by delegating to the common implementation; its command lifecycle remains independent and unchanged. Select a fresh default for `None`, never on a falsey adapter, and propagate the same selected instance across nested operations and cleanup. `_Core` keeps its original bootstrap tuple and uses that adapter for its current operations; validator import into `_Core` belongs to P8. No global `p.OPS` changes.
+
+Run the declared driver as `.venv/bin/python -P tests/acceptance_filesystem_driver.py --request "$request" --observation "$observation"` in a separate process with parent-provisioned canonical prepared/scratch roots and external JSON paths. Validate the exact B3 schema, declared entry and entry-specific arguments, target containment, positive occurrence and allowed operation/effect parameters before entry. The request cannot choose modules, callbacks or code. Bind fault ordinals to real observed paths and borrowed fd identities. Never adopt or release a borrowed fd in the observer; the injected close behavior delegates exactly once to the selected adapter's real close before delivering a fault. Separate observation publication from domain evidence using uninjected foundation owners; do not replace primary failure or infer cleanup from entry status. Parent assertions require all intended faults to fire. Direct CLI tests remain separate and uninjected.
+
+For script entries, load the selected checkout's actual script with its real lexical file origin and call its real entry. The helper/runner import the tooling module under its normal name from that checkout's sole `src` root, not the development copy; preserve the existing `checked_root` checks of tooling/foundation origins. The orchestrator runs its original bootstrap before only the ops tuple element is substituted, without importing the validator there in P6. Select Tooling's adapter through its real constructor and the runner's own ops through its scoped dependency factory. Explicit results readers take ops directly, and ledger controls call the real ledger in pytest. Scope and restore dependency changes; do not replace policy, validator outcomes, domain methods or owners, inspect private state, or add CLI/env injection switches. Adversarial validator-origin controls are P8, and foreign-owner policy tests are P7.
+
+## 6.2 — scaffolding in progress
+
+Approved process split: the outer test driver owns request input and validates before launch using the development foundation. A clean child receives the bounded request without preloading that foundation, then runs the selected checkout's real entry using the selected checkout's foundation. This avoids admitting wrong-root preloaded modules or modifying `sys.modules` to evade the existing check.
+
+Initial scaffolding adds the callable `AcceptanceInputs` boundary, `Tooling` constructor selection, and resource-free wire shape/lexical containment validation. The validator is not an authorization check on physical paths and is not connected to an entry yet. The process split, entry-specific physical validation and argument checks, dependency wiring, observation publication and lifecycle controls are not verified or complete. No RED command has been recorded.
+
+On HEAD `05860c7` with local P6 edits, Linux 7.0.0-44-generic, Python 3.14.7: `.venv/bin/ruff format src tests host_tests scripts` exited 0 (1 reformatted, 159 unchanged). `scripts/check-python-lint`, `scripts/check-python-format`, `scripts/check-python-compile`, `scripts/check-types`, and `git diff --check` each exited 0; the format check covered 160 files. This was preliminary scaffold checking, not `scripts/check-green` or C(P6).
+
+The implementation now includes separate outer/child transport through `OwnedProcess`, selected-root entry loading and dependency wiring, an initial recording adapter, and uninjected observation publication. On HEAD `05860c71add1fb80b93135d1096f3595ec32c29c` with local P6 changes, a Docker-free test-owned report smoke of `.venv/bin/python -P tests/acceptance_filesystem_driver.py --request "$request" --observation "$observation"` exited 0 and returned a schema-1 `results_read` observation (`entry_status=0`, no entry error, no events or fired faults). This verifies transport and publication only; effects are not wired through that reader yet. A preliminary `scripts/check-green` exited 1 for one Ruff F841, with the other three fast checks passing and no pytest launched. After removing the unused assignment, Ruff formatting, all four fast checks and `git diff --check` exited 0; that was not a fresh full G. A subsequent fail-closed guard was format- and diff-checked only.
+
+The operator approved the test-only disposable base seam: only the orchestrator entry temporarily assigns `module._RESULTS_BASE` to the validated `scratch_root/orchestrator-results`. The production CLI and literal default are not changed. The driver rejects evidence destinations below this base, restores the module attribute on exit, and uses the real bootstrap with only the ops tuple member replaced.
+
+The scaffold suite (`.venv/bin/python -m pytest tests/test_acceptance_filesystem_driver_scaffold.py -n 1 --dist worksteal --tb=short -q`) initially exited 1 (5 passed, 1 failed): inserting an already-present source root duplicated it, and an ordinary entry exception with successful observation publication incorrectly returned 0. After the fixes, the command exited 0 (6 passed, 1.47 s in the latest scaffold run). Orchestrator exercised its real bootstrap and returned 127 for missing `uv` in the test-owned PATH, before any build, Docker, or results-base access. Lifecycle controls covered real once-only close, independent owner release and preservation of read failure or interruption over an injected close error.
+
+### Preliminary P6 RED probes
+
+At the same HEAD and environment with local P6 changes, the four registered commands from the repository root gave the results below. All four fast checks exited 0 after correcting two Ruff import-block errors; 163 Python files were already formatted in the final check. `git diff --check` exited 0. Complete output and exit statuses were captured. No fresh full G; these are not passing phase validation.
+
+| Exact command | Exit | Result |
+| --- | ---: | --- |
+| `.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_inputs_predict_without_command_coordinator -n 1 --dist worksteal --tb=short -q` | 1 | 1 failed in 1.33 s: `AcceptanceInputs.predict is not wired` |
+| `.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_descriptor_adapter_drives_real_file_operations -n 1 --dist worksteal --tb=short -q` | 1 | 1 failed in 0.83 s: selected short write did not reach the adapter |
+| `.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_descriptor_driver_preserves_lifecycle_authority -n 1 --dist worksteal --tb=short -q` | 0 | 1 passed in 0.73 s (three owner scenarios) |
+| `.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_descriptor_driver_rejects_invalid_requests -n 1 --dist worksteal --tb=short -q` | 0 | 4 passed in 1.10 s |
+
+The probes establish initial missing prediction and effect routing, not complete P6 RED. Per-entry operation coverage, full observation/driver lifecycle coverage and phase verification are not complete. No P7 or P8 behavior was verified.
+
+### Follow-up — real helper/runner dependency controls and publication path blocker
+
+On the same revision/environment with local P6 changes, `.venv/bin/python -m pytest tests/test_acceptance_filesystem_driver_scaffold.py -n 1 --dist worksteal --tb=short -q` exited 0: **8 passed in 1.88 s**, no reported warnings/skips/xfails/xpasses. The two additional entry controls use the real build-helper and host-runner constructors with injected path-scoped errors. The pre-existing external manifest refuses the build even without the fault, and the runner fault occurs opening the case-owned parent before workspace creation. The fixture `PATH` contains neither `uv` nor Docker. `.venv/bin/ruff check tests/test_acceptance_filesystem_driver_scaffold.py` and `git diff --check` exited 0. This is scaffolding evidence, not G.
+
+B3 permits only an independently chosen exact absolute fault path before entry. `scripts/verify_host_acceptance.py` chooses the run directory at `run_id = uuid.uuid4().hex` and the publication staging pathname separately at `temporary = ".report-" + uuid.uuid4().hex`. Thus even with the approved disposable base, the parent cannot declare exact publication/write/quarantine paths for the real entry before invocation. Recording dynamically observed paths is possible, but adapting the selected fault to them would broaden the frozen selector. P6 does not count that as coverage; an explicit bounded publication fixture seam is required before freezing the same-slice controls.
+
+### UUIDv7 publication seam and RED
+
+Approved resolution: the test driver's orchestrator module alone uses a bounded sequence of synthetic UUIDv7s, `01950000-0000-7000-8000-` followed by the zero-padded hexadecimal ordinal (1 through 1024). Ordinal 1 selects the run directory under the case-owned base; ordinal 2 selects the first `.report-` staging basename. Tests declare both literal paths independently before running the driver. The child restores the module dependency on exit. Production randomness, CLI, owner policy and report shape are unchanged. The case-owned candidate uses a real orchestrator/runner loader and external `docker image inspect` double returning status 23, with no Docker or build execution.
+
+At HEAD `05860c71add1fb80b93135d1096f3595ec32c29c` with local P6 changes, Linux 7.0.0-44-generic, Python 3.14.7, from the repository root: `.venv/bin/python -m pytest tests/test_acceptance_filesystem_driver_scaffold.py -n 1 --dist worksteal --tb=short -q` exited 0 (**13 passed in 2.61 s**), covering entry dependency wiring, early interruption, independent once-only descriptor releases, invalid input and observation-publication failure precedence. Cleanup reporting requires a settled observed descriptor set and exact newly published evidence for script command scopes; absent evidence does not certify cleanup. No real Docker was used.
+
+The four exact commands in the preceding table were rerun in the same order after the UUIDv7 and same-slice controls were installed. Raw exits/results: **1** (1 failed, 1.35 s: unimplemented prediction), **1** (2 failed, 2 passed, 1.99 s: selected Tooling and real temporary report short writes bypass ops; helper and runner entry controls pass), **1** (2 failed, 2 passed, 2.78 s: the report read/interrupt faults bypass ops while the already-routed close fires, and the sole-close control passes), **0** (4 passed, 1.08 s: invalid requests rejected before invocation). The real inspect-only report was produced at the independently selected UUIDv7 path in the short-write RED. No import, fixture setup or driver failures in these four current commands; no warnings, skips, xfails or xpasses reported. `.venv/bin/ruff format src tests host_tests scripts`, all four fast checks and `git diff --check` exited 0; format check inventoried 164 files. Complete output/status was captured. This is behavioral RED, not G or passing verification.
+
+## GREEN and wiring audit
+
+`AcceptanceInputs` and `Tooling` share one implementation of read, read_child, predict and dist_inventory. Neither standalone construction nor profile prediction instantiates a command coordinator. The constructor retains non-None adapters without truthiness replacement. `Tooling` keeps its original command scope; `_Core` still owns one original bootstrap tuple and now calls its adapter for read, write, fsync, replace (including quarantine), and readlink. The runner consumes its existing workspace adapter and the helper/runner `Tooling` instances preserve their deadline semantics. Scoped report reads validate inside the sole-owner read scope, and a selected `ResultsLedger` adapter is propagated through snapshots, retained evidence read/write, exact attributable removal and repeat-settlement checks. No default `require_owner` policy, generic MCP `p.OPS`, domain entry behavior, or direct-link containment rule changed. The remaining direct I/O in orchestration test support is in separate legacy observation/receipt/sentinel helpers, not the newly injectable preparation boundary. Driver faults act on live case-owned path/identity observations only; raw fake fds are not delegated. The driver uses its independent process owner and never releases a borrowed filesystem fd; test-side publication uses uninjected owners. No cross-UID success is claimed.
+
+Before final verification, the exact core suite passed 195 in 36.48 s (exit 0). An initial exact host suite exited 1 (1152 passed, five failed in 338.32 s), solely due to two legacy wrapper call sites not yet updated (`NameError: results`, and omitted `ops` in explicit fixture cleanup). Adjusted only the faulty wrappers, preserving the fault paths and assertions. `.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_results_evidence_copy_change_cannot_authorize_cleanup tests/test_host_acceptance_contracts.py::test_results_removal_sole_close_operation_plus_close_and_repeat_matrix -n 1 --dist worksteal --tb=short -q` then exited 0, five passed in 1.40 s. The final four P6 nodes above all exited 0 with **1 / 4 / 4 / 4** passed (**0.78 / 1.94 / 2.56 / 1.09 s**). Fresh exact host contract, orchestration, and combined host-tooling commands then exited 0 (**1157 in 329.86 s / 195 in 43.90 s / 434 in 66.31 s**). Full validation passed separately; see [C(P6)](fix-shared-host-acceptance-reruns-p6-validation.md). This audit is not operator/host proof.

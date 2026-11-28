@@ -24,6 +24,734 @@ from tests.test_python_check_lifecycle import scannable as scannable
 from tests.wheel_attribution_cases import CASES
 
 
+def test_acceptance_shared_profile_read_allows_foreign_owner(tmp_path):
+    import hashlib
+    import sys
+
+    from tests import mcp_contract_support as service
+
+    root = service.prepare_inputs(h.ROOT, tmp_path / "prepared")
+    service.copy_tree(h.ROOT / "scripts", root / "scripts")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    predicted = [
+        root / "dist/footman-0.1.0.tar.gz",
+        root / "dist/footman-0.1.0-py3-none-any.whl",
+    ]
+    predicted[0].parent.mkdir()
+    collision = b"fixture collision, no deletion or build authorized"
+    p.write(predicted[1], collision)
+    manifest = scratch / "manifest.json"
+    request = tmp_path / "request.json"
+    observation = tmp_path / "observation.json"
+    p.write(
+        request,
+        p.canonical(
+            {
+                "schema_version": 1,
+                "entry": "build_helper",
+                "prepared_root": str(root),
+                "argv": ["--manifest", str(manifest)],
+                "scratch_root": str(scratch),
+                "faults": [
+                    {
+                        "target": str(root),
+                        "operation": "fstat",
+                        "occurrence": 1,
+                        "effect": "foreign_uid",
+                        "parameters": {"uid": os.geteuid() + 1},
+                    }
+                ],
+            }
+        ),
+    )
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("HATCH_", "UV_"))
+    }
+    environment.update(
+        PATH=str(scratch),
+        XDG_CONFIG_HOME=str(tmp_path / "config"),
+        XDG_CONFIG_DIRS=str(tmp_path / "config-dirs"),
+    )
+    result = wheel.command(
+        [
+            sys.executable,
+            "-P",
+            "tests/acceptance_filesystem_driver.py",
+            "--request",
+            str(request),
+            "--observation",
+            str(observation),
+        ],
+        cwd=h.ROOT,
+        env=environment,
+        timeout_seconds=30,
+    )
+    record = json.loads(p.read(observation))
+    assert result["status"] == record["entry_status"] == 1
+    assert record["faults_fired"] == [0]
+    operation = json.loads(p.read(scratch / "manifest-operation.json"))
+    assert operation["attempted"] is False and operation["status"] is None
+    assert p.read(predicted[1]) == collision
+    assert not predicted[0].exists() and not manifest.exists()
+    assert operation["predicted_destinations"] == list(map(str, predicted)), operation[
+        "error"
+    ]
+    assert operation["pre_existing_dist"] == [
+        {
+            "path": str(predicted[1]),
+            "kind": 0o100000,
+            "sha256": hashlib.sha256(collision).hexdigest(),
+        }
+    ]
+    assert "conflicts:" in operation["error"]
+
+
+def _acceptance_role_fault(path, operation="fstat", effect="foreign_uid", **parameters):
+    return {
+        "target": str(path),
+        "operation": operation,
+        "occurrence": 1,
+        "effect": effect,
+        "parameters": parameters
+        or ({"uid": os.geteuid() + 1} if effect == "foreign_uid" else {}),
+    }
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        "source",
+        "build",
+        "dist",
+        "orchestrator",
+        "orchestrator-created-run",
+        "runner",
+        "runner-origin",
+        "base",
+        "new-child",
+        "access-error",
+        "symlink",
+        "directory",
+        "outside",
+        "alias",
+        "unreviewed-inventory",
+        "write",
+        "foundation",
+    ],
+)
+def test_acceptance_shared_roles_preserve_path_and_access_checks(tmp_path, role):
+    import errno
+    import hashlib
+
+    import _footman_acceptance as acceptance
+    from footman.filesystem.descriptors import (
+        DirectoryDescriptor,
+        UnsafeDescriptorError,
+    )
+    from tests.acceptance_filesystem_faults import RecordingOps
+    from tests.acceptance_publication_fixture import publication_probe
+    from tests.host_orchestration_support import prepare_default_results_base
+    from tests.host_results_support import read_accepted_report
+
+    if role in {"orchestrator", "orchestrator-created-run"}:
+        if role == "orchestrator":
+            faults = [
+                _acceptance_role_fault(target)
+                for target in ("checkout", "results-ancestor")
+            ]
+        else:
+            faults = [_acceptance_role_fault("fixed-base")]
+        result, observation, run, _ = publication_probe(
+            tmp_path, faults=faults, existing_base=role == "orchestrator-created-run"
+        )
+        assert result["status"] == observation["entry_status"] == 23, observation[
+            "entry_error"
+        ]
+        assert sorted(observation["faults_fired"]) == list(range(len(faults)))
+        assert json.loads(p.read(run / "report.json"))["run_id"] == run.name
+        return
+
+    if role in {"runner", "runner-origin"}:
+        import sys
+
+        from tests import mcp_contract_support as service
+
+        root = service.prepare_inputs(h.ROOT, tmp_path / "prepared")
+        service.copy_tree(h.ROOT / "scripts", root / "scripts")
+        for directory_name in ("tests", "host_tests"):
+            (root / directory_name).mkdir()
+            p.write(root / directory_name / "fixture.py", b"# reviewed fixture\n")
+        p.write(root / "uv.lock", p.read(h.ROOT / "uv.lock"))
+        scratch = tmp_path / "scratch"
+        for directory in (
+            scratch / "retained",
+            scratch / "evidence",
+            scratch / "tools",
+        ):
+            directory.mkdir(parents=True)
+        manifest = scratch / "retained/manifest.json"
+        p.write(
+            manifest,
+            p.canonical(
+                {
+                    "schema_version": 1,
+                    "source_identity": {
+                        "schema_version": 1,
+                        "roots": list(acceptance.SOURCE_ROOTS),
+                        "sha256": "0" * 64,
+                    },
+                }
+            ),
+        )
+        if role == "runner-origin":
+            wrapper = root / "scripts/run-host-acceptance"
+            foreign = scratch / "foreign-wrapper"
+            wrapper.rename(foreign)
+            wrapper.symlink_to(foreign)
+        for name in ("uv", "git", "docker"):
+            executable = scratch / "tools" / name
+            p.write(executable, b"#!/bin/sh\nexit 99\n")
+            executable.chmod(0o700)
+        request = tmp_path / "request.json"
+        observed = tmp_path / "observation.json"
+        p.write(
+            request,
+            p.canonical(
+                {
+                    "schema_version": 1,
+                    "entry": "host_runner",
+                    "prepared_root": str(root),
+                    "scratch_root": str(scratch),
+                    "argv": [
+                        "--wheel",
+                        str(root / "missing.whl"),
+                        "--source-identity",
+                        str(manifest),
+                        "--image",
+                        "a" * 12,
+                        "--evidence",
+                        str(scratch / "evidence"),
+                    ],
+                    "faults": [_acceptance_role_fault(manifest.parent)],
+                }
+            ),
+        )
+        result = wheel.command(
+            [
+                sys.executable,
+                "-P",
+                "tests/acceptance_filesystem_driver.py",
+                "--request",
+                str(request),
+                "--observation",
+                str(observed),
+            ],
+            cwd=h.ROOT,
+            env={**os.environ, "PATH": str(scratch / "tools")},
+            timeout_seconds=30,
+        )
+        assert result["status"] == 1
+        observation = json.loads(p.read(observed))
+        if role == "runner-origin":
+            assert observation["entry_error"]["message"] == "unsafe wrapper root"
+            assert observation["faults_fired"] == []
+            assert not (scratch / "evidence/report.json").exists()
+            return
+        assert observation["faults_fired"] == [0]
+        report = json.loads(p.read(scratch / "evidence/report.json"))
+        assert report["commands"] == [] and report["success"] is False
+        assert any("stale source_identity" in msg for msg in report["warnings"]), (
+            report["warnings"]
+        )
+        return
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    run = tmp_path / "retained"
+    run.mkdir()
+    report = run / "report.json"
+    body = p.canonical(
+        {
+            "schema_version": 1,
+            "state": "final",
+            "success": True,
+            "run_id": run.name,
+            "repository_root": str(root),
+        }
+    )
+    if role in {"source", "build", "dist"}:
+        selected = root / ("dist" if role == "dist" else "src")
+        selected.mkdir()
+        leaf = selected / "leaf"
+        payload = b"independent checkout bytes"
+        p.write(leaf, payload)
+        ops = RecordingOps(
+            [_acceptance_role_fault(root), _acceptance_role_fault(selected)]
+        )
+        tool = acceptance.Tooling(root, ops=ops)
+        digest = hashlib.sha256(payload).hexdigest()
+        if role == "dist":
+            assert tool.dist_inventory() == [
+                {"path": str(leaf), "kind": 0o100000, "sha256": digest}
+            ]
+        else:
+            for name in ("scripts", "tests", "host_tests"):
+                (root / name).mkdir()
+            for name in ("pyproject.toml", "uv.lock", "README.md"):
+                p.write(root / name, b"reviewed fixture input")
+            _, entries = tool.inventory(
+                acceptance.SOURCE_ROOTS if role == "source" else acceptance.BUILD_ROOTS
+            )
+            assert [
+                entry["sha256"] for entry in entries if entry["path"] == "src/leaf"
+            ] == [digest]
+        assert ops.fired == [0, 1]
+    elif role == "base":
+        ops = RecordingOps([_acceptance_role_fault(run)])
+        base = run / "results"
+        assert prepare_default_results_base(base, ops=ops) == (
+            base.stat().st_dev,
+            base.stat().st_ino,
+        )
+        assert ops.fired == [0]
+    elif role == "new-child":
+        base = run / "results"
+        ops = RecordingOps([_acceptance_role_fault(base)])
+        with pytest.raises(UnsafeDescriptorError, match="not owned"):
+            prepare_default_results_base(base, ops=ops)
+        assert ops.fired == [0]
+    elif role == "unreviewed-inventory":
+        (root / "private").mkdir()
+        ops = RecordingOps([_acceptance_role_fault(root)])
+        with pytest.raises(UnsafeDescriptorError, match="not owned"):
+            acceptance.Tooling(root, ops=ops).inventory(("private/",))
+        assert ops.fired == [0]
+    elif role in {"outside", "alias", "write", "foundation"}:
+        p.write(report, body)
+        ops = RecordingOps([_acceptance_role_fault(run)])
+        tool = acceptance.Tooling(root, ops=ops)
+        with pytest.raises(UnsafeDescriptorError, match="not owned"):
+            if role == "outside":
+                tool.read(report)
+            elif role == "alias":
+                tool.read(root / ".." / run.name / report.name)
+            elif role == "write":
+                tool.write(run / "new-evidence", b"never publish")
+            else:
+                with DirectoryDescriptor.open_secure_path(ops, run):
+                    pytest.fail("foundation default was relaxed")
+        assert ops.fired == [0]
+        assert p.read(report) == body and not (run / "new-evidence").exists()
+    else:
+        faults = [_acceptance_role_fault(run)]
+        if role == "symlink":
+            p.write(tmp_path / "outside.json", body)
+            report.symlink_to(tmp_path / "outside.json")
+        elif role == "directory":
+            report.mkdir()
+        else:
+            p.write(report, body)
+            faults.append(
+                _acceptance_role_fault(report, "openat", "os_error", errno=errno.EACCES)
+            )
+        ops = RecordingOps(faults)
+        if role == "directory":
+            with pytest.raises(ValueError, match="regular file"):
+                read_accepted_report(report, ops=ops)
+        else:
+            with pytest.raises(OSError) as refused:
+                read_accepted_report(report, ops=ops)
+            assert refused.value.errno == (
+                errno.ELOOP if role == "symlink" else errno.EACCES
+            )
+        assert ops.fired == list(range(len(faults)))
+    assert not ops.borrowed
+
+
+def test_acceptance_shared_reads_grant_no_cleanup_authority(tmp_path):
+    from tests.acceptance_filesystem_faults import RecordingOps
+    from tests.host_results_support import (
+        ResultsLedger,
+        inventory,
+        read_accepted_report,
+    )
+
+    base = tmp_path / "base"
+    run = base / "prior-run"
+    run.mkdir(parents=True)
+    report = run / "report.json"
+    value = {
+        "schema_version": 1,
+        "state": "final",
+        "success": True,
+        "run_id": run.name,
+        "repository_root": str(tmp_path / "root"),
+    }
+    p.write(report, p.canonical(value))
+    selected = RecordingOps([_acceptance_role_fault(run)])
+    assert read_accepted_report(report, ops=selected) == value
+    assert selected.fired == [0] and not selected.borrowed
+    expected = inventory(base)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    ops = RecordingOps([_acceptance_role_fault(base), _acceptance_role_fault(run)])
+    ledger = ResultsLedger(base, evidence, ops=ops)
+    assert ledger.before == expected
+    with pytest.raises(AssertionError, match="pre-existing run is unowned"):
+        ledger.claim(run, reservation_succeeded=True)
+    ledger.finish()
+    before_repeat = list(ops.events)
+    ledger.finish()
+    assert before_repeat == ops.events
+    assert sorted(ops.fired) == [0, 1] and not ops.borrowed
+    assert not any(event["operation"] == "unlinkat" for event in ops.events)
+    assert inventory(base) == expected and p.read(report) == p.canonical(value)
+
+
+@pytest.mark.parametrize("fault", ["sole-close", "read-close", "interrupt-close"])
+def test_acceptance_shared_role_release_preserves_failure_authority(tmp_path, fault):
+    import errno
+
+    from tests.acceptance_filesystem_faults import RecordingOps
+    from tests.host_results_support import read_accepted_report
+
+    parent = tmp_path / "prior-run"
+    parent.mkdir()
+    report = parent / "report.json"
+    p.write(
+        report,
+        p.canonical(
+            {
+                "schema_version": 1,
+                "state": "final",
+                "success": True,
+                "run_id": parent.name,
+                "repository_root": str(tmp_path / "root"),
+            }
+        ),
+    )
+    faults = [
+        _acceptance_role_fault(parent),
+        _acceptance_role_fault(report, "close", "os_error", errno=errno.ENOSPC),
+    ]
+    if fault == "read-close":
+        faults.append(
+            _acceptance_role_fault(report, "read", "os_error", errno=errno.EIO)
+        )
+    elif fault == "interrupt-close":
+        faults.append(_acceptance_role_fault(report, "read", "interrupt"))
+    ops = RecordingOps(faults)
+    with pytest.raises(
+        KeyboardInterrupt if fault == "interrupt-close" else OSError
+    ) as failure:
+        read_accepted_report(report, ops=ops)
+    if fault != "interrupt-close":
+        assert failure.value.errno == (
+            errno.EIO if fault == "read-close" else errno.ENOSPC
+        )
+    if fault != "sole-close":
+        (secondary,) = failure.value._transaction_secondary
+        assert secondary.errno == errno.ENOSPC
+    assert sorted(ops.fired) == list(range(len(faults)))
+    assert not ops.borrowed
+    assert [
+        event["outcome"]
+        for event in ops.events
+        if event["operation"] == "close" and event["target"] == str(report)
+    ] == ["released_then_failed"]
+    assert any(
+        event["operation"] == "close"
+        and event["target"] == str(parent)
+        and event["outcome"] == "released"
+        for event in ops.events
+    )
+
+
+def test_acceptance_inputs_predict_without_command_coordinator(tmp_path, monkeypatch):
+    import _footman_acceptance as acceptance
+    from tests.acceptance_filesystem_faults import RecordingOps
+
+    assert Path(acceptance.__file__) == h.ROOT / "src" / "_footman_acceptance.py"
+    root = tmp_path / "checkout"
+    root.mkdir()
+    profile = b"""[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+[project]
+name = "footman"
+version = "7.12.39"
+readme = "README.md"
+[tool.hatch.build.targets.wheel]
+packages = ["src/footman"]
+"""
+    config = root / "pyproject.toml"
+    p.write(config, profile)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "config-dirs"))
+    for key in tuple(os.environ):
+        if key.startswith(("UV_", "HATCH_")):
+            monkeypatch.delenv(key)
+    ops = RecordingOps([])
+    inputs = acceptance.AcceptanceInputs(root, ops=ops)
+    assert ops.events == []
+    assert inputs.predict() == (
+        root / "dist/footman-7.12.39.tar.gz",
+        root / "dist/footman-7.12.39-py3-none-any.whl",
+    )
+    assert inputs.read(config) == profile
+    assert any(
+        event["target"] == str(config) and event["operation"] == "read"
+        for event in ops.events
+    )
+    assert not ops.borrowed
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    ["tooling-and-results", "orchestrator-publication", "build_helper", "host_runner"],
+)
+def test_acceptance_descriptor_adapter_drives_real_file_operations(tmp_path, boundary):
+    if boundary in {"build_helper", "host_runner"}:
+        from tests.test_acceptance_filesystem_driver_scaffold import (
+            assert_external_entry,
+        )
+
+        assert_external_entry(tmp_path, boundary)
+        return
+
+    import _footman_acceptance as acceptance
+    from tests.acceptance_filesystem_faults import RecordingOps
+    from tests.host_orchestration_support import prepare_default_results_base
+    from tests.host_results_support import (
+        ResultsLedger,
+        inventory,
+        read_accepted_report,
+    )
+
+    if boundary == "orchestrator-publication":
+        from tests.acceptance_publication_fixture import publication_probe
+
+        result, observation, run, temporary = publication_probe(
+            tmp_path,
+            faults=(
+                {
+                    "target": "temporary",
+                    "operation": "write",
+                    "occurrence": 1,
+                    "effect": "short_write",
+                    "parameters": {"maximum_bytes": 3},
+                },
+            ),
+        )
+        assert result["status"] == observation["entry_status"] == 23
+        report = json.loads(p.read(run / "report.json"))
+        assert report["run_id"] == run.name
+        assert not temporary.exists()
+        assert observation["faults_fired"] == [0], (
+            "publication write bypassed the selected adapter"
+        )
+        events = observation["events"]
+        assert [
+            event["operation"] for event in events if event["target"] == str(temporary)
+        ] == [
+            "openat",
+            "write",
+            "write",
+            "fsync",
+            "close",
+        ]
+        assert any(
+            event["operation"] == "replaceat"
+            and event["target"] == str(run / "report.json")
+            for event in events
+        )
+        return
+
+    report = tmp_path / "report.json"
+    content = p.canonical(
+        {
+            "schema_version": 1,
+            "state": "final",
+            "success": True,
+            "run_id": tmp_path.name,
+            "repository_root": str(tmp_path),
+        }
+    )
+    ops = RecordingOps(
+        [
+            {
+                "target": str(report),
+                "operation": "write",
+                "occurrence": 1,
+                "effect": "short_write",
+                "parameters": {"maximum_bytes": 3},
+            }
+        ]
+    )
+    tool = acceptance.Tooling(tmp_path, ops=ops)
+    tool.write(report, content)
+    assert p.read(report) == content
+    report_ops = RecordingOps([])
+    assert read_accepted_report(report, ops=report_ops)["run_id"] == tmp_path.name
+    base = tmp_path / "results"
+    setup_ops = RecordingOps([])
+    assert prepare_default_results_base(base, ops=setup_ops) is not None
+    (base / "link").symlink_to("unresolved")
+    (base / "retained").mkdir()
+    p.write(base / "retained/leaf", b"case-owned prior evidence")
+    inventory_ops = RecordingOps([])
+    assert inventory(base, ops=inventory_ops)
+    evidence = tmp_path / "ledger-evidence"
+    evidence.mkdir()
+    ledger_ops = RecordingOps([])
+    ledger = ResultsLedger(base, evidence, ops=ledger_ops)
+    ledger.finish()
+    settled = list(ledger_ops.events)
+    ledger.finish()
+    assert ledger_ops.events == settled
+    assert p.read(base / "retained/leaf") == b"case-owned prior evidence"
+    assert ops.fired == [0], "selected short write did not reach the external adapter"
+    report_events = [
+        event["operation"] for event in ops.events if event["target"] == str(report)
+    ]
+    assert report_events[:5] == ["openat", "write", "write", "fsync", "close"]
+    assert report_events[5:] == ["openat", "fstat", "read", "read", "close"]
+    assert [
+        event["operation"]
+        for event in report_ops.events
+        if event["target"] == str(report)
+    ] == report_events[5:]
+    assert any(
+        event["operation"] == "fstat" and event["target"] == str(base)
+        for event in setup_ops.events
+    )
+    for observed in (inventory_ops, ledger_ops):
+        assert any(
+            event["operation"] == "readlinkat" and event["target"] == str(base / "link")
+            for event in observed.events
+        )
+        assert any(
+            event["operation"] == "read"
+            and event["target"] == str(base / "retained/leaf")
+            for event in observed.events
+        )
+    assert all(
+        not observed.borrowed
+        for observed in (ops, report_ops, setup_ops, inventory_ops, ledger_ops)
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["adapter", "sole-close", "read-close", "interrupt-close"]
+)
+def test_acceptance_descriptor_driver_preserves_lifecycle_authority(tmp_path, case):
+    import errno
+
+    from tests.acceptance_publication_fixture import publication_probe
+    from tests.test_acceptance_filesystem_driver_scaffold import (
+        assert_adapter_leaves_release_authority_with_each_owner,
+    )
+
+    if case == "adapter":
+        for failure in ("close", "read-close", "interrupt-close"):
+            directory = tmp_path / failure
+            directory.mkdir()
+            assert_adapter_leaves_release_authority_with_each_owner(directory, failure)
+        return
+
+    faults = [
+        {
+            "target": "report",
+            "operation": "close",
+            "occurrence": 1,
+            "effect": "os_error",
+            "parameters": {"errno": errno.ENOSPC},
+        }
+    ]
+    if case != "sole-close":
+        interrupt = case == "interrupt-close"
+        faults.append(
+            {
+                "target": "report",
+                "operation": "read",
+                "occurrence": 1,
+                "effect": "interrupt" if interrupt else "os_error",
+                "parameters": {} if interrupt else {"errno": errno.EIO},
+            }
+        )
+    result, observation, run, temporary = publication_probe(tmp_path, faults=faults)
+    assert sorted(observation["faults_fired"]) == list(range(len(faults)))
+    assert result["status"] == (130 if case == "interrupt-close" else 1)
+    if case == "interrupt-close":
+        assert observation["entry_error"]["type"] == "KeyboardInterrupt"
+    elif case == "read-close":
+        assert b"Input/output error" in result["stderr"]
+    else:
+        assert b"No space left on device" in result["stderr"]
+    assert not (run / "report.json").exists()
+    assert (
+        json.loads(p.read(temporary.with_name(temporary.name + ".failed")))["run_id"]
+        == run.name
+    )
+    closes = [
+        event["outcome"]
+        for event in observation["events"]
+        if event["target"] == str(run / "report.json") and event["operation"] == "close"
+    ]
+    assert closes == ["released_then_failed"]
+    assert any(
+        event["operation"] == "close"
+        and event["target"] == str(run)
+        and event["outcome"] == "released"
+        for event in observation["events"]
+    )
+
+
+@pytest.mark.parametrize("field", ["schema_version", "entry", "argv", "faults"])
+def test_acceptance_descriptor_driver_rejects_invalid_requests(tmp_path, field):
+    import sys
+
+    request = tmp_path / "request.json"
+    observation = tmp_path / "observation.json"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    value = {
+        "schema_version": 1,
+        "entry": "results_read",
+        "prepared_root": str(h.ROOT),
+        "argv": [str(scratch / "report.json")],
+        "scratch_root": str(scratch),
+        "faults": [],
+    }
+    value[field] = {
+        "schema_version": True,
+        "entry": "unknown",
+        "argv": [str(request)],
+        "faults": [{"unknown": True}],
+    }[field]
+    p.write(request, p.canonical(value))
+    result = wheel.command(
+        [
+            sys.executable,
+            "-P",
+            "tests/acceptance_filesystem_driver.py",
+            "--request",
+            str(request),
+            "--observation",
+            str(observation),
+        ],
+        cwd=h.ROOT,
+        env=dict(os.environ),
+        timeout_seconds=20,
+    )
+    assert result["status"] == 1
+    assert b"ValueError" in result["stderr"]
+    assert not observation.exists()
+
+
 @pytest.mark.parametrize(
     "relative", ["docs/testing.md", "docs/python-checks.md", "README.md"]
 )
@@ -5450,14 +6178,14 @@ def test_manual_handoff_reads_only_supplied_path_and_rejects_unreadable_or_parti
     os.utime(supplied, (100, 100))
     os.utime(newer, (200, 200))
     if fault == "permission":
-        read = p.read
+        read = results._read_path
 
-        def deny(target, **kwargs):
-            if Path(target) == path:
+        def deny(target, ops, **kwargs):
+            if target == path:
                 raise PermissionError("simulated shared-file access failure")
-            return read(target, **kwargs)
+            return read(target, ops, **kwargs)
 
-        monkeypatch.setattr(p, "read", deny)
+        monkeypatch.setattr(results, "_read_path", deny)
 
     assert results.read_accepted_report(newer / "report.json") == unrelated
     if fault is None:
@@ -5500,7 +6228,7 @@ def test_shared_report_reader_preserves_operation_and_close_authority_and_releas
     original_ops = p.OPS
     original_read = os.read
     opening = DirectoryDescriptor.open_secure_path
-    descriptor = p.OwnedDescriptor
+    descriptor = results.OwnedDescriptor
     active = False
     owners = []
     closed = []
@@ -5536,16 +6264,16 @@ def test_shared_report_reader_preserves_operation_and_close_authority_and_releas
             raise primary
         return original_read(fd, count)
 
+    ops = FaultOps()
     with monkeypatch.context() as patch:
-        patch.setattr(p, "OPS", FaultOps())
-        patch.setattr(p, "OwnedDescriptor", TrackedDescriptor)
+        patch.setattr(results, "OwnedDescriptor", TrackedDescriptor)
         patch.setattr(DirectoryDescriptor, "open_secure_path", acquire)
         patch.setattr(os, "read", read)
         if phase == "valid" and not close_fault:
-            assert results.read_accepted_report(path) == value
+            assert results.read_accepted_report(path, ops=ops) == value
         else:
             with pytest.raises(BaseException) as caught:
-                results.read_accepted_report(path)
+                results.read_accepted_report(path, ops=ops)
             if phase in {"read-error", "interrupt"}:
                 assert caught.value is primary
             elif phase == "invalid":
@@ -5659,10 +6387,10 @@ def test_results_inventory_nested_ancestor_replacement_never_redirects_leaf_read
             calls.append(dir_fd)
         return reading_link(name, dir_fd=dir_fd)
 
-    def read_file(directory, name, expected):
+    def read_file(directory, name, expected, ops):
         replace()
         calls.append(directory.fd)
-        return reading_file(directory, name, expected)
+        return reading_file(directory, name, expected, ops)
 
     with monkeypatch.context() as patch:
         if kind == "link":
@@ -5882,10 +6610,10 @@ def test_results_base_parent_check_release_matrix(
             patch.setattr(results.DirectoryDescriptor, "open_secure_path", acquire)
             patch.setattr(results.DirectoryDescriptor, "stat_child", stat_child)
             if operation is None and not close_fault:
-                results._check_base(base_owner, base, expected)
+                results._check_base(base_owner, base, expected, p.OPS)
             else:
                 with pytest.raises(BaseException) as caught:
-                    results._check_base(base_owner, base, expected)
+                    results._check_base(base_owner, base, expected, p.OPS)
                 if operation in {"stat", "interrupt"}:
                     assert caught.value is primary
                 elif operation == "identity":
@@ -5916,11 +6644,11 @@ def test_descriptor_relative_inventory_file_release_matrix(
     p.write(base / "leaf", b"original bytes")
     entry = results.inventory(base)[0]
 
-    def inspect():
+    def inspect(ops):
         if reader == "inventory":
-            return results.inventory(base)[0]
-        with results.DirectoryDescriptor.open_secure_path(p.OPS, base) as parent:
-            results._verify_preserved_leaf(parent, "leaf", entry)
+            return results.inventory(base, ops=ops)[0]
+        with results.DirectoryDescriptor.open_secure_path(ops, base) as parent:
+            results._verify_preserved_leaf(parent, "leaf", entry, ops)
         return entry
 
     original_ops = p.OPS
@@ -5972,17 +6700,17 @@ def test_descriptor_relative_inventory_file_release_matrix(
             return value[0], value[1] + 1
         return value
 
+    ops = FaultOps()
     with monkeypatch.context() as patch:
-        patch.setattr(p, "OPS", FaultOps())
         patch.setattr(results, "OwnedDescriptor", TrackedDescriptor)
         patch.setattr(results.DirectoryDescriptor, "open_secure_path", acquire)
         patch.setattr(os, "read", read)
         patch.setattr(results, "_identity", identity)
         if operation is None and not close_fault:
-            assert inspect()["kind"] == "file"
+            assert inspect(ops)["kind"] == "file"
         else:
             with pytest.raises(BaseException) as caught:
-                inspect()
+                inspect(ops)
             if operation in {"read", "interrupt"}:
                 assert caught.value is primary
             elif operation == "identity":
@@ -6909,11 +7637,11 @@ def test_results_cleanup_failure_attempts_independent_claims_without_retry(
         else OSError("cleanup denied")
     )
 
-    def fail(parent, name, identity, preserved):
+    def fail(parent, name, identity, preserved, ops):
         calls.append(name)
         if name == "first":
             raise failure
-        return remove(parent, name, identity, preserved)
+        return remove(parent, name, identity, preserved, ops)
 
     monkeypatch.setattr(results, "_remove", fail)
     with pytest.raises(BaseException) as caught:
@@ -6933,6 +7661,7 @@ def test_results_cleanup_failure_attempts_independent_claims_without_retry(
             "first",
             ledger.claims["first"],
             results._preserved_subtree(ledger.after, "first"),
+            p.OPS,
         )
     assert results.inventory(base) == ledger.before
 
@@ -6941,6 +7670,8 @@ def test_results_cleanup_failure_attempts_independent_claims_without_retry(
 def test_results_evidence_copy_change_cannot_authorize_cleanup(
     tmp_path, monkeypatch, timing
 ):
+    from tests import host_results_support as results
+
     base, evidence, ledger = _results_fixture(tmp_path)
     run = base / "owned"
     run.mkdir()
@@ -6948,21 +7679,22 @@ def test_results_evidence_copy_change_cannot_authorize_cleanup(
     p.write(output, b"snapshot bytes")
     ledger.claim(run, reservation_succeeded=True)
     reading = p.read
+    ledger_read = results._read_path
     changed = False
 
-    def read(path, **kwargs):
+    def read(path, ops, **kwargs):
         nonlocal changed
         if Path(path) == output and ledger.after is not None and not changed:
             changed = True
             if timing == "before-read":
                 h.replace(output, b"concurrent bytes")
-            data = reading(path, **kwargs)
+            data = ledger_read(path, ops, **kwargs)
             if timing == "after-read":
                 h.replace(output, b"concurrent bytes")
             return data
-        return reading(path, **kwargs)
+        return ledger_read(path, ops, **kwargs)
 
-    monkeypatch.setattr(p, "read", read)
+    monkeypatch.setattr(results, "_read_path", read)
     with pytest.raises(AssertionError, match="results changed.*preservation") as caught:
         ledger.finish()
     assert changed and reading(output) == b"concurrent bytes"
@@ -7041,8 +7773,8 @@ def test_results_cleanup_preserved_allowlist_rejects_concurrent_changes_without_
             (nested / "known-link").symlink_to("changed-target")
         observed = results.inventory(nested)
 
-    def inspect(owner):
-        value = inventory(owner)
+    def inspect(owner, ops, *, shared=False):
+        value = inventory(owner, ops, shared=shared)
         if (
             active
             and not changed
@@ -7052,7 +7784,7 @@ def test_results_cleanup_preserved_allowlist_rejects_concurrent_changes_without_
             mutate()  # After successful preflight read, before removal uses it.
         return value
 
-    def verify(owner, name, entry):
+    def verify(owner, name, entry, ops):
         trigger = "known-link" if mutation == "link-target" else "known-file"
         if (
             active
@@ -7062,7 +7794,7 @@ def test_results_cleanup_preserved_allowlist_rejects_concurrent_changes_without_
             and results._identity(os.fstat(owner.fd)) == nested_identity
         ):
             mutate()  # After directory preflight/listing, before leaf verification.
-        return verifying(owner, name, entry)
+        return verifying(owner, name, entry, ops)
 
     def open_child(parent, name, **kwargs):
         nonlocal watched_fd
@@ -7085,7 +7817,7 @@ def test_results_cleanup_preserved_allowlist_rejects_concurrent_changes_without_
             if close_fault:
                 raise close_failure
 
-    def remove(parent, name, identity, preserved):
+    def remove(parent, name, identity, preserved, ops):
         nonlocal active
         calls.append(name)
         was_active = active
@@ -7098,7 +7830,7 @@ def test_results_cleanup_preserved_allowlist_rejects_concurrent_changes_without_
                 patch.setattr(type(p.OPS), "close", lambda self, fd: close(fd))
                 if name == run.name and not changed and stage == "preserved":
                     mutate()  # Exact post-snapshot, post-evidence-copy boundary.
-                return removing(parent, name, identity, preserved)
+                return removing(parent, name, identity, preserved, ops)
         finally:
             active = was_active
 
@@ -7211,13 +7943,13 @@ def test_results_removal_rejects_replacement_open_before_traversal_and_never_ret
             if close_fault:
                 raise close_failure
 
-    def remove(parent, name, identity, preserved):
+    def remove(parent, name, identity, preserved, ops):
         calls.append(name)
         with monkeypatch.context() as patch:
             patch.setattr(DirectoryDescriptor, "open_directory", open_child)
             patch.setattr(DirectoryDescriptor, "list_names", list_names)
-            patch.setattr(type(p.OPS), "close", lambda self, fd: close(fd))
-            return removing(parent, name, identity, preserved)
+            patch.setattr(type(ops), "close", lambda self, fd: close(fd))
+            return removing(parent, name, identity, preserved, ops)
 
     monkeypatch.setattr(results, "_remove", remove)
     with pytest.raises(AssertionError, match="owned run identity changed") as caught:
@@ -7289,13 +8021,13 @@ def test_results_removal_sole_close_operation_plus_close_and_repeat_matrix(
             raise primary
         return unlinking(owner, name)
 
-    def remove(parent, name, identity, preserved):
+    def remove(parent, name, identity, preserved, ops):
         # Activate only after inventory/evidence preservation, at the actual
         # cleanup acquisition. Earlier reads keep their ordinary owner behavior.
         with monkeypatch.context() as patch:
             patch.setattr(DirectoryDescriptor, "close", close)
             patch.setattr(DirectoryDescriptor, "unlink_child", unlink)
-            return removing(parent, name, identity, preserved)
+            return removing(parent, name, identity, preserved, ops)
 
     monkeypatch.setattr(results, "_remove", remove)
     with pytest.raises(BaseException) as caught:
@@ -7319,6 +8051,7 @@ def test_results_removal_sole_close_operation_plus_close_and_repeat_matrix(
             run.name,
             ledger.claims[run.name],
             results._preserved_subtree(remaining, run.name),
+            p.OPS,
         )
     assert results.inventory(base) == ledger.before
 

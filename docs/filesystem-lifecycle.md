@@ -83,8 +83,12 @@ existing filesystem owners retain sole release authority.
 
 ## Ownership-refusal diagnostics
 
-A foreign-owned directory still fails closed with `UnsafeDescriptorError`.
-Its exception note records the existing failing descriptor's `fstat` snapshot:
+Owner-required directory operations (the default) fail closed with
+`UnsafeDescriptorError` on a foreign-owned directory. Acceptance tooling may
+explicitly opt out for reviewed shared-input, fixed-base and exact evidence
+roles. The opt-out preserves no-follow, directory type and OS permissions; it
+does not grant ownership, deletion authority or runtime cleanup access.
+An owner-refusal exception note records the existing failing descriptor's `fstat` snapshot:
 uid/gid, effective uid/gid, observer PID, numeric fd, mode, device/inode,
 link count, size and atime/mtime/ctime in nanoseconds. The original error
 message/stage and operation/interruption precedence are unchanged. Diagnostics

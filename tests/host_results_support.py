@@ -14,13 +14,14 @@ from pathlib import Path
 
 from footman.filesystem.cleanup import CleanupFailures
 from footman.filesystem.descriptors import DirectoryDescriptor, OwnedDescriptor
+from footman.filesystem.operations import DescriptorOps, PosixDescriptorOps
 from tests import host_acceptance_contract_support as h
 from tests import mcp_provenance as p
 
 DEFAULT_BASE = Path("/tmp/gorshochek/ephemeral/footman.git/host-acceptance")
 
 
-def read_accepted_report(path):
+def read_accepted_report(path, *, ops: DescriptorOps | None = None):
     """Read only the supplied report; validate its local completion envelope.
 
     Test-support readback, not full host acceptance/provenance verification.
@@ -47,19 +48,27 @@ def read_accepted_report(path):
         )
         return value
 
-    return p.read(path, transform=accept)
+    selected = PosixDescriptorOps() if ops is None else ops
+    return _read_path(path, selected, transform=accept, shared=_shared_path(path))
+
+
+def _shared_path(path):
+    path = Path(path)
+    return path.is_absolute() and ".." not in path.parts
 
 
 def _identity(info):
     return info.st_dev, info.st_ino
 
 
-def _check_base(owner, base, expected):
+def _check_base(owner, base, expected, ops):
     base = Path(base)
-    h.check(_identity(os.fstat(owner.fd)) == expected, "results base identity changed")
+    h.check(_identity(ops.fstat(owner.fd)) == expected, "results base identity changed")
     # Re-walk the parent securely: lstat(base) would still follow symlinks in
     # intermediate components, even if they lead back to this same inode.
-    with DirectoryDescriptor.open_secure_path(p.OPS, base.parent) as parent:
+    with DirectoryDescriptor.open_secure_path(
+        ops, base.parent, require_owner=not _shared_path(base)
+    ) as parent:
         info = parent.stat_child(base.name, follow_symlinks=False)
         h.check(
             stat.S_ISDIR(info.st_mode) and _identity(info) == expected,
@@ -67,26 +76,51 @@ def _check_base(owner, base, expected):
         )
 
 
-def _read_file(directory, name, expected):
+def _read_file(directory, name, expected, ops, *, transform=lambda data: data):
     """Borrow the directory; give the no-follow leaf fd exactly one owner."""
     base = directory.child_basename(name)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    ops = p.OPS
-    label = "results inventory file"
-    fd = os.open(base, flags, dir_fd=directory.fd)
+    label = "MCP input" if expected is None else "results inventory file"
+    fd = ops.openat(directory.fd, base, flags)
     with OwnedDescriptor(ops, fd, label=label) as owner:
-        info = os.fstat(owner.fd)
-        h.check(
-            stat.S_ISREG(info.st_mode) and _identity(info) == expected,
-            "results file identity changed",
-        )
+        info = ops.fstat(owner.fd)
+        if expected is None:
+            p.require(stat.S_ISREG(info.st_mode), "input must be a regular file")
+        else:
+            h.check(
+                stat.S_ISREG(info.st_mode) and _identity(info) == expected,
+                "results file identity changed",
+            )
         chunks = []
-        while chunk := os.read(owner.fd, 65536):
+        while chunk := ops.read(owner.fd, 65536):
             chunks.append(chunk)
-        return b"".join(chunks)
+        return transform(b"".join(chunks))
 
 
-def _inventory(owner):
+def _read_path(path, ops, *, transform=lambda data: data, shared=False):
+    with DirectoryDescriptor.open_secure_path(
+        ops, path.parent, require_owner=not shared
+    ) as parent:
+        return _read_file(parent, path.name, None, ops, transform=transform)
+
+
+def _write_evidence(path, data, ops):
+    with DirectoryDescriptor.open_secure_path(ops, path.parent) as parent:
+        label = "MCP exclusive evidence"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        name = parent.child_basename(path.name)
+        fd = ops.openat(parent.fd, name, flags, 0o600)
+        with OwnedDescriptor(ops, fd, label=label) as owner:
+            remaining = memoryview(data)
+            while remaining:
+                count = ops.write(owner.fd, remaining)
+                p.require(count > 0, "evidence write made no progress")
+                remaining = remaining[count:]
+            ops.fsync(owner.fd)
+        ops.fsync(parent.fd)
+
+
+def _inventory(owner, ops, *, shared=False):
     entries = []
 
     def visit(directory, relative):
@@ -101,19 +135,17 @@ def _inventory(owner):
             }
             if stat.S_ISDIR(info.st_mode):
                 record["kind"] = "directory"
-                with directory.open_directory(name) as child:
+                with directory.open_directory(name, require_owner=not shared) as child:
                     visit(child, path)
             elif stat.S_ISREG(info.st_mode):
                 record.update(
                     kind="file",
                     sha256=hashlib.sha256(
-                        _read_file(directory, name, _identity(info))
+                        _read_file(directory, name, _identity(info), ops)
                     ).hexdigest(),
                 )
             elif stat.S_ISLNK(info.st_mode):
-                record.update(
-                    kind="link", target=os.readlink(name, dir_fd=directory.fd)
-                )
+                record.update(kind="link", target=ops.readlinkat(directory.fd, name))
             else:
                 raise ValueError(f"unsupported results entry: {path}")
             entries.append(record)
@@ -122,19 +154,23 @@ def _inventory(owner):
     return sorted(entries, key=lambda entry: entry["path"])
 
 
-def _snapshot(base, expected_identity=None):
-    with DirectoryDescriptor.open_secure_path(p.OPS, base) as owner:
-        identity = _identity(os.fstat(owner.fd))
+def _snapshot(base, expected_identity, ops):
+    shared = _shared_path(base)
+    with DirectoryDescriptor.open_secure_path(
+        ops, base, require_owner=not shared
+    ) as owner:
+        identity = _identity(ops.fstat(owner.fd))
         expected = identity if expected_identity is None else expected_identity
-        _check_base(owner, base, expected)
-        entries = _inventory(owner)
-        _check_base(owner, base, expected)
+        _check_base(owner, base, expected, ops)
+        entries = _inventory(owner, ops, shared=shared)
+        _check_base(owner, base, expected, ops)
         return identity, entries
 
 
-def inventory(base, *, expected_identity=None):
+def inventory(base, *, expected_identity=None, ops: DescriptorOps | None = None):
     """Descriptor-relative traversal; no cache exclusions or link following."""
-    return _snapshot(base, expected_identity)[1]
+    selected = PosixDescriptorOps() if ops is None else ops
+    return _snapshot(base, expected_identity, selected)[1]
 
 
 def _preserved_subtree(entries, name):
@@ -146,7 +182,7 @@ def _preserved_subtree(entries, name):
     ]
 
 
-def _verify_preserved_leaf(directory, name, entry):
+def _verify_preserved_leaf(directory, name, entry, ops):
     info = directory.stat_child(name)
     kind = (
         "directory"
@@ -164,25 +200,25 @@ def _verify_preserved_leaf(directory, name, entry):
         "results changed since preservation",
     )
     if kind == "file":
-        data = _read_file(directory, name, (entry["device"], entry["inode"]))
+        data = _read_file(directory, name, (entry["device"], entry["inode"]), ops)
         h.check(
             hashlib.sha256(data).hexdigest() == entry["sha256"],
             "results changed since preservation",
         )
     elif kind == "link":
         h.check(
-            os.readlink(name, dir_fd=directory.fd) == entry["target"],
+            ops.readlinkat(directory.fd, name) == entry["target"],
             "results changed since preservation",
         )
 
 
-def _remove(parent, name, expected, preserved):
+def _remove(parent, name, expected, preserved, ops):
     """Delete only the preserved allowlist, never freshly discovered entries."""
     records = {entry["path"]: entry for entry in preserved}
     info = parent.stat_child(name)
     h.check((info.st_dev, info.st_ino) == expected, "owned run identity changed")
     with parent.open_directory(name) as child:
-        info = os.fstat(child.fd)
+        info = ops.fstat(child.fd)
         h.check(_identity(info) == expected, "owned run identity changed")
         h.check(
             records["."]["kind"] == "directory"
@@ -191,19 +227,22 @@ def _remove(parent, name, expected, preserved):
             "results changed since preservation",
         )
         contents = [entry for entry in preserved if entry["path"] != "."]
-        h.check(_inventory(child) == contents, "results changed since preservation")
+        h.check(
+            _inventory(child, ops) == contents, "results changed since preservation"
+        )
         names = sorted(child.list_names())
         allowed = sorted({entry["path"].split("/")[0] for entry in contents})
         h.check(names == allowed, "results changed since preservation")
         for leaf in names:
             entry = records[leaf]
-            _verify_preserved_leaf(child, leaf, entry)
+            _verify_preserved_leaf(child, leaf, entry, ops)
             if entry["kind"] == "directory":
                 _remove(
                     child,
                     leaf,
                     (entry["device"], entry["inode"]),
                     _preserved_subtree(contents, leaf),
+                    ops,
                 )
             else:
                 child.unlink_child(leaf)
@@ -224,7 +263,9 @@ class ResultsLedger:
         created_base_receipt=None,
         disposable_venv_profiles=(),
         quiescence=None,
+        ops: DescriptorOps | None = None,
     ):
+        self.ops = PosixDescriptorOps() if ops is None else ops
         # Opt-in only for the fixed prepared integration layout, never a broad
         # basename exclusion. All omitted payload bytes remain in the inventory
         # and the unchanged pre-deletion identity/content checks.
@@ -258,18 +299,18 @@ class ResultsLedger:
             h.check(
                 all(type(value) is int for value in expected), "invalid base receipt"
             )
-        self.base_identity, observed = _snapshot(self.base, expected)
+        self.base_identity, observed = _snapshot(self.base, expected, self.ops)
         # A successful exclusive mkdir receipt proves an initially empty base.
         # Descendants observed later still need independent reservation claims;
         # unknown entries remain unowned and prevent cleanup. Never rebind an
         # existing ledger to a replacement identity.
         self.before = observed if created_base_receipt is None else []
         if created_base_receipt is not None:
-            p.write(
+            self._write(
                 self.evidence / "created-base.json",
                 p.canonical({"receipt": created_base_receipt, "observed": observed}),
             )
-        p.write(
+        self._write(
             self.evidence / "base-identity.json",
             p.canonical({"path": str(self.base), "identity": self.base_identity}),
         )
@@ -278,7 +319,10 @@ class ResultsLedger:
         self.failure = None
         self.reconciliation_failure = None
         self.after = None
-        p.write(self.evidence / "before.json", p.canonical(self.before))
+        self._write(self.evidence / "before.json", p.canonical(self.before))
+
+    def _write(self, path, data):
+        _write_evidence(path, data, self.ops)
 
     def claim_receipt(self, receipt):
         h.check(
@@ -309,8 +353,10 @@ class ResultsLedger:
             all(entry["path"].split("/")[0] != path.name for entry in self.before),
             "pre-existing run is unowned",
         )
-        with DirectoryDescriptor.open_secure_path(p.OPS, self.base) as parent:
-            _check_base(parent, self.base, self.base_identity)
+        with DirectoryDescriptor.open_secure_path(
+            self.ops, self.base, require_owner=not _shared_path(self.base)
+        ) as parent:
+            _check_base(parent, self.base, self.base_identity, self.ops)
             info = parent.stat_child(path.name)
             h.check(stat.S_ISDIR(info.st_mode), "run must not be a symlink")
             if reservation_identity is not None:
@@ -318,9 +364,9 @@ class ResultsLedger:
                     _identity(info) == reservation_identity,
                     "reserved run identity changed",
                 )
-            _check_base(parent, self.base, self.base_identity)
+            _check_base(parent, self.base, self.base_identity, self.ops)
         self.claims[path.name] = _identity(info)
-        p.write(
+        self._write(
             self.evidence / ("claim-" + path.name + ".json"),
             p.canonical({"path": str(path), "identity": self.claims[path.name]}),
         )
@@ -348,7 +394,9 @@ class ResultsLedger:
                         selected = primary
                     if selected is not None:
                         raise selected
-            self.after = inventory(self.base, expected_identity=self.base_identity)
+            self.after = inventory(
+                self.base, expected_identity=self.base_identity, ops=self.ops
+            )
             omitted = {
                 f"{name}/{profile}/workspace/venv"
                 for name in self.claims
@@ -360,7 +408,7 @@ class ResultsLedger:
                 all(entries[path]["kind"] == "directory" for path in omitted),
                 "disposable venv root must be a directory",
             )
-            p.write(
+            self._write(
                 self.evidence / "after.json",
                 p.canonical(
                     {
@@ -393,22 +441,28 @@ class ResultsLedger:
                 ):
                     destination = retained / entry["path"]
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    data = p.read(self.base / entry["path"])
+                    data = _read_path(self.base / entry["path"], self.ops)
                     h.check(
                         hashlib.sha256(data).hexdigest() == entry["sha256"],
                         "results changed during preservation",
                     )
-                    p.write(destination, data)
+                    self._write(destination, data)
             failures = CleanupFailures(primary)
-            with DirectoryDescriptor.open_secure_path(p.OPS, self.base) as parent:
-                _check_base(parent, self.base, self.base_identity)
+            with DirectoryDescriptor.open_secure_path(
+                self.ops, self.base, require_owner=not _shared_path(self.base)
+            ) as parent:
+                _check_base(parent, self.base, self.base_identity, self.ops)
 
                 def remove_claim(name, identity):
-                    _check_base(parent, self.base, self.base_identity)
+                    _check_base(parent, self.base, self.base_identity, self.ops)
                     _remove(
-                        parent, name, identity, _preserved_subtree(self.after, name)
+                        parent,
+                        name,
+                        identity,
+                        _preserved_subtree(self.after, name),
+                        self.ops,
                     )
-                    _check_base(parent, self.base, self.base_identity)
+                    _check_base(parent, self.base, self.base_identity, self.ops)
 
                 for name, identity in self.claims.items():
                     failures.run(
@@ -418,13 +472,13 @@ class ResultsLedger:
                 selected = failures.complete()
                 if selected is not None:
                     raise selected
-                _check_base(parent, self.base, self.base_identity)
+                _check_base(parent, self.base, self.base_identity, self.ops)
             h.check(
-                inventory(self.base, expected_identity=self.base_identity)
+                inventory(self.base, expected_identity=self.base_identity, ops=self.ops)
                 == self.before,
                 "undeclared residue after cleanup",
             )
-            p.write(
+            self._write(
                 self.evidence / "reconciled.json",
                 p.canonical(
                     {

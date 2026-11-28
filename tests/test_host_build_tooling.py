@@ -287,7 +287,7 @@ def test_runner_preflight_failure_finalizes_outputs_status_and_report(
 
     monkeypatch.setattr(module, "checked_root", lambda *args: root)
     monkeypatch.setattr(module, "Tooling", lambda *args, **kwargs: tool)
-    monkeypatch.setattr(tool, "load", load)
+    monkeypatch.setattr(tool, "_load_bound_evidence", load)
     monkeypatch.setattr(tool, "write", write)
     monkeypatch.setattr(module, "compare_binding", compare)
     monkeypatch.setattr(module, "_archive_modules", archive)

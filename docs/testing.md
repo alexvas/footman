@@ -2528,6 +2528,53 @@ incomplete cleanup blocks acceptance. Retain the original outcome, correct the
 defect, and obtain explicit approval for any contract change or rollback. Do not
 renew a deadline, suppress the failure or automatically fall back to `-n 1`.
 
+## Shared-host acceptance descriptor wiring controls (P6)
+
+Run these registered node commands separately from the existing complete host suite:
+
+```sh
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_inputs_predict_without_command_coordinator -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_descriptor_adapter_drives_real_file_operations -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_descriptor_driver_preserves_lifecycle_authority -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_descriptor_driver_rejects_invalid_requests -n 1 --dist worksteal --tb=short -q
+```
+
+`AcceptanceInputs(root, *, ops=None)` acquires nothing at construction. Its
+read, child-read, prediction and dist inventory are the same operations exposed
+by `Tooling`, without creating a command coordinator. Existing consumers keep
+their deadlines and sole owners. The default remains owner-required; filesystem
+injection is not an access-policy or deletion override.
+
+The test driver uses checked fixture paths and external request/observation JSON;
+its child selects the prepared checkout's own foundation. Faults select an exact
+fixture path, an operation and a positive ordinal, and must actually fire.
+For the orchestrator entry only, the driver temporarily selects
+`scratch_root/orchestrator-results` and a bounded synthetic UUIDv7 sequence
+under that base. Tests declare the run and staging paths before launch. There
+is no production override or change to CLI randomness. Use executable doubles
+for build and Docker outcomes, and keep uninjected direct CLI coverage separate
+from driver observations. Cleanup observations do not establish real-host or
+cross-UID acceptance.
+
+## Shared-host acceptance owner-role controls (P7)
+
+These node-scoped checks simulate foreign directory ownership at the approved
+filesystem adapter; they do not prove real cross-UID or container access.
+The acceptance opt-outs apply only to validated checkout/input inventories,
+fixed-base parent capabilities and exact retained evidence reads. New runs,
+workspaces, evidence writes and runtime owners retain their owner checks. Read
+access to prior runs does not grant cleanup authority. An OS access refusal is
+still a failure; never repair permissions automatically. UID/GID/mode diagnostics
+do not substitute for content identity; independently tested source executable
+bits and retained run identity checks are unchanged.
+
+```sh
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_shared_profile_read_allows_foreign_owner -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_shared_roles_preserve_path_and_access_checks -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_shared_reads_grant_no_cleanup_authority -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_shared_role_release_preserves_failure_authority -n 1 --dist worksteal --tb=short -q
+```
+
 ## Future improvements to grouped G
 
 - **Marker classification guards and maintenance.** Tests own their classification

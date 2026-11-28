@@ -28,7 +28,11 @@ before source capture or export writes. They are path comparisons at those
 boundaries, **not** a lease against later renames: an authorized party could move
 an open directory after a check. Operators must protect storage parents against
 unauthorized renames or mutation. Writes remain relative to the acquired
-no-follow capabilities; this is not a hostile-code sandbox.
+no-follow capabilities; this is not a hostile-code sandbox. Runtime snapshot
+owner checks and retention remain unchanged by acceptance-only shared read
+roles. UID/GID and access-mode diagnostics describe the filesystem observation,
+not the source content identity or proof of access under another account; the
+reviewed Git file mode is still part of staged snapshot content.
 
 Reservations retain their sole directory owners and managed Git process owners.
 Closing a reservation releases capabilities once, including independent releases

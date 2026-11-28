@@ -171,20 +171,24 @@ class _Core:
             self.Outcome,
         ) = foundation
 
-    def read(self, path, transform=lambda data: data):
+    def read(self, path, transform=lambda data: data, *, shared_input=False):
         path = Path(path)
-        with self.Directory.open_secure_path(self.ops, path.parent) as parent:
+        with self.Directory.open_secure_path(
+            self.ops, path.parent, require_owner=not shared_input
+        ) as parent:
             return self.read_child(parent, path.name, transform)
 
     def read_child(self, parent, name, transform=lambda data: data):
         name = parent.child_basename(name)
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         label = "host orchestration input"
-        fd = os.open(name, flags, dir_fd=parent.fd)
+        fd = self.ops.openat(parent.fd, name, flags)
         with self.Descriptor(self.ops, fd, label=label) as owner:
-            _require(stat.S_ISREG(os.fstat(owner.fd).st_mode), "input must be regular")
+            _require(
+                stat.S_ISREG(self.ops.fstat(owner.fd).st_mode), "input must be regular"
+            )
             chunks = []
-            while chunk := os.read(owner.fd, 65536):
+            while chunk := self.ops.read(owner.fd, 65536):
                 chunks.append(chunk)
             return transform(b"".join(chunks))
 
@@ -195,15 +199,15 @@ class _Core:
         name = parent.child_basename(name)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         label = "host orchestration evidence"
-        fd = os.open(name, flags, 0o600, dir_fd=parent.fd)
+        fd = self.ops.openat(parent.fd, name, flags, 0o600)
         with self.Descriptor(self.ops, fd, label=label) as owner:
             remaining = memoryview(data)
             while remaining:
-                count = os.write(owner.fd, remaining)
+                count = self.ops.write(owner.fd, remaining)
                 _require(count > 0, "evidence write made no progress")
                 remaining = remaining[count:]
-            os.fsync(owner.fd)
-        os.fsync(parent.fd)
+            self.ops.fsync(owner.fd)
+        self.ops.fsync(parent.fd)
 
     def write(self, path, data):
         with self.Directory.open_secure_path(self.ops, path.parent) as parent:
@@ -227,7 +231,11 @@ class _Core:
         return paths
 
     def mkdir(self, path):
-        with self.Directory.open_secure_path(self.ops, path.parent) as parent:
+        # Only the fixed base is shared; the new child capability is still
+        # validated by create_directory with its owner-required default.
+        with self.Directory.open_secure_path(
+            self.ops, path.parent, require_owner=path.parent != Path(_RESULTS_BASE)
+        ) as parent:
             with parent.create_directory(path.name, mode=0o700):
                 pass
 
@@ -238,14 +246,9 @@ class _Core:
         try:
             with self.Directory.open_secure_path(self.ops, run) as directory:
                 self.write_child(directory, temporary, data)
-                os.replace(
-                    temporary,
-                    "report.json",
-                    src_dir_fd=directory.fd,
-                    dst_dir_fd=directory.fd,
-                )
+                self.ops.replaceat(directory.fd, temporary, directory.fd, "report.json")
                 replaced = True
-                os.fsync(directory.fd)
+                self.ops.fsync(directory.fd)
             _require(self.read(run / "report.json") == data, "report readback mismatch")
         except BaseException as primary:
             if replaced:
@@ -256,13 +259,13 @@ class _Core:
                 # reuse that fd, retry close or follow an absolute-path alias.
                 def quarantine():
                     with self.Directory.open_secure_path(self.ops, run) as directory:
-                        os.replace(
+                        self.ops.replaceat(
+                            directory.fd,
                             "report.json",
+                            directory.fd,
                             temporary + ".failed",
-                            src_dir_fd=directory.fd,
-                            dst_dir_fd=directory.fd,
                         )
-                        os.fsync(directory.fd)
+                        self.ops.fsync(directory.fd)
 
                 failures = CleanupFailures(primary)
                 failures.run(quarantine, ordinary=(Exception,))
@@ -273,6 +276,7 @@ class _Core:
 
     def inventory(self, roots):
         records = []
+        shared = roots in (_SOURCE_ROOTS, _BUILD_ROOTS)
         excluded = _CACHES if roots == _BUILD_ROOTS else _SOURCE_CACHES
 
         def visit(directory, name, relative):
@@ -281,7 +285,10 @@ class _Core:
             if stat.S_ISLNK(info.st_mode):
                 records.append(
                     value
-                    | {"kind": "link", "target": os.readlink(name, dir_fd=directory.fd)}
+                    | {
+                        "kind": "link",
+                        "target": self.ops.readlinkat(directory.fd, name),
+                    }
                 )
             elif stat.S_ISREG(info.st_mode):
                 records.append(
@@ -297,14 +304,16 @@ class _Core:
                 )
             elif stat.S_ISDIR(info.st_mode):
                 records.append(value | {"kind": "directory"})
-                with directory.open_directory(name) as child:
+                with directory.open_directory(name, require_owner=not shared) as child:
                     for nested in sorted(child.list_names()):
                         if nested not in excluded:
                             visit(child, nested, relative + "/" + nested)
             else:
                 raise ValueError("unsupported identity node: " + relative)
 
-        with self.Directory.open_secure_path(self.ops, self.root) as directory:
+        with self.Directory.open_secure_path(
+            self.ops, self.root, require_owner=not shared
+        ) as directory:
             for name in roots:
                 base = name.rstrip("/")
                 info = directory.stat_child(base)
@@ -447,7 +456,7 @@ def _runner_target(core):
         and path.parents[1] == core.root,
         "unsafe runner root",
     )
-    data = core.read(path)
+    data = core.read(path, shared_input=True)
     # Loader inputs are checked against this root's recorded inventory before
     # execution, not an ambient import name or an installed scripts package.
     _, inventory = core.inventory(_SOURCE_ROOTS)
@@ -531,7 +540,7 @@ def _import_safe(nodes):
 
 def _load_host_runner(core, observation=None):
     path, digest = _runner_target(core)
-    source = core.read(path)
+    source = core.read(path, shared_input=True)
     _require(
         hashlib.sha256(source).hexdigest() == digest,
         "runner source changed before load",
@@ -825,7 +834,9 @@ def main(argv=None):
     status, changes, _ = core.command(["git", "status", "--porcelain"])
     _require(status == 0, "cannot observe local changes")
     base = Path(_RESULTS_BASE)
-    with core.Directory.open_secure_path(core.ops, base.parent) as parent:
+    with core.Directory.open_secure_path(
+        core.ops, base.parent, require_owner=False
+    ) as parent:
         try:
             parent.stat_child(base.name)
         except FileNotFoundError:
@@ -924,7 +935,7 @@ def main(argv=None):
                     "invalid manifest-selected wheel",
                 )
                 _require(
-                    hashlib.sha256(core.read(wheel)).hexdigest()
+                    hashlib.sha256(core.read(wheel, shared_input=True)).hexdigest()
                     == manifest["wheel_sha256"],
                     "wheel digest mismatch",
                 )

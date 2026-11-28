@@ -153,6 +153,49 @@ def test_work(admission):
 """
 
 
+MUTEX_IDENTITY = r"""
+import os
+import time
+from pathlib import Path
+import pytest
+from tests import mcp_provenance as p
+from tests.admission_support import AdmissionPool, PosixAdmissionSystem, SessionAdmission
+from footman.filesystem.operations import PosixDescriptorOps
+
+class MutexPathCaptured(Exception):
+    pass
+
+@pytest.mark.parametrize('item', range(6))
+def test_identity(item, admission, request, tmp_path_factory):
+    worker = request.config.workerinput['workerid']
+    base = tmp_path_factory.getbasetemp()
+    pool = admission.shared_pool
+    captured = []
+    class CaptureOps(PosixDescriptorOps):
+        def openat(self, directory_fd, name, flags, mode=0):
+            if not flags & os.O_DIRECTORY:
+                assert directory_fd is not None
+                parent = Path(os.readlink(f'/proc/self/fd/{directory_fd}'))
+                captured.append(str(parent / name))
+                raise MutexPathCaptured
+            return super().openat(directory_fd, name, flags, mode)
+    provider = SessionAdmission(shared_pool=AdmissionPool(
+        directory=pool.directory, capacity=pool.capacity,
+        system=PosixAdmissionSystem(descriptors=CaptureOps()),
+    ))
+    with pytest.raises(MutexPathCaptured):
+        with provider.mutex('fixed_results_base', deadline=time.monotonic() + 5):
+            pytest.fail('live lock was entered')
+    assert len(captured) == 1
+    def identity(path):
+        info = path.stat()
+        return {'path': str(path), 'device': info.st_dev, 'inode': info.st_ino}
+    value = {'worker_id': worker, 'basetemp': identity(base),
+             'namespace': identity(base.parent), 'attempted_lock_path': captured[0]}
+    p.write_observation(Path(__file__).parent / f'identity-{item}.json', p.canonical(value))
+"""
+
+
 def prepare(root, *, mode, scenario="tracer"):
     repository = Path(__file__).resolve().parents[1]
     workspace = root / "inner"
@@ -170,6 +213,7 @@ def prepare(root, *, mode, scenario="tracer"):
         "tracer": TRACER,
         "replacement": TRACER + REPLACEMENT,
         "work": WORK,
+        "mutex-identity": MUTEX_IDENTITY,
     }[scenario]
     p.write(test, source.encode())
     argv = [

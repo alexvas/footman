@@ -163,6 +163,75 @@ def assert_registered_suite(text, modules):
     return workers[0]
 
 
+ADMISSION_MODULE = "tests/test_admission_pool.py"
+
+
+def assert_admission_registration(text):
+    assert assert_registered_suite(text, (ADMISSION_MODULE,)) == 8, (
+        "the complete Admission suite requires eight workers"
+    )
+
+
+def test_admission_suite_registration():
+    assert_admission_registration((REPO_ROOT / "docs/testing.md").read_text())
+
+
+def admission_registration_example(*commands):
+    body = "\n".join((gate_examples(), *commands))
+    return f"```sh\n{body}\n```\n"
+
+
+def admission_registration_command(workers, *, target=ADMISSION_MODULE):
+    return f".venv/bin/python -m pytest {target} -n {workers} --dist worksteal --tb=short -q"
+
+
+@pytest.mark.parametrize("duplicate_workers", [1, 2, 8])
+def test_admission_suite_registration_rejects_duplicate_full_commands(
+    duplicate_workers, monkeypatch
+):
+    from tests import test_host_acceptance_contracts as host
+
+    path = REPO_ROOT / "docs/testing.md"
+    original = host.p.read
+    guide = original(path).decode()
+    command = r"(?m)^(\.venv/bin/python -m pytest tests/test_host_acceptance_contracts\.py -n )\d+"
+    row = r"(?m)^(\| 12 \| [^\n]+ \| )\d+( \|)$"
+    guide, commands = re.subn(command, r"\g<1>8", guide)
+    guide, rows = re.subn(row, r"\g<1>8\2", guide)
+    assert (commands, rows) == (1, 1)
+
+    def read(target):
+        return guide.encode() if target == path else original(target)
+
+    monkeypatch.setattr(host.p, "read", read)
+    host.test_host_interfaces_are_registered_before_red()
+    guide, rows = re.subn(row, r"\g<1>2\2", guide)
+    assert rows == 1
+    with pytest.raises(AssertionError):
+        host.test_host_interfaces_are_registered_before_red()
+
+    text = admission_registration_example(
+        admission_registration_command(8),
+        admission_registration_command(duplicate_workers),
+    )
+    with pytest.raises(AssertionError, match="register exactly one complete suite"):
+        assert_admission_registration(text)
+
+
+def test_admission_suite_registration_rejects_wrong_worker_count():
+    text = admission_registration_example(admission_registration_command(1))
+    with pytest.raises(AssertionError, match="requires eight workers"):
+        assert_admission_registration(text)
+
+
+def test_admission_suite_registration_allows_node_scoped_identity_command():
+    text = admission_registration_example(
+        admission_registration_command(8),
+        admission_registration_command(2, target=f"{ADMISSION_MODULE}::test_identity"),
+    )
+    assert_admission_registration(text)
+
+
 @pytest.mark.parametrize("workers", [1, 2, 8, 16, 32])
 @pytest.mark.parametrize("spelling", ["-n {}", "-n{}", "-n={}"])
 def test_registered_suite_observes_documented_worker_allocation(workers, spelling):

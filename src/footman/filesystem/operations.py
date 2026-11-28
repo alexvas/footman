@@ -47,6 +47,22 @@ class DescriptorOps(Protocol):
 
     def rmdirat(self, directory_fd: int, name: str) -> None: ...
 
+    def read(self, fd: int, count: int) -> bytes: ...
+
+    def write(self, fd: int, data: bytes | bytearray | memoryview) -> int: ...
+
+    def fsync(self, fd: int) -> None: ...
+
+    def replaceat(
+        self,
+        src_directory_fd: int | None,
+        src_name: str,
+        dst_directory_fd: int | None,
+        dst_name: str,
+    ) -> None: ...
+
+    def readlinkat(self, directory_fd: int | None, name: str) -> str: ...
+
 
 class PosixDescriptorOps:
     """Production ``DescriptorOps`` adapter over descriptor-relative ``os``."""
@@ -91,3 +107,26 @@ class PosixDescriptorOps:
 
     def rmdirat(self, directory_fd: int, name: str) -> None:
         os.rmdir(name, dir_fd=directory_fd)
+
+    def read(self, fd: int, count: int) -> bytes:
+        return os.read(fd, count)
+
+    def write(self, fd: int, data: bytes | bytearray | memoryview) -> int:
+        return os.write(fd, data)
+
+    def fsync(self, fd: int) -> None:
+        return os.fsync(fd)
+
+    def replaceat(
+        self,
+        src_directory_fd: int | None,
+        src_name: str,
+        dst_directory_fd: int | None,
+        dst_name: str,
+    ) -> None:
+        return os.replace(
+            src_name, dst_name, src_dir_fd=src_directory_fd, dst_dir_fd=dst_directory_fd
+        )
+
+    def readlinkat(self, directory_fd: int | None, name: str) -> str:
+        return os.readlink(name, dir_fd=directory_fd)

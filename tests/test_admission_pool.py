@@ -202,6 +202,356 @@ class RecordingSystem(PosixAdmissionSystem):
         return acquired
 
 
+def test_named_mutex_names_and_cpu_pool_are_independent(tmp_path):
+    ops = RecordingDescriptors(tmp_path)
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(
+            directory=tmp_path, capacity=1, system=RecordingSystem(descriptors=ops)
+        )
+    )
+    deadline = time.monotonic() + 5
+    with provider.mutex("independence_first", deadline=deadline) as first:
+        assert first is None
+        with provider.mutex("independence_second", deadline=deadline) as second:
+            assert second is None
+            with provider.shared_pool.acquire(deadline=deadline) as slot:
+                assert slot is None
+                assert ops.events.count(("acquired", "slot")) == 3
+                assert not any(event == ("close", "slot") for event in ops.events)
+    assert ops.slot_names == [
+        "admission-mutex-independence_first.lock",
+        "admission-mutex-independence_second.lock",
+        "admission-slot-0.lock",
+    ]
+    assert_released(ops)
+
+
+def test_named_mutex_construction_acquires_no_resources(tmp_path):
+    missing = tmp_path / "not-created"
+    ops = RecordingDescriptors(tmp_path)
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(
+            directory=missing, capacity=1, system=RecordingSystem(descriptors=ops)
+        )
+    )
+    provider.mutex("construction", deadline=0)
+    assert not ops.events
+    assert not missing.exists()
+
+
+@pytest.mark.parametrize(
+    "name,deadline,error",
+    [
+        (None, 1, TypeError),
+        (b"name", 1, TypeError),
+        ("", 1, ValueError),
+        ("Upper", 1, ValueError),
+        ("a/b", 1, ValueError),
+        ("a\\b", 1, ValueError),
+        ("a\n", 1, ValueError),
+        ("é", 1, ValueError),
+        ("a" * 65, 1, ValueError),
+        ("1name", 1, ValueError),
+        ("valid", True, TypeError),
+        ("valid", "1", TypeError),
+        ("valid", float("inf"), ValueError),
+        ("valid", float("-inf"), ValueError),
+        ("valid", float("nan"), ValueError),
+    ],
+)
+def test_named_mutex_rejects_invalid_arguments_before_acquisition(
+    tmp_path, name, deadline, error
+):
+    ops = RecordingDescriptors(tmp_path)
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(
+            directory=tmp_path,
+            capacity=1,
+            system=RecordingSystem(descriptors=ops),
+        )
+    )
+    context = provider.mutex(name, deadline=deadline)
+    with pytest.raises(error):
+        with context:
+            pytest.fail("invalid mutex entered")
+    assert not ops.events
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_named_mutex_context_is_single_use(tmp_path, failed):
+    ops = RecordingDescriptors(tmp_path)
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(
+            directory=tmp_path,
+            capacity=1,
+            system=RecordingSystem(descriptors=ops),
+        )
+    )
+    context = provider.mutex("a" * 64, deadline=0 if failed else time.monotonic() + 5)
+    if failed:
+        with pytest.raises(TimeoutError):
+            with context:
+                pytest.fail("expired mutex entered")
+    else:
+        with context:
+            pass
+    assert_released(ops)
+    before = list(ops.events)
+    with pytest.raises(RuntimeError, match="single-use"):
+        with context:
+            pytest.fail("reused mutex entered")
+    assert ops.events == before
+
+
+@pytest.mark.parametrize("already_held", [True, False])
+def test_named_mutex_same_process_contexts_contend_until_deadline(
+    tmp_path, already_held
+):
+    class Clock(RecordingSystem):
+        times = iter([10.0, 10.005])
+
+        def monotonic(self):
+            return next(self.times)
+
+    ops = RecordingDescriptors(tmp_path)
+    holder = SessionAdmission(shared_pool=AdmissionPool(directory=tmp_path, capacity=1))
+    contender = SessionAdmission(
+        shared_pool=AdmissionPool(
+            directory=tmp_path,
+            capacity=1,
+            system=Clock(descriptors=ops),
+        )
+    )
+    path = tmp_path / "admission-mutex-contention.lock"
+    with ExitStack() as stack:
+        if already_held:
+            stack.enter_context(
+                holder.mutex("contention", deadline=time.monotonic() + 5)
+            )
+            original = path.stat()
+        with pytest.raises(TimeoutError):
+            with contender.mutex("contention", deadline=10.005):
+                pytest.fail("contender entered at its deadline")
+        if not already_held:
+            original = path.stat()
+        assert (("busy" if already_held else "acquired"), "slot") in ops.events
+        assert not any(action == "sleep" for action, _ in ops.events)
+    with holder.mutex("contention", deadline=time.monotonic() + 5):
+        pass
+    current = path.stat()
+    assert (current.st_dev, current.st_ino) == (original.st_dev, original.st_ino)
+    assert_released(ops)
+
+
+@pytest.mark.parametrize(
+    "case", ["metadata:operation-close", "body:sole-close", "body:interruption"]
+)
+def test_named_mutex_release_preserves_failure_authority(tmp_path, case):
+    assert_named_mutex_cleanup(tmp_path, case)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "body:repeat",
+        "directory:operation-close",
+        "directory:sole-close",
+        "directory:interruption",
+        "directory:repeat",
+        "namespace-child-open:operation-close",
+    ],
+)
+def test_named_mutex_cleanup_is_once_only_and_independent(tmp_path, case):
+    assert_named_mutex_cleanup(tmp_path, case)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory", "fifo", "foreign"])
+@pytest.mark.parametrize("named", [False, True])
+def test_named_mutex_and_pool_share_safe_acquisition_policy(tmp_path, kind, named):
+    class Metadata(RecordingDescriptors):
+        def fstat(self, fd):
+            info = super().fstat(fd)
+            if kind == "foreign" and stat.S_ISREG(info.st_mode):
+                fields = list(info)
+                fields[4] = os.geteuid() + 1
+                return os.stat_result(fields)
+            return info
+
+    ops = Metadata(tmp_path)
+    pool = AdmissionPool(
+        directory=tmp_path, capacity=1, system=RecordingSystem(descriptors=ops)
+    )
+    path = tmp_path / (
+        "admission-mutex-unsafe.lock" if named else "admission-slot-0.lock"
+    )
+    if kind == "symlink":
+        path.symlink_to(tmp_path / "missing")
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        mcp_provenance.write(path, b"untouched")
+    before = path.lstat()
+    deadline = time.monotonic() + 5
+    context = (
+        SessionAdmission(shared_pool=pool).mutex("unsafe", deadline=deadline)
+        if named
+        else pool.acquire(deadline=deadline)
+    )
+    with pytest.raises(UnsafeDescriptorError):
+        with context:
+            pytest.fail("unsafe lock node admitted")
+    assert ("attempt", "slot") not in ops.events
+    after = path.lstat()
+    assert (after.st_dev, after.st_ino, after.st_mode) == (
+        before.st_dev,
+        before.st_ino,
+        before.st_mode,
+    )
+    assert_released(ops)
+
+
+def test_named_mutex_workers_select_same_namespace_without_live_open(tmp_path):
+    from tests import admission_session_support as session
+
+    inputs = session.prepare(tmp_path, mode=["-n", "2"], scenario="mutex-identity")
+    stdout = bytearray()
+
+    def observe(stream, data):
+        if stream is ProcessStream.STDOUT:
+            stdout.extend(data)
+
+    with OwnedProcess.launch(
+        inputs["argv"],
+        deadline_seconds=20,
+        grace_seconds=2,
+        popen_kwargs={"cwd": str(inputs["workspace"]), "env": inputs["env"]},
+    ) as child:
+        result = child.stream(observe)
+    assert child.wait_cleanup(0).complete
+    assert not result.lifecycle.failures
+    assert result.returncode == 0 and not result.timed_out, (
+        stdout.decode("utf-8", "replace"),
+        result.stderr.decode("utf-8", "replace"),
+    )
+    observations = [
+        mcp_provenance.load(inputs["workspace"] / f"identity-{item}.json")
+        for item in range(6)
+    ]
+    workers = {}
+    namespace = inputs["base"]
+    info = namespace.stat()
+    expected = {"path": str(namespace), "device": info.st_dev, "inode": info.st_ino}
+    lock = namespace / "admission-mutex-fixed_results_base.lock"
+    for observation in observations:
+        assert observation["namespace"] == expected
+        assert observation["attempted_lock_path"] == str(lock)
+        base = Path(observation["basetemp"]["path"])
+        assert base.parent == namespace
+        stat_info = base.stat()
+        identity = (str(base), stat_info.st_dev, stat_info.st_ino)
+        assert observation["basetemp"] == dict(
+            zip(("path", "device", "inode"), identity, strict=True)
+        )
+        worker = observation["worker_id"]
+        assert workers.setdefault(worker, identity) == identity
+    assert set(workers) == {"gw0", "gw1"}
+    assert len({identity[1:] for identity in workers.values()}) == 2
+    assert len({identity[0] for identity in workers.values()}) == 2
+    assert not lock.exists()
+
+
+def test_named_mutex_uncontended_acquisition_measurements(tmp_path, admission):
+    directory = admission.shared_pool.directory
+    samples = []
+    envelope = 5.0
+    pending = {}
+
+    class Timing(RecordingSystem):
+        def try_lock_exclusive(self, fd):
+            pending.setdefault("first_attempt", time.monotonic())
+            acquired = super().try_lock_exclusive(fd)
+            pending["flock"] = acquired
+            if acquired:
+                pending["acquired"] = time.monotonic()
+            return acquired
+
+    ops = RecordingDescriptors(directory)
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(
+            directory=directory,
+            capacity=admission.shared_pool.capacity,
+            system=Timing(descriptors=ops),
+        )
+    )
+
+    def measure(name, mode):
+        pending.clear()
+        path = directory / f"admission-mutex-{name}.lock"
+        assert path.exists() == (mode == "warm")
+        mark = len(ops.events)
+        requested = time.monotonic()
+        pending.update(mode=mode, name=name, requested=requested)
+        try:
+            with provider.mutex(name, deadline=requested + envelope):
+                pending["entered"] = time.monotonic()
+            pending["released"] = time.monotonic()
+            events = ops.events[mark:]
+            assert events.count(("attempt", "slot")) == 1 and pending["flock"]
+            assert events.count(("close", "slot")) == 1
+            assert_released(ops)
+            pending["cleanup_complete"] = True
+        except BaseException as error:
+            pending["error"] = type(error).__name__ + ": " + str(error)
+            raise
+        finally:
+            samples.append(dict(pending))
+
+    try:
+        for number in range(30):
+            measure(f"budget_cold_{number:02}", "cold")
+        warm_name = "budget_warm"
+        measure(warm_name, "warm-up")
+        warm = directory / f"admission-mutex-{warm_name}.lock"
+        initial = warm.stat()
+        for _ in range(30):
+            measure(warm_name, "warm")
+            current = warm.stat()
+            assert (current.st_dev, current.st_ino) == (initial.st_dev, initial.st_ino)
+    finally:
+        mcp_provenance.write(
+            tmp_path / "mutex-acquisition-samples.json",
+            mcp_provenance.canonical(
+                {"envelope_seconds": envelope, "samples": samples}
+            ),
+        )
+
+
+@pytest.mark.parametrize("when", ["past", "exact", "after-acquisition"])
+def test_named_mutex_original_deadline_prevents_protected_entry(tmp_path, when):
+    class Clock(RecordingSystem):
+        times = iter({"past": [11], "exact": [10], "after-acquisition": [9, 10]}[when])
+
+        def monotonic(self):
+            return next(self.times)
+
+    ops = RecordingDescriptors(tmp_path)
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(
+            directory=tmp_path,
+            capacity=1,
+            system=Clock(descriptors=ops),
+        )
+    )
+    with pytest.raises(TimeoutError):
+        with provider.mutex("budget_expiry", deadline=10):
+            pytest.fail("expired mutex entered protected work")
+    assert (("acquired", "slot") in ops.events) == (when == "after-acquisition")
+    assert not any(action == "sleep" for action, _ in ops.events)
+    assert_released(ops)
+
+
 def assert_released(ops):
     assert not ops.live
     assert sorted(ops.closed) == sorted(ops.opened)
@@ -268,6 +618,10 @@ def test_pool_admits_and_releases(tmp_path, case):
 
 @pytest.mark.parametrize("case", [*CASES[1:], "namespace-child-open:operation-close"])
 def test_named_mutex_tracer_cleanup_authority(tmp_path, case):
+    assert_named_mutex_cleanup(tmp_path, case)
+
+
+def assert_named_mutex_cleanup(tmp_path, case):
     if case == "namespace-child-open:operation-close":
         assert_mutex_namespace_open_cleanup(tmp_path)
         return

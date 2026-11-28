@@ -23,6 +23,7 @@ from footman.filesystem.descriptors import (
     OwnedDescriptor,
     UnsafeDescriptorError,
 )
+from tests.foundation_borrowed_ops import source_without_borrowed_fsync
 from tests.foundation_imports import FOUNDATION_MODULES, assert_foundation_imports
 
 _LIVE_FD = 7
@@ -104,6 +105,27 @@ class _RecordingOps:
         error = self.close_errors.get(fd, self.close_error)
         if error is not None:
             raise error
+
+    def read(self, fd: int, count: int) -> bytes:
+        raise AssertionError("unexpected read on a synthetic descriptor")
+
+    def write(self, fd: int, data: bytes | bytearray | memoryview) -> int:
+        raise AssertionError("unexpected write on a synthetic descriptor")
+
+    def fsync(self, fd: int) -> None:
+        raise AssertionError("unexpected fsync on a synthetic descriptor")
+
+    def replaceat(
+        self,
+        src_directory_fd: int | None,
+        src_name: str,
+        dst_directory_fd: int | None,
+        dst_name: str,
+    ) -> None:
+        raise AssertionError("unexpected replaceat on a synthetic descriptor")
+
+    def readlinkat(self, directory_fd: int | None, name: str) -> str:
+        raise AssertionError("unexpected readlinkat on a synthetic descriptor")
 
 
 def _owned(
@@ -431,7 +453,12 @@ class FoundationAuthorityBoundaryTests(unittest.TestCase):
             source = (_FOUNDATION / filename).read_text(encoding="utf-8")
             for token in tokens:
                 with self.subTest(module=filename, token=token):
-                    self.assertNotIn(token, source)
+                    if token == "os.fsync":
+                        self.assertNotIn(
+                            token, source_without_borrowed_fsync(filename, source)
+                        )
+                    else:
+                        self.assertNotIn(token, source)
 
     def test_no_recursive_functions(self) -> None:
         for filename in self._MODULES:

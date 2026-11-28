@@ -24,6 +24,7 @@ from footman.filesystem.descriptors import (
     OwnedDescriptor,
     UnsafeDescriptorError,
 )
+from tests.foundation_borrowed_ops import borrowed_policy_nodes
 
 _REPO = Path(__file__).resolve().parents[1]
 _FOUNDATION = _REPO / "src" / "footman" / "filesystem"
@@ -171,6 +172,27 @@ class _FakeOps:
         error = self.rmdirat_errors.get(name)
         if error is not None:
             raise error
+
+    def read(self, fd: int, count: int) -> bytes:
+        raise AssertionError("unexpected read on a synthetic descriptor")
+
+    def write(self, fd: int, data: bytes | bytearray | memoryview) -> int:
+        raise AssertionError("unexpected write on a synthetic descriptor")
+
+    def fsync(self, fd: int) -> None:
+        raise AssertionError("unexpected fsync on a synthetic descriptor")
+
+    def replaceat(
+        self,
+        src_directory_fd: int | None,
+        src_name: str,
+        dst_directory_fd: int | None,
+        dst_name: str,
+    ) -> None:
+        raise AssertionError("unexpected replaceat on a synthetic descriptor")
+
+    def readlinkat(self, directory_fd: int | None, name: str) -> str:
+        raise AssertionError("unexpected readlinkat on a synthetic descriptor")
 
 
 def _adopt_parent(ops: _FakeOps) -> DirectoryDescriptor:
@@ -1059,14 +1081,17 @@ class FoundationApiSurfaceTests(unittest.TestCase):
 
     def test_no_forbidden_public_definition_names(self) -> None:
         for filename in self._EXPECTED_PUBLIC:
-            for node in ast.walk(self._tree(filename)):
+            tree = self._tree(filename)
+            approved, _ = borrowed_policy_nodes(filename, tree)
+            for node in ast.walk(tree):
                 if not isinstance(
                     node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
                 ):
                     continue
                 for token in self._FORBIDDEN_DEFINITION_SUBSTRINGS:
                     with self.subTest(module=filename, name=node.name, token=token):
-                        self.assertNotIn(token, node.name.lower())
+                        if token != "fsync" or node not in approved:
+                            self.assertNotIn(token, node.name.lower())
 
     def test_no_recursive_traversal_durability_or_locking_operations(self) -> None:
         forbidden_attrs = {
@@ -1082,6 +1107,7 @@ class FoundationApiSurfaceTests(unittest.TestCase):
         forbidden_modules = {"shutil", "fcntl"}
         for filename in self._EXPECTED_PUBLIC:
             tree = self._tree(filename)
+            _, approved = borrowed_policy_nodes(filename, tree)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
@@ -1097,7 +1123,31 @@ class FoundationApiSurfaceTests(unittest.TestCase):
                 ):
                     if node.value.id == "os":
                         with self.subTest(module=filename, attribute=node.attr):
-                            self.assertNotIn(node.attr, forbidden_attrs)
+                            if node not in approved:
+                                self.assertNotIn(node.attr, forbidden_attrs)
+
+    def test_borrowed_policy_exclusions_remain_exact(self) -> None:
+        allowed = "class PosixDescriptorOps:\n    def fsync(self, fd: int) -> None:\n        return os.fsync(fd)\n"
+        definitions, attributes = borrowed_policy_nodes(
+            "operations.py", ast.parse(allowed)
+        )
+        self.assertEqual({node.name for node in definitions}, {"fsync"})
+        self.assertEqual({node.attr for node in attributes}, {"fsync"})
+        for filename, source in (
+            ("descriptors.py", allowed),
+            ("operations.py", allowed.replace("PosixDescriptorOps", "Other")),
+            (
+                "operations.py",
+                allowed.replace(
+                    "return os.fsync(fd)", "os.fsync(fd)\n        return os.fsync(fd)"
+                ),
+            ),
+            ("operations.py", allowed.replace("fsync(fd)", "fsync(9)")),
+        ):
+            with self.subTest(filename=filename, source=source):
+                self.assertEqual(
+                    borrowed_policy_nodes(filename, ast.parse(source)), (set(), set())
+                )
 
     def test_package_initializer_exposes_no_aggregate_api(self) -> None:
         self.assertEqual(self._tree("__init__.py").body, [])

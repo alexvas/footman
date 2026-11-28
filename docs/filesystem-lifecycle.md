@@ -61,6 +61,26 @@ Before writing a descriptor-owning branch, answer every question below.
    the final owner release. Never close a raw descriptor number while a
    worker can still use it.
 
+## Borrowed descriptor operations
+
+Use `footman.filesystem.operations.DescriptorOps` for injectable filesystem
+calls. The POSIX adapter delegates each borrowed operation once:
+
+- `read(fd, count)` returns raw bytes, including short reads and EOF.
+- `write(fd, data)` forwards the original `bytes`, `bytearray`, or `memoryview`
+  and returns the raw count, including short writes.
+- `fsync(fd)` synchronizes the supplied file or directory descriptor.
+- `replaceat(src_directory_fd, src_name, dst_directory_fd, dst_name)` delegates
+  both names and directory fds to `os.replace`.
+- `readlinkat(directory_fd, name)` returns the original string link target
+  without following or normalizing it.
+
+`None` directory descriptors and absolute names preserve OS semantics. The
+adapter does not acquire or release a descriptor, change flags, wrap errors,
+retry, complete short I/O, or add authorization. Callers retain complete-I/O
+loops, synchronization order, path validation and mutation policy, and the
+existing filesystem owners retain sole release authority.
+
 ## Ownership-refusal diagnostics
 
 A foreign-owned directory still fails closed with `UnsafeDescriptorError`.

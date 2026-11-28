@@ -14,7 +14,12 @@ import os
 import stat
 import tempfile
 import unittest
+from pathlib import Path
+from typing import get_type_hints
 
+import pytest
+
+from footman.filesystem.descriptors import DirectoryDescriptor, OwnedDescriptor
 from footman.filesystem.operations import DescriptorOps, PosixDescriptorOps
 
 _OPS_NAMES = (
@@ -76,6 +81,287 @@ _DESIGN_SIGNATURES: dict[str, list[tuple[str, object, object]]] = {
         ("name", _POK, _EMPTY),
     ],
 }
+
+
+def _publication(root, ops, payload, *, owners=None):
+    observed = bytearray()
+    with DirectoryDescriptor.open_secure_path(ops, root) as directory:
+        if owners is not None:
+            owners.append(directory)
+        with OwnedDescriptor(
+            ops,
+            ops.openat(
+                directory.fd, "incoming", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+            ),
+            label="publication writer",
+        ) as writer:
+            if owners is not None:
+                owners.append(writer)
+            remaining = memoryview(payload)
+            while remaining:
+                count = ops.write(writer.fd, remaining)
+                assert 0 < count <= len(remaining)
+                remaining = remaining[count:]
+            ops.fsync(writer.fd)
+        ops.replaceat(directory.fd, "incoming", directory.fd, "published")
+        ops.fsync(directory.fd)
+        with OwnedDescriptor(
+            ops,
+            ops.openat(directory.fd, "published", os.O_RDONLY),
+            label="publication reader",
+        ) as reader:
+            if owners is not None:
+                owners.append(reader)
+            while chunk := ops.read(reader.fd, 3):
+                observed.extend(chunk)
+        relative = ops.readlinkat(directory.fd, "pointer")
+        absolute = ops.readlinkat(None, str(root / "pointer"))
+    return bytes(observed), relative, absolute
+
+
+def test_descriptor_ops_file_publication_round_trip(tmp_path):
+    payload = b"\x00\xff\xe2\x98\x83body\n"
+    (tmp_path / "pointer").symlink_to("published")
+    assert _publication(tmp_path, PosixDescriptorOps(), payload) == (
+        payload,
+        "published",
+        "published",
+    )
+    assert not (tmp_path / "incoming").exists()
+
+
+@pytest.mark.parametrize(
+    "name,annotations",
+    [
+        ("read", {"fd": int, "count": int, "return": bytes}),
+        ("write", {"fd": int, "data": bytes | bytearray | memoryview, "return": int}),
+        ("fsync", {"fd": int, "return": type(None)}),
+        (
+            "replaceat",
+            {
+                "src_directory_fd": int | None,
+                "src_name": str,
+                "dst_directory_fd": int | None,
+                "dst_name": str,
+                "return": type(None),
+            },
+        ),
+        ("readlinkat", {"directory_fd": int | None, "name": str, "return": str}),
+    ],
+)
+def test_descriptor_ops_extended_signatures(name, annotations):
+    for interface in (DescriptorOps, PosixDescriptorOps):
+        method = getattr(interface, name)
+        assert _params(method) == [
+            (key, _POK, _EMPTY)
+            for key in ("self", *annotations.keys())
+            if key != "return"
+        ]
+        assert get_type_hints(method) == annotations
+
+
+_BUFFER = memoryview(bytearray(b"abcde"))[1:4]
+_EXTENDED_CALLS = [
+    ("read", "read", (37, 6), (37, 6), {}, b"xy"),
+    ("read", "read", (37, 6), (37, 6), {}, b""),
+    ("write", "write", (37, _BUFFER), (37, _BUFFER), {}, 1),
+    ("write", "write", (37, b"abc"), (37, b"abc"), {}, 1),
+    ("write", "write", (37, bytearray(b"abc")), (37, bytearray(b"abc")), {}, 1),
+    ("fsync", "fsync", (37,), (37,), {}, None),
+    (
+        "replaceat",
+        "replace",
+        (37, "src", 41, "dst"),
+        ("src", "dst"),
+        {"src_dir_fd": 37, "dst_dir_fd": 41},
+        None,
+    ),
+    (
+        "replaceat",
+        "replace",
+        (None, "/src", 41, "/dst"),
+        ("/src", "/dst"),
+        {"src_dir_fd": None, "dst_dir_fd": 41},
+        None,
+    ),
+    (
+        "readlinkat",
+        "readlink",
+        (37, "link"),
+        ("link",),
+        {"dir_fd": 37},
+        "../raw/./target",
+    ),
+    (
+        "readlinkat",
+        "readlink",
+        (None, "/proc/self/fd/37"),
+        ("/proc/self/fd/37",),
+        {"dir_fd": None},
+        "/raw/./target",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "name,os_name,arguments,positional,keywords,returned", _EXTENDED_CALLS
+)
+def test_descriptor_ops_extended_delegation(
+    monkeypatch, name, os_name, arguments, positional, keywords, returned
+):
+    adapter = PosixDescriptorOps()
+    calls = []
+
+    def external(*args, **kwargs):
+        calls.append((args, kwargs))
+        return returned
+
+    with monkeypatch.context() as patches:
+        patches.setattr(os, os_name, external)
+        patches.setattr(os, "close", lambda fd: pytest.fail("borrowed fd closed"))
+        assert getattr(adapter, name)(*arguments) is returned
+    assert calls == [(positional, keywords)]
+    if name == "write":
+        assert calls[0][0][1] is arguments[1]
+
+
+class _IOInterruption(BaseException):
+    pass
+
+
+@pytest.mark.parametrize(
+    "name,os_name,arguments",
+    [
+        ("read", "read", (37, 1)),
+        ("write", "write", (37, _BUFFER)),
+        ("fsync", "fsync", (37,)),
+        ("replaceat", "replace", (37, "src", 41, "dst")),
+        ("readlinkat", "readlink", (None, "/link")),
+    ],
+)
+@pytest.mark.parametrize(
+    "error_type,code",
+    [
+        (OSError, errno.EIO),
+        (InterruptedError, errno.EINTR),
+        (BlockingIOError, errno.EAGAIN),
+        (_IOInterruption, None),
+    ],
+)
+def test_descriptor_ops_extended_failures_are_not_retried(
+    monkeypatch, name, os_name, arguments, error_type, code
+):
+    failure = error_type("injected") if code is None else error_type(code, "injected")
+    cause = ValueError("original cause")
+    calls = []
+
+    def external(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise failure from cause
+
+    with monkeypatch.context() as patches:
+        patches.setattr(os, os_name, external)
+        patches.setattr(os, "close", lambda fd: pytest.fail("borrowed fd closed"))
+        with pytest.raises(error_type) as caught:
+            getattr(PosixDescriptorOps(), name)(*arguments)
+    assert caught.value is failure
+    assert caught.value.__cause__ is cause
+    if code is not None:
+        assert isinstance(caught.value, OSError)
+        assert caught.value.errno == code
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("target_name", ["incoming", "published", "directory"])
+@pytest.mark.parametrize(
+    "case", ["operation-close", "sole-close", "interruption", "repeat"]
+)
+def test_descriptor_ops_extended_fixture_cleanup_authority(tmp_path, target_name, case):
+    paths = {name: tmp_path / name for name in ("incoming", "published")}
+    paths["directory"] = tmp_path
+    target = paths[target_name]
+    primary = (
+        _IOInterruption("stop")
+        if case == "interruption"
+        else OSError(errno.EIO, "operation")
+    )
+    close_error = OSError(errno.EIO, "sole owner close")
+    independent_error = OSError(errno.EIO, "independent directory close")
+    owners = []
+    traces = []
+    closed = []
+
+    class Faults(PosixDescriptorOps):
+        @staticmethod
+        def path(fd):
+            return Path(os.readlink(f"/proc/self/fd/{fd}"))
+
+        def fault(self, fd):
+            if self.path(fd) == target and case in {"operation-close", "interruption"}:
+                raise primary
+
+        def write(self, fd, data):
+            self.fault(fd)
+            return super().write(fd, data)
+
+        def read(self, fd, count):
+            self.fault(fd)
+            return super().read(fd, count)
+
+        def fsync(self, fd):
+            path = self.path(fd)
+            if path == tmp_path:
+                self.fault(fd)
+            traces.append(("fsync", path))
+            return super().fsync(fd)
+
+        def replaceat(self, src_directory_fd, src_name, dst_directory_fd, dst_name):
+            traces.append(("replace", tmp_path))
+            return super().replaceat(
+                src_directory_fd, src_name, dst_directory_fd, dst_name
+            )
+
+        def close(self, fd):
+            path = self.path(fd)
+            super().close(fd)
+            if path not in paths.values():
+                return
+            closed.append(path)
+            if path == target and case != "repeat":
+                raise close_error
+            if path == tmp_path and target != tmp_path and case == "operation-close":
+                raise independent_error
+
+    (tmp_path / "pointer").symlink_to("published")
+    payload = b"\xffabc"
+    ops = Faults()
+    if case == "repeat":
+        assert _publication(tmp_path, ops, payload, owners=owners) == (
+            payload,
+            "published",
+            "published",
+        )
+        assert traces == [
+            ("fsync", paths["incoming"]),
+            ("replace", tmp_path),
+            ("fsync", tmp_path),
+        ]
+    else:
+        expected = close_error if case == "sole-close" else primary
+        with pytest.raises(type(expected)) as caught:
+            _publication(tmp_path, ops, payload, owners=owners)
+        assert caught.value is expected
+        if case != "sole-close":
+            secondary = getattr(expected, "_transaction_secondary", ())
+            assert close_error in secondary
+            if case == "operation-close" and target != tmp_path:
+                assert independent_error in secondary
+    before = list(closed)
+    assert closed.count(target) == 1 and closed.count(tmp_path) == 1
+    assert len(closed) == len(owners) == len(set(closed))
+    for owner in reversed(owners):
+        owner.close()
+    assert closed == before
 
 
 class DescriptorOpsContractTests(unittest.TestCase):

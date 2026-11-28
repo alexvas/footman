@@ -16,7 +16,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from footman.filesystem.cleanup import CleanupFailures
+from footman.filesystem.cleanup import CleanupFailures, attach_secondary
 from footman.filesystem.descriptors import DirectoryDescriptor
 from tests import host_acceptance_contract_support as h
 from tests import host_expectation_support as expectations
@@ -201,16 +201,29 @@ def require_direct_success(value):
     h.check(value["status"] == 0, f"direct executable failed: {value['stderr']!r}")
 
 
-def prepare_default_results_base(base):
-    """Shared driver setup; local readiness calls do not redirect production."""
+def prepare_default_results_base(base, *, on_created=None):
+    """Hand the verified identity to the caller before local releases."""
     with DirectoryDescriptor.open_secure_path(p.OPS, base.parent) as parent:
         try:
             parent.stat_child(base.name)
         except FileNotFoundError:
             with parent.create_directory(base.name, mode=0o700) as created_base:
                 info = os.fstat(created_base.fd)
-                return info.st_dev, info.st_ino
+                identity = (info.st_dev, info.st_ino)
+                if on_created is not None:
+                    on_created(identity)
+                return identity
     return None
+
+
+def remove_created_results_base(base, identity):
+    """Remove only the empty base described by the caller's creation receipt."""
+    with DirectoryDescriptor.open_secure_path(p.OPS, base.parent) as parent:
+        info = parent.stat_child(base.name, follow_symlinks=False)
+        h.check(
+            (info.st_dev, info.st_ino) == identity, "created results base was replaced"
+        )
+        parent.remove_child_directory(base.name)
 
 
 @contextmanager
@@ -747,6 +760,33 @@ def results_base_inventory(base):
     return h.inventory(base.parent, (base.name,))[1]
 
 
+class CandidateDriftError(AssertionError):
+    """The acceptance probe did not observe an unchanged candidate."""
+
+
+def _candidate_drift(prepared, before_launch, completion):
+    def changed_fields(before, after):
+        fields = [
+            key
+            for key in ("source", "build_input", "dist")
+            if before[key] != after[key]
+        ]
+        for key in ("revision", "refs_sha256", "index_sha256"):
+            if before["repository_state"][key] != after["repository_state"][key]:
+                fields.append(f"repository_state.{key}")
+        return ", ".join(fields) or "none"
+
+    pre_launch = changed_fields(prepared, before_launch)
+    during_launch = changed_fields(before_launch, completion)
+    if pre_launch != "none" or during_launch != "none":
+        return CandidateDriftError(
+            "candidate inputs, index, refs or dist changed: "
+            f"preparation -> pre-launch: {pre_launch}; "
+            f"pre-launch -> completion: {during_launch}"
+        )
+    return None
+
+
 def invoke(
     prepared,
     *,
@@ -787,6 +827,7 @@ def invoke(
     if environment:
         env.update(environment)
     prepared["invocations"].append(str(diagnostic))
+    before_launch = snapshot_candidate()
     p.write(
         diagnostic / "profile.json",
         p.canonical(
@@ -795,7 +836,7 @@ def invoke(
                 "source": h.inventory(prepared["root"]),
                 "build_input": wheel.inventory(prepared["root"]),
                 "dist": attribution.dist_identity(prepared["root"]),
-                "candidate": snapshot_candidate(),
+                "candidate": before_launch,
                 "PATH": env.get("PATH"),
                 "PYTHONPATH": env.get("PYTHONPATH"),
                 "simulation": True,
@@ -807,6 +848,7 @@ def invoke(
     # preservation/deletion beneath unobserved pytest/service descendants.
     if not substitute:
         prepared["integration_observed"] = None
+    primary = None
     try:
         result = wheel.command(
             [sys.executable, "-P", "-c", program],
@@ -816,6 +858,9 @@ def invoke(
             # envelope; retain the original bound for core-only doubles.
             timeout_seconds=90 if substitute else 180,
         )
+    except BaseException as error:
+        primary = error
+        raise
     finally:
         completion = {
             "source": h.inventory(prepared["root"]),
@@ -824,10 +869,16 @@ def invoke(
             "candidate": snapshot_candidate(),
         }
         p.write(diagnostic / "completion-profile.json", p.canonical(completion))
-        h.check(
-            completion["candidate"] == prepared["profile"]["candidate_before"],
-            "orchestration changed candidate inputs, index, refs or dist",
+        drift = _candidate_drift(
+            prepared["profile"]["candidate_before"],
+            before_launch,
+            completion["candidate"],
         )
+        if drift is not None:
+            if primary is None:
+                raise drift
+            attach_secondary(primary, [drift])
+            primary.add_note(str(drift))
         h.check(
             completion["source"][0] == prepared["profile"]["source_identity"],
             "prepared source changed during orchestration",

@@ -940,6 +940,20 @@ inherited deadlines, and grant no release authority to any observer. See
 for the runtime-owned inherited stream rule that keeps this namespace writable
 only by the bootstrap.
 
+## Descriptor operation extension controls
+
+Run the publication tracer and each signature/delegation/lifecycle control
+separately. The tracer uses owned real descriptors; OS-call doubles never
+pass dummy descriptors to the real OS.
+
+```sh
+.venv/bin/python -m pytest tests/test_filesystem_descriptor_operations.py::test_descriptor_ops_file_publication_round_trip -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_filesystem_descriptor_operations.py::test_descriptor_ops_extended_signatures -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_filesystem_descriptor_operations.py::test_descriptor_ops_extended_delegation -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_filesystem_descriptor_operations.py::test_descriptor_ops_extended_failures_are_not_retried -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_filesystem_descriptor_operations.py::test_descriptor_ops_extended_fixture_cleanup_authority -n 1 --dist worksteal --tb=short -q
+```
+
 ## Descriptor, stream and process helpers
 
 `tests/test_filesystem_*.py` and `tests/test_process_*.py` cover the helpers
@@ -2175,11 +2189,89 @@ foundation descriptor owners. The lock file remains in the shared Admission
 namespace after exit. A named mutex neither acquires a CPU slot nor changes the
 existing `admission.shared_pool.acquire(deadline=...)` behavior.
 
+Run these focused Admission registration oracles and existing host queue
+scope/allocation guards as separate invocations:
+
+```sh
+.venv/bin/python -m pytest tests/test_green_gate.py::test_admission_suite_registration -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_green_gate.py::test_admission_suite_registration_rejects_duplicate_full_commands -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_green_gate.py::test_admission_suite_registration_rejects_wrong_worker_count -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_green_gate.py::test_admission_suite_registration_allows_node_scoped_identity_command -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_host_interfaces_are_registered_before_red -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_host_registration_uses_documented_allocations -n 1 --dist worksteal --tb=short -q
+```
+
+Run the live fixed-base span control only in the documented exclusive
+real-base window. The one live test takes `admission.mutex("fixed_results_base", deadline=guard_deadline)`
+before base setup or pool acquisition and holds it through in-body accounting,
+sentinel cleanup and any identity-checked teardown. The nested integration does
+not acquire this mutex. Its pool release precedes mutex release. The fixture's
+post-body finalizer may observe settled outcomes or re-raise retained failures;
+it must not access the base after release.
+
+The live `guard_deadline` is computed once as monotonic request start plus
+0.2 seconds, independently of the existing pool and child budgets. This is an
+uncontended local acquisition allowance, not a hold limit or an inter-session
+fairness guarantee. Keep the Phase-11 real-base serialization rules unchanged:
+separate invocations and operators are not serialized by a session lock. The
+other controls use disposable bases and case-owned keys; the nested-attempt
+oracle stops before a second flock and no standalone control contends on the
+live key:
+
+```sh
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_unpatched_default_direct_and_loaded_legs_reconcile_exact_runs -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_fixed_base_span_finalizer_performs_no_access_after_release -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_fixed_base_mutex_precedes_pool_and_releases_after_cleanup -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_fixed_base_acquisition_failure_prevents_base_access -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_fixed_base_creation_receipt_survives_setup_failure -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_fixed_base_nested_same_name_acquisition_is_detected -n 1 --dist worksteal --tb=short -q
+```
+
+Measure case-owned uncontended acquisition separately from the live hold. Run
+one measurement after all other checks settle, and another under the declared
+read-only verification workload; never overlap a live-base invocation. The
+fixture uses the same thirty cold names, warm-up, thirty warm samples, and
+five-second per-acquisition measurement envelope in both modes. Record the
+external workload and overlap; the measurement envelope is not the live budget.
+
+```sh
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_uncontended_acquisition_measurements -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_original_deadline_prevents_protected_entry -n 1 --dist worksteal --tb=short -q
+```
+
 Run the focused full-source orchestration integration independently of the
 build-input-only smoke:
 
 ```sh
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_delivered_orchestrator_integrates_real_build_loader_and_complete_suites -n 1 --dist worksteal --tb=short -q
+```
+
+Constructing a named context does not acquire resources. On first entry a
+name must be a string matching `[a-z][a-z0-9_]{0,63}` and the original absolute
+monotonic deadline must be a finite number, not a boolean. Wrong types raise
+`TypeError`; invalid name strings or nonfinite deadlines raise `ValueError`.
+Expired deadlines raise `TimeoutError` before protected work, including when
+flock itself succeeded at the deadline. Contexts are single-use (`RuntimeError`
+on reentry); a different context for the same name still contends within its
+own original deadline, even in the same process. Unsafe paths retain
+`UnsafeDescriptorError`; ordinary OS errors retain their identity and any
+secondary release diagnostics. Release does not remove the lock file or grant
+cleanup authority over prior runs. Independent pytest invocations and operators
+are not serialized by the session mutex; retain the documented no-overlap rules.
+
+Run the P3 mutex controls separately. The worker identity control captures
+selected paths before any live-lock open and does not establish acquisition:
+
+```sh
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_construction_acquires_no_resources -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_rejects_invalid_arguments_before_acquisition -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_context_is_single_use -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_same_process_contexts_contend_until_deadline -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_names_and_cpu_pool_are_independent -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_workers_select_same_namespace_without_live_open -n 2 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_release_preserves_failure_authority -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_cleanup_is_once_only_and_independent -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_admission_pool.py::test_named_mutex_and_pool_share_safe_acquisition_policy -n 1 --dist worksteal --tb=short -q
 ```
 
 Run the focused named-mutex exclusion/handoff tracer and its lifecycle controls independently:
@@ -2412,12 +2504,29 @@ failure/security/deadline/repeat/independent-cleanup behavior remains represente
 
 Register this suite before its first RED recording and run the full accumulated
 suite in every admission-pool phase's VALIDATE, alongside the full green gate
-and applicable registered-module regressions. This registration does not change
-the thirteen-row scheduling queue or existing worker allocations.
+and applicable registered-module regressions. The standalone Admission allocation
+changes to eight workers; all thirteen scheduling-queue rows and their allocations
+stay unchanged. Run this sole complete registration alone after G, the specialised
+queue, the remaining registered host-tooling commands and their owned cleanup
+have settled. Do not overlap it with another verification invocation or operator
+work. Additional two-worker identity commands must select an explicit test node.
 
 ```sh
-.venv/bin/python -m pytest tests/test_admission_pool.py -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_admission_pool.py -n 8 --dist worksteal --tb=short -q
 ```
+
+For each standalone Admission run, record the requested and resolved outer
+worker counts, effective CPU affinity and quota, `CapacityDecision` capacity
+and reason, observed waits, timeout and isolation outcomes, and cleanup
+settlement. State when wait durations are unobservable. Eight workers do not
+prove coordinated contention or a speedup. Workers above capacity K and
+nested uv children may queue within the original 120-second envelopes and
+unchanged 15/5/20/47-second controls.
+
+Queueing alone is permitted. A nonzero status, timeout, isolation failure or
+incomplete cleanup blocks acceptance. Retain the original outcome, correct the
+defect, and obtain explicit approval for any contract change or rollback. Do not
+renew a deadline, suppress the failure or automatically fall back to `-n 1`.
 
 ## Future improvements to grouped G
 

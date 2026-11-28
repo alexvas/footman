@@ -4287,8 +4287,41 @@ def test_orchestrator_exact_shebang_refuses_missing_path_interpreter_before_scri
 
 
 # Task 11.3: local simulations, not host-to-container mount proof.
+@pytest.fixture
+def _live_fixed_base_span(request, monkeypatch, tmp_path):
+    if request.node.name != (
+        "test_orchestrator_unpatched_default_direct_and_loaded_legs_reconcile_exact_runs"
+    ):
+        yield
+        return
+
+    from tests.fixed_base_span_support import FixedBaseSpan
+    from tests.host_results_support import DEFAULT_BASE
+
+    admission = request.getfixturevalue("admission")
+    span = FixedBaseSpan(
+        monkeypatch,
+        base=DEFAULT_BASE,
+        lock=admission.shared_pool.directory
+        / "admission-mutex-fixed_results_base.lock",
+    )
+    yield span
+    # The accounting fixture finalizes before this dependency. Inspect only
+    # recorded observations; do not independently probe the released base.
+    if span.timing:
+        p.write(tmp_path / "fixed-base-span-timing.json", p.canonical(span.timing))
+    if any(kind == "mutex-acquired" for kind, _ in span.events):
+        span.assert_complete()
+
+
 @pytest.fixture(autouse=True)
-def _account_for_orchestrator_results(tmp_path, monkeypatch):
+def _account_for_orchestrator_results(tmp_path, monkeypatch, _live_fixed_base_span):
+    register, finalize = _orchestrator_results_accounting(tmp_path, monkeypatch)
+    yield register, finalize
+    finalize()
+
+
+def _orchestrator_results_accounting(tmp_path, monkeypatch):
     from tests import host_orchestration_support as core
     from tests import host_results_support as results
 
@@ -4362,24 +4395,26 @@ def _account_for_orchestrator_results(tmp_path, monkeypatch):
         with core.accounting_scope(lambda: account(entry)):
             return invoke(prepared, **kwargs)
 
-    monkeypatch.setattr(core, "invoke", accounted)
-    yield register
-    from footman.filesystem.cleanup import CleanupFailures
+    def finalize():
+        from footman.filesystem.cleanup import CleanupFailures
 
-    failures = CleanupFailures(None)
-    for entry in managed:
-        if entry["ledger"] is None:
-            failures.run(lambda e=entry: account(e), ordinary=(Exception,))
-        if entry["ledger"] is not None:
-            failures.run(
-                lambda e=entry: core.reconcile_reservations(
-                    e["prepared"], e["ledger"], e["start"]
-                ),
-                ordinary=(Exception,),
-            )
-    failure = failures.complete()
-    if failure is not None:
-        raise failure
+        failures = CleanupFailures(None)
+        for entry in managed:
+            if entry["ledger"] is None:
+                failures.run(lambda e=entry: account(e), ordinary=(Exception,))
+            if entry["ledger"] is not None:
+                failures.run(
+                    lambda e=entry: core.reconcile_reservations(
+                        e["prepared"], e["ledger"], e["start"]
+                    ),
+                    ordinary=(Exception,),
+                )
+        failure = failures.complete()
+        if failure is not None:
+            raise failure
+
+    monkeypatch.setattr(core, "invoke", accounted)
+    return register, finalize
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["missing", "existing"])
@@ -4573,19 +4608,439 @@ def test_retained_results_sentinel_has_independent_once_only_cleanup(
     assert p.load(evidence / "reconciled.json")["complete"] is True
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "operation",
+        "interrupt",
+        "registration-interrupt",
+        "retained-cleanup",
+        "late-access",
+    ],
+)
+def test_fixed_base_span_finalizer_performs_no_access_after_release(
+    tmp_path, monkeypatch, case
+):
+    import time
+
+    from tests.admission_support import AdmissionPool, SessionAdmission
+    from tests.fixed_base_span_support import FixedBaseSpan
+    from tests.host_results_support import ResultsLedger
+
+    base = tmp_path / "fixture-results"
+    evidence = tmp_path / "evidence"
+    namespace = tmp_path / "admission"
+    for path in (base, evidence, namespace):
+        path.mkdir()
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(directory=namespace, capacity=1)
+    )
+    name = "case_finalizer"
+    cleanup = OSError("controlled quiescence failure")
+    primary = {
+        "operation": OSError("controlled operation failure"),
+        "interrupt": KeyboardInterrupt("controlled interruption"),
+        "registration-interrupt": KeyboardInterrupt("immediately after registration"),
+    }.get(case)
+    quiescence_calls = []
+
+    def quiesce():
+        quiescence_calls.append(True)
+        if case == "retained-cleanup":
+            raise cleanup
+
+    with monkeypatch.context() as patches:
+        span = FixedBaseSpan(
+            patches, base=base, lock=namespace / "admission-mutex-case_finalizer.lock"
+        )
+        register, finalize = _orchestrator_results_accounting(tmp_path, patches)
+
+        def register_then_interrupt(prepared, ledger):
+            register(prepared, ledger)
+            if case == "registration-interrupt":
+                assert primary is not None
+                raise primary
+
+        def run():
+            with provider.mutex(name, deadline=time.monotonic() + 5):
+                ledger = ResultsLedger(base, evidence, quiescence=quiesce)
+                try:
+                    register_then_interrupt({"base": base}, ledger)
+                    if primary is not None:
+                        raise primary
+                finally:
+                    finalize()
+
+        failure = cleanup if case == "retained-cleanup" else primary
+        if failure is None:
+            run()
+        else:
+            with pytest.raises(type(failure)) as caught:
+                run()
+            assert caught.value is failure
+
+        assert quiescence_calls == [True]  # Settled before the fixture finalizer.
+        settled = list(span.events)
+        for _ in range(2):
+            if case == "retained-cleanup":
+                with pytest.raises(OSError) as retained:
+                    finalize()
+                assert retained.value is cleanup
+            else:
+                finalize()
+            assert span.events == settled
+        assert quiescence_calls == [True]
+        span.assert_complete()
+        if case == "late-access":
+            with pytest.raises(AssertionError, match="stat outside mutex span"):
+                base.stat()
+            assert span.events[-1] == ("base-access", ("stat", base))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wait",
+        "sole-close",
+        "operation-close",
+        "interruption",
+        "repeat",
+        "pool-first-open",
+        "pool-first-flock",
+        "early-mutex-release",
+    ],
+)
+def test_fixed_base_mutex_precedes_pool_and_releases_after_cleanup(
+    tmp_path, monkeypatch, case
+):
+    import errno
+    import fcntl
+    import time
+
+    from footman.filesystem.operations import PosixDescriptorOps
+    from tests.admission_support import (
+        AdmissionPool,
+        PosixAdmissionSystem,
+        SessionAdmission,
+    )
+    from tests.fixed_base_span_support import FixedBaseSpan
+
+    base = tmp_path / "base"
+    base.mkdir()
+    path = tmp_path / "admission-mutex-case_order.lock"
+    pool_path = tmp_path / "admission-slot-0.lock"
+    close_error = OSError("injected pool release failure")
+    operation_error = OSError("injected operation failure")
+    interruption = KeyboardInterrupt("injected body interruption")
+    primary = {"operation-close": operation_error, "interruption": interruption}.get(
+        case
+    )
+    inject_close = case in {"sole-close", "operation-close", "interruption"}
+
+    def target(fd):
+        return Path(os.readlink(f"/proc/self/fd/{fd}"))
+
+    pool_closes = []
+
+    class FaultClose(PosixDescriptorOps):
+        def close(self, fd):
+            is_pool = target(fd) == pool_path
+            if is_pool:
+                pool_closes.append(fd)
+            fail = inject_close and is_pool
+            super().close(fd)
+            if fail:
+                raise close_error
+
+    flock = fcntl.flock
+    waits = []
+    delegated = []
+
+    def busy_once(fd, operation):
+        delegated.append(target(fd))
+        if case == "wait" and target(fd) == pool_path and not waits:
+            waits.append(True)
+            raise BlockingIOError(errno.EAGAIN, "controlled pool wait")
+        return flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", busy_once)
+    pool_first = (
+        case.removeprefix("pool-first-") if case.startswith("pool-first-") else None
+    )
+    span = FixedBaseSpan(monkeypatch, base=base, lock=path, pool_first=pool_first)
+    pool = AdmissionPool(
+        directory=tmp_path,
+        capacity=1,
+        system=PosixAdmissionSystem(descriptors=FaultClose()),
+    )
+    provider = SessionAdmission(shared_pool=pool)
+    deadline = time.monotonic() + 5
+    mutex = provider.mutex("case_order", deadline=deadline)
+
+    if pool_first is not None:
+        with pool.acquire(deadline=deadline):
+            with pytest.raises(
+                AssertionError,
+                match=f"mutex {'open' if pool_first == 'open' else 'attempt'} while holding pool capacity",
+            ):
+                with mutex:
+                    pytest.fail("inverted ordering entered the mutex body")
+            assert not pool_closes
+        assert delegated == [pool_path]
+        assert len(pool_closes) == 1
+        if pool_first == "open":
+            assert not list(tmp_path.glob("admission-mutex-*.lock"))
+        span.assert_complete()
+        mutex.__exit__(None, None, None)
+        span.assert_complete()
+        return
+
+    if case == "early-mutex-release":
+        with mutex:
+            with pool.acquire(deadline=deadline):
+                base.stat()
+                with pytest.raises(
+                    AssertionError, match="mutex released before pool capacity"
+                ):
+                    mutex.__exit__(None, None, None)
+                assert not pool_closes
+        assert len(pool_closes) == 1
+        span.assert_complete(reversed_release=True)
+        return
+
+    def run():
+        with mutex:
+            with pool.acquire(deadline=deadline):
+                base.stat()
+                if primary is not None:
+                    raise primary
+
+    expected = primary or (close_error if inject_close else None)
+    if expected is None:
+        run()
+    else:
+        with pytest.raises(type(expected)) as caught:
+            run()
+        assert caught.value is expected
+    if primary is not None:
+        assert any(
+            error is close_error
+            for error in getattr(primary, "_transaction_secondary", ())
+        )
+    span.assert_complete()
+    kinds = [kind for kind, _ in span.events]
+    assert kinds.count("pool-attempt") == (2 if case == "wait" else 1)
+    assert kinds.count("pool-acquired") == kinds.count("pool-released") == 1
+    assert kinds.index("mutex-acquired") < kinds.index("pool-acquired")
+    assert kinds.index("pool-released") < kinds.index("mutex-released")
+    before = list(span.events)
+    mutex.__exit__(None, None, None)
+    assert span.events == before
+
+
+@pytest.mark.parametrize("fault", ["expired", "flock", "interrupt"])
+def test_fixed_base_acquisition_failure_prevents_base_access(
+    tmp_path, monkeypatch, fault
+):
+    import fcntl
+    import time
+
+    from tests.admission_support import AdmissionPool, SessionAdmission
+    from tests.fixed_base_span_support import FixedBaseSpan
+
+    name = "case_setup"
+    base = tmp_path / "base"
+    path = tmp_path / "admission-mutex-case_setup.lock"
+    thrown = (
+        KeyboardInterrupt("injected flock interruption")
+        if fault == "interrupt"
+        else OSError("injected flock failure")
+    )
+
+    def fail(fd, operation):
+        assert Path(os.readlink(f"/proc/self/fd/{fd}")) == path
+        raise thrown
+
+    monkeypatch.setattr(fcntl, "flock", fail)
+    span = FixedBaseSpan(monkeypatch, base=base, lock=path)
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(directory=tmp_path, capacity=1)
+    )
+    expected = TimeoutError if fault == "expired" else type(thrown)
+    with pytest.raises(expected) as caught:
+        with provider.mutex(
+            name, deadline=0 if fault == "expired" else time.monotonic() + 5
+        ):
+            base.mkdir()
+    if fault != "expired":
+        assert caught.value is thrown
+    assert span.events == ([] if fault == "expired" else [("mutex-attempt", path)])
+
+
+def test_fixed_base_nested_same_name_acquisition_is_detected(tmp_path, monkeypatch):
+    import time
+
+    from tests.admission_support import AdmissionPool, SessionAdmission
+    from tests.fixed_base_span_support import FixedBaseSpan
+
+    base = tmp_path / "base"
+    base.mkdir()
+    span = FixedBaseSpan(
+        monkeypatch, base=base, lock=tmp_path / "admission-mutex-case_nested.lock"
+    )
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(directory=tmp_path, capacity=1)
+    )
+    deadline = time.monotonic() + 5
+    with provider.mutex("case_nested", deadline=deadline):
+        with pytest.raises(AssertionError, match="nested same-name mutex attempt"):
+            with provider.mutex("case_nested", deadline=deadline):
+                pytest.fail("nested attempt reached the protected body")
+        base.stat()
+    assert [kind for kind, _ in span.events] == [
+        "mutex-attempt",
+        "mutex-acquired",
+        "mutex-attempt",
+        "base-access",
+        "mutex-released",
+    ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "child-close",
+        "parent-close",
+        "both-close",
+        "interrupt",
+        "unverified",
+        "replacement",
+    ],
+)
+def test_fixed_base_creation_receipt_survives_setup_failure(
+    tmp_path, monkeypatch, case
+):
+    import sys
+    import time
+
+    from footman.filesystem.cleanup import CleanupFailures
+    from footman.filesystem.descriptors import DescriptorError
+    from tests import host_orchestration_support as core
+    from tests.admission_support import AdmissionPool, SessionAdmission
+    from tests.fixed_base_span_support import FixedBaseSpan
+
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    base = parent / "base"
+    primary = (
+        KeyboardInterrupt("created descriptor cleanup interrupted")
+        if case == "interrupt"
+        else OSError("setup failed")
+    )
+    secondary = OSError("parent close failed")
+    provider = SessionAdmission(
+        shared_pool=AdmissionPool(directory=tmp_path, capacity=1)
+    )
+    identity = []
+    injected = []
+    removals = []
+    close, fstat, rmdir, stat_path = os.close, os.fstat, os.rmdir, os.stat
+
+    def target(fd):
+        return Path(os.readlink(f"/proc/self/fd/{fd}"))
+
+    def close_with_fault(fd):
+        path = target(fd)
+        close(fd)
+        if path in injected:
+            return
+        if path == base and case in {"child-close", "both-close", "interrupt"}:
+            injected.append(path)
+            raise primary
+        if path == parent and case in {"parent-close", "both-close"}:
+            injected.append(path)
+            raise secondary if case == "both-close" else primary
+
+    def stat_with_fault(fd):
+        if case == "unverified" and target(fd) == base:
+            injected.append(base)
+            raise primary
+        return fstat(fd)
+
+    def record_rmdir(name, *, dir_fd=None):
+        rmdir(name, dir_fd=dir_fd)
+        if dir_fd is not None and target(dir_fd) == parent and name == base.name:
+            removals.append(name)
+
+    monkeypatch.setattr(os, "close", close_with_fault)
+    monkeypatch.setattr(os, "fstat", stat_with_fault)
+    monkeypatch.setattr(os, "rmdir", record_rmdir)
+    span = FixedBaseSpan(
+        monkeypatch, base=base, lock=tmp_path / "admission-mutex-setup_receipt.lock"
+    )
+    mutex = provider.mutex("setup_receipt", deadline=time.monotonic() + 5)
+
+    def run():
+        with mutex:
+            try:
+                core.prepare_default_results_base(base, on_created=identity.append)
+                if case == "replacement":
+                    base.rename(parent / "original")
+                    base.mkdir()
+            finally:
+                failures = CleanupFailures(sys.exception())
+                if identity:
+                    receipt = identity.pop()
+                    failures.run(
+                        lambda: core.remove_created_results_base(base, receipt),
+                        ordinary=(Exception,),
+                    )
+                failure = failures.complete()
+                if failure is not None:
+                    raise failure
+
+    if case == "replacement":
+        with pytest.raises(AssertionError, match="created results base was replaced"):
+            run()
+    elif case == "unverified":
+        with pytest.raises(DescriptorError) as caught:
+            run()
+        assert caught.value.cause is primary
+    else:
+        with pytest.raises(type(primary)) as caught:
+            run()
+        assert caught.value is primary
+        if case == "both-close":
+            assert secondary in getattr(primary, "_transaction_secondary", ())
+    assert not identity
+    span.assert_complete()
+    before = list(span.events)
+    mutex.__exit__(None, None, None)
+    assert span.events == before
+    # Only this disposable control may inspect the base after release.
+    if case in {"replacement", "unverified"}:
+        assert not removals
+        assert stat_path(base).st_ino > 0
+    else:
+        assert removals == [base.name]
+        with pytest.raises(FileNotFoundError):
+            stat_path(base)
+
+
 def test_orchestrator_unpatched_default_direct_and_loaded_legs_reconcile_exact_runs(
     tmp_path,
     _account_for_orchestrator_results,
+    _live_fixed_base_span,
     admission,
 ):
+    import time
     from contextlib import ExitStack
 
-    from footman.filesystem.descriptors import DirectoryDescriptor
     from tests import host_orchestration_support as core
     from tests import host_results_support as results
 
-    # Missing implementation fails here, before any real-base operation. Only
-    # prepared copies ever run; Docker is the recorded CLI double throughout.
+    # Only prepared copies ever run; Docker is the recorded CLI double throughout.
     prepared = core.prepare(tmp_path)
     direct_environment = core.isolated_environment(prepared, tmp_path)
     direct_environment.update(
@@ -4593,33 +5048,41 @@ def test_orchestrator_unpatched_default_direct_and_loaded_legs_reconcile_exact_r
         RESULTS_DIR=str(tmp_path / "redirect"),
     )
     base = results.DEFAULT_BASE
-    reconciliation_entries = []
-    sentinel_scope = ExitStack()
-    made_base = core.prepare_default_results_base(base)
-    try:
-        sentinel_evidence = tmp_path / "prior-run-evidence"
-        sentinel_evidence.mkdir()
-        sentinel_scope.enter_context(
-            core.retained_results_sentinel(base, sentinel_evidence)
-        )
-        for mode in ("loaded", "direct", "unknown-option"):
-            evidence = tmp_path / ("default-" + mode)
-            evidence.mkdir()
-            ledger = results.ResultsLedger(base, evidence)
-            prepared["_results_ledger"] = ledger
-            prepared["base"] = base  # Driver attribution, NOT a production override.
-            entry = _account_for_orchestrator_results(prepared, ledger)
-            reconciliation_entries.append(entry)
-            if mode == "loaded":
-                value, observed, _, names = core.invoke(prepared, patch_base=False)
-            else:
-                if mode == "direct":
-                    # Disposable sibling runner boundary only; the orchestrator
-                    # source/constant stays byte-identical to the candidate.
-                    runner = prepared["root"] / "scripts/run_host_acceptance.py"
-                    h.replace(
-                        runner,
-                        b"""from types import SimpleNamespace
+    register, finalize = _account_for_orchestrator_results
+    request_started = time.monotonic()
+    _live_fixed_base_span.timing["mutex_requested"] = request_started
+    # B7: uncontended local acquisition plus scheduling margin; not a hold limit.
+    guard_deadline = request_started + 0.2
+    with admission.mutex("fixed_results_base", deadline=guard_deadline):
+        _live_fixed_base_span.timing["mutex_entered"] = time.monotonic()
+        sentinel_scope = ExitStack()
+        made_base = []
+        try:
+            core.prepare_default_results_base(base, on_created=made_base.append)
+            sentinel_evidence = tmp_path / "prior-run-evidence"
+            sentinel_evidence.mkdir()
+            sentinel_scope.enter_context(
+                core.retained_results_sentinel(base, sentinel_evidence)
+            )
+            for mode in ("loaded", "direct", "unknown-option"):
+                evidence = tmp_path / ("default-" + mode)
+                evidence.mkdir()
+                ledger = results.ResultsLedger(base, evidence)
+                prepared["_results_ledger"] = ledger
+                prepared["base"] = (
+                    base  # Driver attribution, NOT a production override.
+                )
+                entry = register(prepared, ledger)
+                if mode == "loaded":
+                    value, observed, _, names = core.invoke(prepared, patch_base=False)
+                else:
+                    if mode == "direct":
+                        # Disposable sibling runner boundary only; the orchestrator
+                        # source/constant stays byte-identical to the candidate.
+                        runner = prepared["root"] / "scripts/run_host_acceptance.py"
+                        h.replace(
+                            runner,
+                            b"""from types import SimpleNamespace
 from pathlib import Path
 import json
 
@@ -4649,204 +5112,211 @@ def _execute_prepared_host_leg(leg):
         counts={"collected":1 if case else 2,"passed":0 if case else 2,"failed":1 if case else 0,"skipped":0,"xfailed":0,"xpassed":0},
         failure_kind="assertion" if case else None, cleanup_complete=True, evidence_complete=True)
 """,
+                        )
+                        prepared["profile"]["source_identity"] = h.inventory(
+                            prepared["root"]
+                        )[0]
+                        control = p.load(prepared["control"])
+                        (
+                            control["manifest"]["source_identity"],
+                            control["manifest"]["source_inventory"],
+                        ) = h.inventory(prepared["root"])
+                        h.replace(prepared["control"], p.canonical(control))
+                        # Fresh scripted build outputs; only this prepared root's
+                        # exact attributed prior artifacts, never candidate dist.
+                        for name in (
+                            "footman-0.1.0.tar.gz",
+                            "footman-0.1.0-py3-none-any.whl",
+                        ):
+                            (prepared["root"] / "dist" / name).unlink()
+                    argv = (
+                        [core.TAG]
+                        if mode == "direct"
+                        else [core.TAG, "--results-dir", str(tmp_path / "redirect")]
                     )
-                    prepared["profile"]["source_identity"] = h.inventory(
-                        prepared["root"]
-                    )[0]
-                    control = p.load(prepared["control"])
-                    (
-                        control["manifest"]["source_identity"],
-                        control["manifest"]["source_inventory"],
-                    ) = h.inventory(prepared["root"])
-                    h.replace(prepared["control"], p.canonical(control))
-                    # Fresh scripted build outputs; only this prepared root's
-                    # exact attributed prior artifacts, never candidate dist.
-                    for name in (
-                        "footman-0.1.0.tar.gz",
-                        "footman-0.1.0-py3-none-any.whl",
+                    calls_directory = prepared["control"].parent / "calls"
+                    calls_before = set(h.root_names(calls_directory))
+                    with core.accounting_scope(
+                        lambda current=ledger, start=entry["start"]: (
+                            core.account_reservations(prepared, current, start)
+                        )
                     ):
-                        (prepared["root"] / "dist" / name).unlink()
-                argv = (
-                    [core.TAG]
-                    if mode == "direct"
-                    else [core.TAG, "--results-dir", str(tmp_path / "redirect")]
-                )
-                calls_directory = prepared["control"].parent / "calls"
-                calls_before = set(h.root_names(calls_directory))
-                with core.accounting_scope(
-                    lambda current=ledger, start=entry["start"]: (
-                        core.account_reservations(prepared, current, start)
+                        core.prepare_direct_recorder(
+                            prepared, evidence, direct_environment
+                        )
+                        value = wheel.command(
+                            [
+                                prepared["root"] / "scripts/verify_host_acceptance.py",
+                                *argv,
+                            ],
+                            cwd=prepared["foreign"],
+                            env=direct_environment,
+                            timeout_seconds=90,
+                        )
+                    p.write(
+                        evidence / "operation.json",
+                        p.canonical(
+                            {
+                                **h.operation_record(value),
+                                "PATH": direct_environment["PATH"],
+                            }
+                        ),
                     )
-                ):
-                    core.prepare_direct_recorder(prepared, evidence, direct_environment)
-                    value = wheel.command(
-                        [prepared["root"] / "scripts/verify_host_acceptance.py", *argv],
-                        cwd=prepared["foreign"],
-                        env=direct_environment,
-                        timeout_seconds=90,
-                    )
-                p.write(
-                    evidence / "operation.json",
-                    p.canonical(
-                        {
-                            **h.operation_record(value),
-                            "PATH": direct_environment["PATH"],
-                        }
-                    ),
-                )
-                calls = [
-                    p.load(calls_directory / name)
-                    for name in sorted(
-                        set(h.root_names(calls_directory)) - calls_before
-                    )
-                ]
-                p.write(evidence / "control-calls.json", p.canonical(calls))
-                names = h.root_names(base)
-            try:
-                before_names = {entry["path"].split("/")[0] for entry in ledger.before}
-                created = set(names) - before_names
-                assert len(created) == (0 if mode == "unknown-option" else 1)
-                for name in created:
-                    run = base / name
-                    report = results.read_accepted_report(run / "report.json")
-                    assert report["repository_root"] == str(prepared["root"])
-                    assert report["run_id"] == name
-                    assert str(run).encode() in value["stdout"]
-                    assert run.name in ledger.claims, (
-                        "new directory/report is not a reservation receipt"
-                    )
-                    core.check_synthetic_leg_report(report)
-                    if mode == "direct":
-                        assert sorted(item["mode"] for item in calls) == [
-                            "build",
-                            "docker",
-                        ]
-                        inspect = next(
-                            item for item in calls if item["mode"] == "docker"
+                    calls = [
+                        p.load(calls_directory / name)
+                        for name in sorted(
+                            set(h.root_names(calls_directory)) - calls_before
                         )
-                        build = next(item for item in calls if item["mode"] == "build")
-                        assert inspect["argv"] == [
-                            "image",
-                            "inspect",
-                            "--format",
-                            "{{.Id}}",
-                            core.TAG,
-                        ]
-                        assert inspect["resolved_docker"] == str(
-                            prepared["tools"] / "docker"
-                        )
-                        assert build["resolved_docker"] == inspect["resolved_docker"]
-                        assert (
-                            len(build["argv"]) == 2 and build["argv"][0] == "--manifest"
-                        )
-                        manifest_path = Path(build["argv"][1])
-                        assert (
-                            manifest_path.is_absolute()
-                            and manifest_path.is_relative_to(run)
-                        )
-                        assert (
-                            p.load(manifest_path)["wheel_path"]
-                            == p.load(prepared["control"])["manifest"]["wheel_path"]
-                        )
-                        assert all(item["simulation"] for item in calls)
-                        assert all(
-                            item["support_origin"]
-                            == str(prepared["root"] / "tests/mcp_provenance.py")
-                            for item in calls
-                        )
-                        inspects = [
-                            command
-                            for command in report["commands"]
-                            if Path(command["argv"][0]).name == "docker"
-                        ]
-                        builds = [
-                            command
-                            for command in report["commands"]
-                            if Path(command["argv"][0]).name == "build-acceptance-wheel"
-                        ]
-                        assert len(inspects) == len(builds) == 1
-                        assert inspects[0]["argv"][1:] == inspect["argv"]
-                        assert builds[0]["argv"] == [
-                            str(prepared["root"] / "scripts/build-acceptance-wheel"),
-                            *build["argv"],
-                        ]
-                        assert inspects[0]["status"] == builds[0]["status"] == 0
-                        assert (
-                            p.read(inspects[0]["stdout_path"])
-                            == (core.IMAGE + "\n").encode()
-                        )
-                        assert (
-                            p.read(inspects[0]["stderr_path"])
-                            == b"inspection diagnostic\x00\xff\n"
-                        )
-                if mode != "unknown-option":
-                    core.require_direct_success(value)
-                else:
-                    assert value["status"] != 0, value
-                if mode == "unknown-option":
-                    assert calls == [], (
-                        "invalid options must precede Docker/build execution"
-                    )
-                if mode == "loaded":
-                    assert observed["call_status"] == 0
-                    assert [leg["case_id"] for leg in observed["legs"]] == [
-                        *core.CASES,
-                        None,
                     ]
-                assert not (tmp_path / "redirect").exists()
-                assert p.read(
-                    prepared["root"] / "scripts/verify_host_acceptance.py"
-                ) == p.read(h.required_surface("verify_host_acceptance.py"))
-            finally:
-                import sys
+                    p.write(evidence / "control-calls.json", p.canonical(calls))
+                    names = h.root_names(base)
+                try:
+                    before_names = {
+                        entry["path"].split("/")[0] for entry in ledger.before
+                    }
+                    created = set(names) - before_names
+                    assert len(created) == (0 if mode == "unknown-option" else 1)
+                    for name in created:
+                        run = base / name
+                        report = results.read_accepted_report(run / "report.json")
+                        assert report["repository_root"] == str(prepared["root"])
+                        assert report["run_id"] == name
+                        assert str(run).encode() in value["stdout"]
+                        assert run.name in ledger.claims, (
+                            "new directory/report is not a reservation receipt"
+                        )
+                        core.check_synthetic_leg_report(report)
+                        if mode == "direct":
+                            assert sorted(item["mode"] for item in calls) == [
+                                "build",
+                                "docker",
+                            ]
+                            inspect = next(
+                                item for item in calls if item["mode"] == "docker"
+                            )
+                            build = next(
+                                item for item in calls if item["mode"] == "build"
+                            )
+                            assert inspect["argv"] == [
+                                "image",
+                                "inspect",
+                                "--format",
+                                "{{.Id}}",
+                                core.TAG,
+                            ]
+                            assert inspect["resolved_docker"] == str(
+                                prepared["tools"] / "docker"
+                            )
+                            assert (
+                                build["resolved_docker"] == inspect["resolved_docker"]
+                            )
+                            assert (
+                                len(build["argv"]) == 2
+                                and build["argv"][0] == "--manifest"
+                            )
+                            manifest_path = Path(build["argv"][1])
+                            assert (
+                                manifest_path.is_absolute()
+                                and manifest_path.is_relative_to(run)
+                            )
+                            assert (
+                                p.load(manifest_path)["wheel_path"]
+                                == p.load(prepared["control"])["manifest"]["wheel_path"]
+                            )
+                            assert all(item["simulation"] for item in calls)
+                            assert all(
+                                item["support_origin"]
+                                == str(prepared["root"] / "tests/mcp_provenance.py")
+                                for item in calls
+                            )
+                            inspects = [
+                                command
+                                for command in report["commands"]
+                                if Path(command["argv"][0]).name == "docker"
+                            ]
+                            builds = [
+                                command
+                                for command in report["commands"]
+                                if Path(command["argv"][0]).name
+                                == "build-acceptance-wheel"
+                            ]
+                            assert len(inspects) == len(builds) == 1
+                            assert inspects[0]["argv"][1:] == inspect["argv"]
+                            assert builds[0]["argv"] == [
+                                str(
+                                    prepared["root"] / "scripts/build-acceptance-wheel"
+                                ),
+                                *build["argv"],
+                            ]
+                            assert inspects[0]["status"] == builds[0]["status"] == 0
+                            assert (
+                                p.read(inspects[0]["stdout_path"])
+                                == (core.IMAGE + "\n").encode()
+                            )
+                            assert (
+                                p.read(inspects[0]["stderr_path"])
+                                == b"inspection diagnostic\x00\xff\n"
+                            )
+                    if mode != "unknown-option":
+                        core.require_direct_success(value)
+                    else:
+                        assert value["status"] != 0, value
+                    if mode == "unknown-option":
+                        assert calls == [], (
+                            "invalid options must precede Docker/build execution"
+                        )
+                    if mode == "loaded":
+                        assert observed["call_status"] == 0
+                        assert [leg["case_id"] for leg in observed["legs"]] == [
+                            *core.CASES,
+                            None,
+                        ]
+                    assert not (tmp_path / "redirect").exists()
+                    assert p.read(
+                        prepared["root"] / "scripts/verify_host_acceptance.py"
+                    ) == p.read(h.required_surface("verify_host_acceptance.py"))
+                finally:
+                    import sys
 
-                from footman.filesystem.cleanup import CleanupFailures
+                    from footman.filesystem.cleanup import CleanupFailures
 
-                primary = sys.exc_info()[1]
-                failures = CleanupFailures(primary)
+                    primary = sys.exc_info()[1]
+                    failures = CleanupFailures(primary)
+                    failures.run(
+                        lambda current=ledger, start=entry["start"]: (
+                            core.reconcile_reservations(prepared, current, start)
+                        ),
+                        ordinary=(Exception,),
+                    )
+                    selected = failures.complete()
+                    if selected is not None and selected is not primary:
+                        raise selected
+                assert (
+                    core.snapshot_candidate() == prepared["profile"]["candidate_before"]
+                )
+            integration_root = tmp_path / "delivered-integration"
+            integration_root.mkdir()
+            _delivered_orchestrator_integration(integration_root, admission, True)
+        finally:
+            import sys
+
+            from footman.filesystem.cleanup import CleanupFailures
+
+            primary = sys.exc_info()[1]
+            failures = CleanupFailures(primary)
+            # Drain the fixture's registry while the base is still protected.
+            failures.run(finalize, ordinary=(Exception,))
+            failures.run(sentinel_scope.close, ordinary=(Exception,))
+            sentinel_scope.close()  # A repeat exit must not repeat any release.
+            if made_base:
+                identity = made_base.pop()
                 failures.run(
-                    lambda current=ledger, start=entry["start"]: (
-                        core.reconcile_reservations(prepared, current, start)
-                    ),
+                    lambda: core.remove_created_results_base(base, identity),
                     ordinary=(Exception,),
                 )
-                selected = failures.complete()
-                if selected is not None and selected is not primary:
-                    raise selected
-            assert core.snapshot_candidate() == prepared["profile"]["candidate_before"]
-        integration_root = tmp_path / "delivered-integration"
-        integration_root.mkdir()
-        _delivered_orchestrator_integration(integration_root, admission, True)
-    finally:
-        import sys
-
-        from footman.filesystem.cleanup import CleanupFailures
-
-        primary = sys.exc_info()[1]
-        failures = CleanupFailures(primary)
-        for pending in reconciliation_entries:
-            failures.run(
-                lambda e=pending: core.reconcile_reservations(
-                    prepared, e["ledger"], e["start"]
-                ),
-                ordinary=(Exception,),
-            )
-        failures.run(sentinel_scope.close, ordinary=(Exception,))
-        sentinel_scope.close()  # A repeat exit must not repeat any release.
-        if made_base:
-            # rmdir only, after reconciliation: unknown residue explicitly fails.
-            def remove_base():
-                with DirectoryDescriptor.open_secure_path(p.OPS, base.parent) as parent:
-                    info = parent.stat_child(base.name, follow_symlinks=False)
-                    assert (info.st_dev, info.st_ino) == made_base, (
-                        "created results base was replaced"
-                    )
-                    parent.remove_child_directory(base.name)
-
-            failures.run(remove_base, ordinary=(Exception,))
-        selected = failures.complete()
-        if selected is not None and selected is not primary:
-            raise selected
+            selected = failures.complete()
+            if selected is not None and selected is not primary:
+                raise selected
 
 
 def test_results_inventory_includes_caches_and_dangling_links_without_following(
@@ -5636,7 +6106,16 @@ def test_created_base_receipt_binds_identity_without_implicitly_claiming_descend
             assert p.read(evidence / "retained/run/output") == b"retained"
 
 
-@pytest.mark.parametrize("fault", ["interrupt", "observation", "completion"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "interrupt",
+        "observation",
+        "completion",
+        "interrupt-with-drift",
+        "transient-drift",
+    ],
+)
 def test_loaded_invocation_failure_accounts_durable_reservations_without_observation(
     tmp_path, monkeypatch, fault
 ):
@@ -5651,16 +6130,30 @@ def main(argv):
     prepared = core.prepare(tmp_path, fixture_source=source)
     command = wheel.command
     writing = p.write
+    snapshot = core.snapshot_candidate
+    checks = 0
+    interrupted = fault in {"interrupt", "interrupt-with-drift"}
     primary = (
         KeyboardInterrupt("after child reservation")
-        if fault == "interrupt"
+        if interrupted
         else OSError("completion failed")
     )
+
+    def observe_candidate():
+        nonlocal checks
+        checks += 1
+        state = snapshot()
+        if (fault == "interrupt-with-drift" or checks == 1) and fault in {
+            "interrupt-with-drift",
+            "transient-drift",
+        }:
+            state["repository_state"]["index_sha256"] = "0" * 64
+        return state
 
     def execute(argv, **kwargs):
         value = command(argv, **kwargs)
         if "-c" in argv and "root = Path(ROOT)" in str(argv):
-            if fault == "interrupt":
+            if interrupted:
                 raise primary
             if fault == "observation":
                 value = {**value, "stdout": b"lost observation\n"}
@@ -5674,13 +6167,30 @@ def main(argv):
     with monkeypatch.context() as patch:
         patch.setattr(wheel, "command", execute)
         patch.setattr(p, "write", write)
+        patch.setattr(core, "snapshot_candidate", observe_candidate)
         with pytest.raises(BaseException) as caught:
             core.invoke(prepared)
-    if fault != "observation":
+    sustained = "preparation -> pre-launch: repository_state.index_sha256; pre-launch -> completion: none"
+    if fault == "interrupt-with-drift":
         assert caught.value is primary
-    else:
+        (drift,) = primary._transaction_secondary
+        assert isinstance(drift, core.CandidateDriftError)
+        assert sustained in str(drift)
+        assert primary.__notes__ == [str(drift)]
+    elif fault == "transient-drift":
+        assert isinstance(caught.value, core.CandidateDriftError)
+        assert (
+            "preparation -> pre-launch: repository_state.index_sha256; pre-launch -> completion: repository_state.index_sha256"
+            in str(caught.value)
+        )
+    elif fault == "observation":
         assert isinstance(caught.value, AssertionError)
         assert "complete observation" in str(caught.value)
+    else:
+        assert caught.value is primary
+        assert not getattr(primary, "_transaction_secondary", ()), getattr(
+            primary, "__notes__", ()
+        )
     ledger = prepared["_results_ledger"]
     receipts = core.reservation_receipts(prepared)
     assert len(receipts) == 1
@@ -5719,7 +6229,8 @@ raise SystemExit({19 if fault == "child-status" else 0})
     evidence = tmp_path / "direct-failure-evidence"
     evidence.mkdir()
     ledger = results.ResultsLedger(base, evidence)
-    entry = _account_for_orchestrator_results(prepared, ledger)
+    register, _ = _account_for_orchestrator_results
+    entry = register(prepared, ledger)
     command = wheel.command
     primary = (
         KeyboardInterrupt("direct parent interrupted")
@@ -5809,7 +6320,8 @@ print("own-bootstrap-established")
     evidence = tmp_path / "bootstrap-observation"
     evidence.mkdir()
     ledger = results.ResultsLedger(base, evidence)
-    entry = _account_for_orchestrator_results(prepared, ledger)
+    register, _ = _account_for_orchestrator_results
+    entry = register(prepared, ledger)
     with core.accounting_scope(
         lambda: core.reconcile_reservations(prepared, ledger, entry["start"])
     ):
@@ -6980,8 +7492,10 @@ def test_delivered_orchestrator_integrates_real_build_loader_and_complete_suites
 
 
 def _delivered_orchestrator_integration(tmp_path, admission, real_base):
+    import sys
     import time
 
+    from footman.filesystem.cleanup import CleanupFailures
     from tests import host_integration_support as integration
     from tests import host_orchestration_support as core
     from tests import host_results_support as results
@@ -7065,8 +7579,21 @@ def _delivered_orchestrator_integration(tmp_path, admission, real_base):
             ]
             assert states and all(state["active"] is False for state in states)
         finally:
-            core.reconcile_reservations(prepared, ledger)
-            assert core.snapshot_candidate() == prepared["profile"]["candidate_before"]
+
+            def verify_candidate():
+                assert (
+                    core.snapshot_candidate() == prepared["profile"]["candidate_before"]
+                )
+
+            failures = CleanupFailures(sys.exception())
+            failures.run(
+                lambda: core.reconcile_reservations(prepared, ledger),
+                ordinary=(Exception,),
+            )
+            failures.run(verify_candidate, ordinary=(Exception,))
+            failure = failures.complete()
+            if failure is not None:
+                raise failure
         assert results.inventory(prepared["base"]) == ledger.before
         preservation = p.load(retained / "after.json")
         assert len(preservation["omitted_venv_payloads"]) == 5

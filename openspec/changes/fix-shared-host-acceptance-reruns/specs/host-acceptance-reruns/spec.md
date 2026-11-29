@@ -46,6 +46,21 @@ The nested helper does not reacquire the mutex. After release the finalizer can 
 - **WHEN** operator activity or an independently namespaced pytest invocation changes the fixed base
 - **THEN** the session mutex does not claim to serialize that activity; documented suite exclusivity remains required and unknown mutations fail closed without cleanup authority
 
+### Requirement: Scoped live fixed-base observations
+
+The unpatched live fixed-base integration SHALL compare unclaimed historical entries as opaque, reconcile newly acquired runs by exact receipt and check the independently claimed sentinel in full. This scope SHALL NOT change recursive inventory behavior or confer cleanup authority on historical entries.
+
+#### Scenario: Opaque pre-existing entries in the live fixed results base
+- **WHEN** the unpatched live integration observes a pre-existing entry it has not claimed by exact receipt
+- **THEN** compare direct name, no-follow kind and device/inode only, omitting mode and symlink target and never acquiring or traversing the child; reject unexpected addition, removal or identity replacement without mutating the entry
+- **AND** the separately claiming sentinel ledger records its full no-follow inventory after writing it and checks against that baseline before cleanup; an in-place report change with unchanged identities is accepted by the opaque per-mode comparison but reported by the sentinel owner, which retains the changed tree and still attempts independent cleanup; disposable controls explicitly exercise the same opt-in ledger mode and comparison path as the live integration and demonstrate no descent into an unreadable foreign prior run, no observation of interior changes in opaque mode, and continued detection of interior mutations in recursive mode
+
+#### Scenario: Report selection precedes report access
+- **WHEN** the unpatched live integration selects a fresh report
+- **THEN** select the run from a validated exclusive acquisition receipt and verify its current no-follow directory device/inode before opening the report; use the name delta only to reject unexpected entries, and reject a sole new directory without a receipt without opening its report or deleting it
+- **WHEN** a valid receipt has been accepted but the claimed directory is moved aside and a different directory with a readable report takes its name
+- **THEN** reject the stale receipt before opening or traversing the replacement or opening its report, and leave the replacement and its report unchanged during reconciliation
+
 ### Requirement: Isolated mutex verification and justified wait budgets
 Live-path identity controls SHALL NOT acquire the live mutex. Contention, handoff and lifecycle-fault controls SHALL use case-owned named mutexes in the same Admission namespace. Live wait budgets SHALL be finite, justified before final G and computed once; actual working acquisition failure SHALL remain unsuccessful setup without results-base access.
 

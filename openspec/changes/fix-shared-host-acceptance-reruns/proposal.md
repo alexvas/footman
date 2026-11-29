@@ -40,10 +40,11 @@ These are three changes to acceptance tooling, not to the dispatcher runtime. Th
 
 ### Modified Capabilities
 
+- `privileged-test-dispatch`: Scope unpatched live test reconciliation of unclaimed historical runs to direct no-follow identity checks; retain recursive evidence checks for test-owned resources and the public inventory.
 - `test-build-admission`: Add explicit named mutex contexts to session Admission, reusing its OS/lifecycle mechanisms and namespace while preserving CPU-pool behavior and callers.
 
 ## Impact
 
 Affected areas include `src/footman/filesystem/operations.py`, foundation adapter contract/compatibility tests, the bounded acceptance filesystem test driver, `tests/admission_support.py`, `tests/admission_plugin.py` as the existing namespace authority, `tests/test_admission_pool.py`, default-base integration and results/orchestration support, `src/_footman_acceptance.py`, the orchestrator/build-helper/runner, and testing/filesystem guidance. No new runtime dependency, dispatcher API, CLI/env path override, permissions repair or Agent-run Docker/host execution is introduced.
 
-Preserve [the accepted dispatcher contract](../../specs/privileged-test-dispatch/spec.md), including exact-run selection, sentinel preservation and strict inventory reconciliation; [the archived change](../archive/2026-11-22-add-privileged-test-dispatcher/) records its delivery. The new mutex, shared-UID and dist behavior requires current verification and fresh operator actual cross-UID acceptance. Existing evidence does not establish these additions; subsequent source/test/configuration changes require fresh applicable checks and source/build identity comparisons.
+Preserve [the accepted dispatcher contract](../../specs/privileged-test-dispatch/spec.md), including exact-run selection, sentinel preservation and strict reconciliation within the selected observation scope. P9 supersedes recursive traversal of unclaimed historical live-base entries only; [the archived change](../archive/2026-11-22-add-privileged-test-dispatcher/) records its delivery. The new mutex, shared-UID and dist behavior requires current verification and fresh operator actual cross-UID acceptance. Existing evidence does not establish these additions; subsequent source/test/configuration changes require fresh applicable checks and source/build identity comparisons.

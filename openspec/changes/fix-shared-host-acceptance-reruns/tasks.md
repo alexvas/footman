@@ -2,7 +2,7 @@
 
 ## Scope and required outcomes
 
-Extend acceptance tooling, not the dispatcher runtime. See [design context](design.md#context) for the baseline. Preserve exact acquired-run selection, complete no-follow inventory reconciliation, independently owned sentinel cleanup and strict unknown-change rejection.
+Extend acceptance tooling, not the dispatcher runtime. See [design context](design.md#context) for the baseline. Preserve exact acquired-run selection, strict scoped no-follow reconciliation (P9 supersedes recursive traversal only for opaque historical live-base entries), independently owned sentinel cleanup and strict unknown-change rejection.
 
 Required outcomes:
 - O1: Direct session Admission named mutexes provide real same-name cross-process exclusion without CPU-slot consumption or changes to existing pool callers.
@@ -100,7 +100,7 @@ B1 and B2 are approved contracts, not outstanding decisions. Their phase records
 | --- | --- | --- |
 | B3 | Boundary contract is specified below. Before each affected RED, provide real case-owned paths/receipts and prerequisite tools for its registered scenario, and record their resolved values. Any departure from the specified signatures, driver dependencies or fault semantics requires explicit reopening approval. | Only the affected scenario execution if its concrete fixture/prerequisite is unavailable |
 | B4 | Simple report contract is approved above; apply it in P8 phase records/tests, including partial failure and publication gate. No open state-machine/version decision remains; deviations require explicit reopening approval. | Not an open decision; P8 must deliver its contract tests and implementation |
-| B5 | Select dedicated test-owned paths and numeric target UID/GID/access requirements; prepare the exact bounded superuser command and verification commands for operator execution inside the development container. Obtain actual preparation statuses/output, baseline owner/mode/ACL/mapping observations and exclusive run window. No in-scenario repair or Agent privileged/host execution. | P9 actual-host scenario; not earlier phases |
+| B5 | Select dedicated test-owned paths and numeric target UID/GID/access requirements; prepare the exact bounded superuser command and verification commands for operator execution inside the development container. Obtain actual preparation statuses/output, baseline owner/mode/ACL/mapping observations and exclusive run window. No in-scenario repair or Agent privileged/host execution. | P10 actual-host scenario; not earlier phases |
 | B6 | Execute the command manifest below with resolved external paths and installed prerequisites. Planned nodes must first be authored/registered in their owning phase. If current guidance or source inventory changes, reconcile the affected manifest entries before execution, without narrowing checks. | Only checks whose concrete prerequisites/registration are unavailable |
 | B7 | Execute the agreed measurement/selection procedure; deliver actual samples, workload/namespace assumptions, A/M/D calculation, expiry evidence and final-candidate recheck. No numeric result exists until the implemented P4 slice is measured. | Final VALIDATE P4 |
 
@@ -191,7 +191,7 @@ Each test provisions disposable complete-profile roots/receipts and chooses its 
 | --- | --- | --- |
 | test_acceptance_shared_profile_read_allows_foreign_owner | helper/runner; selected shared checkout ancestors; fstat/statat foreign_uid | Required bytes/hash preserved; no owner-only refusal |
 | test_acceptance_shared_roles_preserve_path_and_access_checks | CLI and results reads; actual unsafe entries or selected openat/read error | Nonzero refusal, no repair/downstream work; OS access failure remains failure |
-| test_acceptance_shared_reads_grant_no_cleanup_authority | explicit results inventory/ledger; prior-run tree | Prior evidence unchanged; no unknown claim or unlink |
+| test_acceptance_shared_reads_grant_no_cleanup_authority | recursive results inventory/ledger control; prior-run tree (unchanged by P9) | Prior evidence unchanged; no unknown claim or unlink |
 | test_acceptance_shared_role_release_preserves_failure_authority | all affected read/inventory roles; read plus close faults | Primary operation/interruption wins; sole-close visible; independent/repeated cleanup once-only |
 | test_orchestrator_dist_preparation_preserves_partial_failure_evidence | orchestrator; exact dist basenames; second unlink error | First removal and second failure recorded; helper unattempted; unrelated files unchanged |
 | test_orchestrator_refuses_replaced_dist_destination | orchestrator; selected exact destination; deterministic external replacement | Identity mismatch/refusal; replacement not deleted; no build |
@@ -413,7 +413,7 @@ Use the existing registered Phase-11 suite (command 12) and explicitly retain th
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_delivered_orchestrator_integrates_real_build_loader_and_complete_suites -n 1 --dist worksteal --tb=short -q
 ```
 
-Register that additional node-scoped command before its first use; no extra full-suite registration. It uses existing host_integration_support.prepare: complete source roots plus README-inclusive build inputs, synthetic HEAD distinguished from candidate revision, real bare build/loader/runner paths and external Docker simulation. It is Docker-free proof, not B5/P9. Do not substitute host_acceptance_contract_support.prepared_root's intentionally reduced source profile.
+Register that additional node-scoped command before its first use; no extra full-suite registration. It uses existing host_integration_support.prepare: complete source roots plus README-inclusive build inputs, synthetic HEAD distinguished from candidate revision, real bare build/loader/runner paths and external Docker simulation. It is Docker-free proof, not B5/P10. Do not substitute host_acceptance_contract_support.prepared_root's intentionally reduced source profile.
 
 ### Remaining focused phase node registrations
 
@@ -457,9 +457,20 @@ B3, P5 and P6 sections already give exact commands for their nodes. Add the foll
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_core_rejects_preloaded_wrong_root_before_tools_or_leg_execution -n 1 --dist worksteal --tb=short -q
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_core_ignores_ambient_import_and_results_override_environment -n 1 --dist worksteal --tb=short -q
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_core_repeat_reserves_fresh_evidence_without_reusing_prior_report -n 1 --dist worksteal --tb=short -q
+# P9 live accounting isolation (new disposable nodes; last command already registered)
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_fixed_base_report_selection_requires_validated_receipt -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_live_ledger_sentinel_owner_detects_in_place_report_mutation -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_loaded_invoke_does_not_descend_into_readable_opaque_history -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_live_ledger_does_not_open_opaque_prior_run -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest 'tests/test_host_acceptance_contracts.py::test_live_ledger_rejects_unaccounted_top_level_changes[addition]' 'tests/test_host_acceptance_contracts.py::test_live_ledger_rejects_unaccounted_top_level_changes[removal]' 'tests/test_host_acceptance_contracts.py::test_live_ledger_rejects_unaccounted_top_level_changes[identity-replacement]' -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_live_ledger_does_not_observe_opaque_interior_mutation -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_live_ledger_opaque_snapshot_lifecycle -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_unpatched_default_direct_and_loaded_legs_reconcile_exact_runs -n 1 --dist worksteal --tb=short -q
 ```
 
-P9 operator command is separately recorded after image-tag approval: `scripts/verify_host_acceptance.py "$operator_image_tag"`, executed only by the operator in the approved host environment. Do not execute it as part of this development manifest. The B5 superuser fixture-preparation command remains parameter-dependent and separately approved, never inferred from this manifest.
+Register the new P9 commands in `docs/testing.md` before P9 RED. No already-registered command text changes. Keep `test_results_ledger_never_adopts_collisions_or_deletes_unknown_resources[mutation]` as a recursive control; do not retarget it. The separate opaque interior-mutation control explicitly opts into the same `ResultsLedger` mode as the live integration and proves this change is deliberately not observed and grants no cleanup authority. All `test_live_ledger_*` nodes use that mode on disposable bases, not a separate observer.
+
+P10 operator command is separately recorded after image-tag approval: `scripts/verify_host_acceptance.py "$operator_image_tag"`, executed only by the operator in the approved host environment. Do not execute it as part of this development manifest. The B5 superuser fixture-preparation command remains parameter-dependent and separately approved, never inferred from this manifest.
 
 ## Phase dependency table
 
@@ -472,7 +483,7 @@ flowchart LR
     P5 --> P6["P6: Input wiring"]
     P6 --> P7["P7: UID roles"]
     P7 --> P8["P8: Dist preparation"]
-    P8 --> P9["P9: Operator acceptance"]
+    P8 --> P9["P9: Live accounting isolation"] --> P10["P10: Operator acceptance"]
 ```
 
 The arrows show delivery order, not every inherited invariant. The table names the earlier evidence each phase consumes; for example, P8 still depends on P4's retained-evidence guarantees.
@@ -487,7 +498,8 @@ The arrows show delivery order, not every inherited invariant. The table names t
 | P6 | Resource-free input boundary and injected real acceptance file effects with unchanged policy | P5 validated extended DescriptorOps/compatibility; P4 retained-evidence baseline |
 | P7 | Shared foreign-owned input/result/evidence access through approved acceptance tooling invocations | P6 validated injection/driver/resource-free input boundary; P4 fixed-base lifecycle and retained-evidence invariants |
 | P8 | Exact two-artifact rerun preparation through scripts/verify_host_acceptance.py <local-image-tag> | P7 validated shared input/dist role access and P4 evidence preservation |
-| P9 | Actual no-repair shared-host rerun and exact-path container readback through operator command/report | P8 validated preparation contract, current handoff and all preceding validated slices |
+| P9 | Isolate live accounting from historical operator contents | P8 validated preparation contract and existing protected-span/receipt controls |
+| P10 | Actual no-repair shared-host rerun and exact-path container readback through operator command/report | P8 validated preparation contract, P9 validated accounting and current handoff |
 
 Do not author tests for a later phase until the current phase VALIDATE gate passes. Within a phase start with one focused behavior test; add only that slice's required boundary/fault controls. If a slice needs another independently failing behavior cycle, split it into an additional numbered phase, update this dependency table and obtain approval before proceeding. Do not accumulate knowingly RED future tests in the current candidate.
 
@@ -635,7 +647,7 @@ Frozen span boundary: retain the single direct body-level mutex through children
 - [x] 4.4 Record causal RED → registered current-slice commands demonstrate missing complete-span coordination without using unrelated base mutations as expected success; retain all prior evidence.
 
 ### GREEN
-- [x] 4.5 Apply exactly one direct outermost mutex call to the sole live fixed-base test, leaving its nested helper mutex-free → every registered live ledger reaches its final in-body reconcile_reservations/finish disposition before sentinel/base teardown and mutex release, including failure/interruption paths; the existing post-body fixture finalizer is already settled and performs no live-base filesystem access or cleanup retry. Focused span/finalizer and ordering controls pass while exact-run receipts, full inventory reconciliation, strict ResultsLedger.finish rejection and original failure authority remain unchanged.
+- [x] 4.5 Apply exactly one direct outermost mutex call to the sole live fixed-base test, leaving its nested helper mutex-free → every registered live ledger reaches its final in-body reconcile_reservations/finish disposition before sentinel/base teardown and mutex release, including failure/interruption paths; the existing post-body fixture finalizer is already settled and performs no live-base filesystem access or cleanup retry. Focused span/finalizer and ordering controls pass while exact-run receipts, P4's full inventory reconciliation (superseded by P9 solely for opaque historical live entries), strict ResultsLedger.finish rejection and original failure authority remain unchanged.
 - [x] 4.6 Derive and document finite live budget → record that eligible preceding live holders are absent in the invocation namespace. Justify a finite acquisition allowance from local acquisition overhead and explicit scheduling margin, computed once independently of the pool deadline. Separately measure full hold including pool/uv/cleanup and compare with configured pool/leg/cleanup bounds plus margin; do not derive acquisition timeout from hold time or invent queue/fairness guarantees. Resolve B7 before final G.
 - [x] 4.7 Document scheduling and identity/control separation → no-overlap rules remain explicit across sessions/operator activity; case-owned controls do not queue behind live integration. All contention, ordering, timeout and controlled-hold probes use case-owned keys; no live-key contention probe is added. Preserve the documented Phase-11 real-base serialization exception and its pinned text without changing registered commands.
 
@@ -645,7 +657,7 @@ Frozen span boundary: retain the single direct body-level mutex through children
 ### VALIDATE
 - [x] 4.9 Execute C(P4) with exclusive real-base scheduling → all prior controls, current integration, budget rationale and required checks pass; record acquisition failures as unsuccessful setup, never skip or passing contention proof.
 
-Completion: approved full-span contract, enumerated protected callers, justified measured budget, docs and final evidence; four gates pass with no unexplained inventory changes.
+Completion: approved full-span contract, enumerated protected callers, justified measured budget, docs and final evidence; four gates pass with no unexplained changes within the observed inventory; P9 supersedes recursive observation of opaque historical live entries only.
 
 ## 5. P5 — DescriptorOps file-I/O extension
 
@@ -783,7 +795,7 @@ Objective: acceptance tooling can read/inventory authorized foreign-owned shared
 - [x] 7.7 Resolve role/authority review findings → concrete call-site audit proves no broad generic exception, prior-run deletion authority, identity weakening or new owner leak; rerun affected controls after each edit.
 
 ### VALIDATE
-- [x] 7.8 Execute C(P7) → all prior phases and current role/doc/fault controls pass; actual cross-UID acceptance remains explicitly unestablished until P9.
+- [x] 7.8 Execute C(P7) → all prior phases and current role/doc/fault controls pass; actual cross-UID acceptance remains explicitly unestablished until P10.
 
 Completion: approved scoped access contract, audited calls, controls/docs and current development evidence; four gates pass without claiming actual cross-UID proof.
 
@@ -812,27 +824,45 @@ Objective: operator orchestrator safely prepares exactly its predicted wheel/sdi
 
 Completion: approved executable/report contract, bounded preparation and both retargeted regressions, docs, final development evidence and handoff; four gates pass.
 
-## 9. P9 — Actual no-repair shared-host rerun acceptance
+## 9. P9 — Isolate live accounting from historical operator contents
 
-Objective: an operator-run candidate exercises actual foreign-owned shared-path operations, automatic conflict preparation and exact-path container readback without repair. Consume P8 validated command/report contract and handoff plus all earlier passing phase deliverables. B5 must be resolved. This is a separate environment-dependent behavior cycle; simulations cannot satisfy it.
+Objective: the unpatched fixed-base integration accepts inaccessible historical runs without traversal or mutation. Complete this development-only phase before starting P10.
 
 ### RED
-- [ ] 9.1 Approve actual-host scenario and observation contract → operator identifies image/prerequisites, exclusive root/base window, foreign-owned paths, effective IDs/groups/mode/ACL/mapping observations, expected normal/negative outcomes, exact report readback and no-repair constraints; do not change frozen P8 command/report semantics.
-- [ ] 9.2 Prepare the bounded ownership-setup command → after operator-approved fixture path/UID/GID selection, deliver exact superuser-container command, symlink/fixture-authority prechecks, named-object mutation scope and post-command owner/mode checks; exclude unrelated checkout/evidence and broad recursive chown. No setup runs before concrete inputs and operator approval.
-- [ ] 9.3 Record operator-only ownership preparation → operator executes the approved command in the development container and returns complete output/actual status; baseline observations confirm the intended foreign-owner roles and access. Nonzero setup status is an unsuccessful prerequisite, not behavioral RED. Freeze permissions/ownership for the measured host-to-container scenario.
-- [ ] 9.4 Define one operator-executable real-host acceptance scenario → literal command `scripts/verify_host_acceptance.py <operator-approved-local-image-tag>` is expanded and recorded before use, with expected two-conflict actions, normal four-case suite, four targeted negative detections and evidence preservation; expected values derive from scenario fixtures, not actual report fields.
-- [ ] 9.5 Obtain meaningful missing-behavior evidence if real-host behavior is absent → only operator executes; retain exact command/full output/actual nonzero status and causal analysis. If no required behavior is missing, do not manufacture RED: record the already-satisfied condition and request approval to reclassify this phase as acceptance-only before continuing. Prerequisite/access/environment failures are blockers, not behavioral RED.
+- [ ] 9.1 Record causal Docker-free RED → use a disposable base with an unreadable foreign prior run and show the existing observer attempts descendant access and fails. Freeze controls for unchanged fixture contents and unaccounted top-level additions, removals and identity replacements. Separately record causal RED through the real loaded `host_orchestration_support.invoke()` on a disposable base with a readable unclaimed historical child: fail on any attempt to open or descend into it, rather than depending on an OS permission denial. On GREEN observe both sides of child launch and prove the ordinary invocation remains recursive. Add a disposable sentinel mutation control: rewrite `report.json` in place with different bytes of the same length, preserving the directory and file device/inode. Show that the old sentinel owner does not report a preservation failure; on GREEN the same-mode per-mode ledger must accept the unchanged opaque identity, while the sentinel owner must reject the content change before cleanup. Add a disposable control using the live integration's report selection path: give it exactly one new directory with a readable `report.json` but no receipt. Record the old read-before-validation failure; require rejection without any open/read of that report and without claiming or deleting its directory. In the same registered control, accept a real exclusive receipt, move the claimed directory aside, and install a different directory with a readable `report.json` at the claimed name. Assert different device/inode identity and rejection before any acquisition or traversal of the replacement or opening of its report. Exercise reconciliation and independently verify that the replacement directory identity and report bytes remain intact. Claim membership alone must fail this case.
 
 ### GREEN
-- [ ] 9.6 Correct only causally established P9 defects through a reopened approved behavior cycle → add approved Docker-free regression where possible, freeze affected contract and obtain fresh RED before implementation; rerun affected preceding validation and publish fresh handoff. If independent behavior is required, split a new phase instead of expanding this one silently.
-- [ ] 9.7 Obtain successful operator scenario evidence → operator supplies exact fresh run path and actual shell status, complete normal/negative streams, preparation/build bindings and cleanup observations; expected-negative nonzero statuses remain distinct from aggregate success.
+- [ ] 9.2 Implement ledger-scoped live accounting → add one explicit keyword-only `ResultsLedger(..., opaque_unclaimed=False)` opt-in, accepting only booleans and fixed for the ledger lifetime. Enable it for the three per-mode ledgers in `test_orchestrator_unpatched_default_direct_and_loaded_legs_reconcile_exact_runs`, the `_account_for_orchestrator_results` registrations with `base == results.DEFAULT_BASE` (including the nested `real_base=True` helper), and `core.retained_results_sentinel` when used with the live default base. Only dedicated disposable P9 controls opt in outside those live consumers; all other default, disposable and patched ledgers remain recursive. Use the same scoped observation for before/after snapshots, untouched/preservation comparison, retained evidence and omitted-venv selection, and post-cleanup residue comparison. Route both `host_orchestration_support.invoke()` observations (before and after loaded launch) through the registered ledger's scoped observation when opted in; ordinary invocations retain the recursive `results_base_inventory()` path. Keep exact new-run receipt and quiescence validation authoritative: collect any required child evidence before recursively observing a new run, and never claim or traverse a novel entry solely because it appears in a name-list delta. Claimed trees retain strict recursive inspection. Classify by exact claim/receipt, never by ownership, current mode or success of an open. Compare opaque pre-existing entries by no-follow top-level name/kind/device/inode only, with no mode or symlink target. Do not openat, open_directory, list_names or read content for an opaque child even speculatively; do not repair, claim or clean it. `retained_results_sentinel`'s own claiming ledger captures the exact claimed sentinel's full no-follow inventory after successfully writing `report.json`, verifies that inventory against the same receipt before sentinel cleanup, and rejects a mismatch with an explicit sentinel-preservation failure. The base snapshot taken before sentinel creation and a recursive read only at teardown are not the sentinel baseline. Per-mode ledgers treat it as opaque. On mismatch retain the changed sentinel and still attempt independent cleanup once without replacing an existing primary failure. Fully reconcile fresh runs by exact receipt. In `test_orchestrator_unpatched_default_direct_and_loaded_legs_reconcile_exact_runs`, select the run only from a validated exclusive acquisition receipt, then verify its current no-follow directory device/inode against that receipt before opening `report.json`. Use the name delta only to reject unexpected entries, never to select a report. Use the same selection path in the disposable control. Public B3 `inventory(base, *, expected_identity=None, ops=None)` retains full recursion and existing driver effects and guards; changing it would require reopening approval. Update `docs/testing.md` at the results inventory/retained operator evidence paragraph and reconcile any P7 wording: distinguish opaque live ledgers from recursive public inventory and ordinary disposable ledgers, with dedicated same-mode disposable controls as the exception. Do not change any registered command text.
 
 ### INTROSPECT
-- [ ] 9.8 Resolve exact-run host evidence findings read-only → independently compare current source/build inventories, wheel/install hashes, same-child provenance, raw statuses/counts/diagnostics, both artifact actions, all resources and foreign-owner observations; no newest selection, repair, deletion or invented wrapper subprocess status.
+- [ ] 9.3 Verify authority and span → record the opt-in callers and demonstrate that the registered `test_live_ledger_*` disposable controls exercise the same `ResultsLedger` mode and comparison path as the unpatched live integration; do not accept a parallel test-only snapshot implementation. Audit the loaded disposable control exercises the actual `invoke()` before/after comparison path and detects even an attempted open of a readable unclaimed child. Audit the sentinel baseline and pre-cleanup comparison occur inside the mutex span and do not grant per-mode ledgers any sentinel cleanup authority. Audit that opaque observation grants no cleanup authority, new branches have operation-plus-close, sole-close, interruption, repeat and independent-cleanup controls and retain once-only release and failure precedence, and no fixed-base access occurs after mutex release.
 
 ### VALIDATE
-- [ ] 9.9 Confirm current candidate applicability and complete acceptance → rerun C(P9) if checked code/test/config changed; require operator host aggregate status 0, normal suite passing without skips/xfails/xpasses, all four targeted negatives with actual nonzero status and intended diagnostics, complete cleanup, independent wheel bindings and actual foreign-owner operations/container readback without intervening chown/chmod. Same-owner-only evidence blocks O5.
-- [ ] 9.10 Publish self-contained final evidence → include command/environment/revision/local changes/status/count/warning/identity/resource observations per development versus host leg, historical failures separately, no independent-build digest equality claim and all required deliverables/limitations; no unsupported success claims.
+- [ ] 9.4 Execute C(P9) → demonstrate that the unpatched live fixed-base integration passes with the inaccessible operator run retained in place, run fresh unscoped G and affected receipt/ledger/span controls, and publish attributable evidence before P10. Do not chmod, move or remove retained operator evidence to produce the live demonstration; inaccessible fault fixtures remain case-owned and disposable.
+
+Completion: all four P9 gates pass, with an intact historical live run, registered disposable and live controls, current unscoped G and durable evidence; no operator acceptance is claimed by P9.
+
+## 10. P10 — Actual no-repair shared-host rerun acceptance
+
+Objective: an operator-run candidate exercises actual foreign-owned shared-path operations, automatic conflict preparation and exact-path container readback without repair. Consume P8 validated command/report contract, P9 validated accounting and the current handoff plus all earlier passing phase deliverables. B5 must be resolved. This is a separate environment-dependent behavior cycle; simulations cannot satisfy it.
+
+### RED
+- [ ] 10.1 Approve actual-host scenario and observation contract → operator identifies image/prerequisites, exclusive root/base window, foreign-owned paths, effective IDs/groups/mode/ACL/mapping observations, expected normal/negative outcomes, exact report readback and no-repair constraints; do not change frozen P8 command/report semantics.
+- [ ] 10.2 Prepare the bounded ownership-setup command → after operator-approved fixture path/UID/GID selection, deliver exact superuser-container command, symlink/fixture-authority prechecks, named-object mutation scope and post-command owner/mode checks; exclude unrelated checkout/evidence and broad recursive chown. No setup runs before concrete inputs and operator approval.
+- [ ] 10.3 Record operator-only ownership preparation → operator executes the approved command in the development container and returns complete output/actual status; baseline observations confirm the intended foreign-owner roles and access. Nonzero setup status is an unsuccessful prerequisite, not behavioral RED. Freeze permissions/ownership for the measured host-to-container scenario.
+- [ ] 10.4 Define one operator-executable real-host acceptance scenario → literal command `scripts/verify_host_acceptance.py <operator-approved-local-image-tag>` is expanded and recorded before use, with expected two-conflict actions, normal four-case suite, four targeted negative detections and evidence preservation; expected values derive from scenario fixtures, not actual report fields.
+- [ ] 10.5 Obtain meaningful missing-behavior evidence if real-host behavior is absent → only operator executes; retain exact command/full output/actual nonzero status and causal analysis. If no required behavior is missing, do not manufacture RED: record the already-satisfied condition and request approval to reclassify this phase as acceptance-only before continuing. Prerequisite/access/environment failures are blockers, not behavioral RED.
+
+### GREEN
+- [ ] 10.6 Correct only causally established P10 defects through a reopened approved behavior cycle → add approved Docker-free regression where possible, freeze affected contract and obtain fresh RED before implementation; rerun affected preceding validation and publish fresh handoff. If independent behavior is required, split a new phase instead of expanding this one silently.
+- [ ] 10.7 Obtain successful operator scenario evidence → operator supplies exact fresh run path and actual shell status, complete normal/negative streams, preparation/build bindings and cleanup observations; expected-negative nonzero statuses remain distinct from aggregate success.
+
+### INTROSPECT
+- [ ] 10.8 Resolve exact-run host evidence findings read-only → independently compare current source/build inventories, wheel/install hashes, same-child provenance, raw statuses/counts/diagnostics, both artifact actions, all resources and foreign-owner observations; no newest selection, repair, deletion or invented wrapper subprocess status.
+
+### VALIDATE
+- [ ] 10.9 Confirm current candidate applicability and complete acceptance → rerun C(P10) if checked code/test/config changed; require operator host aggregate status 0, normal suite passing without skips/xfails/xpasses, all four targeted negatives with actual nonzero status and intended diagnostics, complete cleanup, independent wheel bindings and actual foreign-owner operations/container readback without intervening chown/chmod. Same-owner-only evidence blocks O5.
+- [ ] 10.10 Publish self-contained final evidence → include command/environment/revision/local changes/status/count/warning/identity/resource observations per development versus host leg, historical failures separately, no independent-build digest equality claim and all required deliverables/limitations; no unsupported success claims.
 
 Completion: all four gates (or explicitly approved acceptance-only reclassification), O1–O5 traceability and current attributable evidence are complete; unresolved access/resource/identity issues block closure.
 
@@ -845,15 +875,16 @@ Test names/commands below are deliverables of owning RED contract tasks, not exi
 | Required outcome | Phase | Supported public seam | Behavioral test deliverable | Final check |
 | --- | --- | --- | --- | --- |
 | Verification contract: sole full Admission registration at -n 8, standalone post-queue scheduling, node-scoped extra controls | P2 | docs/testing.md registered pytest commands | 2.2 Admission oracle and fixture-text controls | B6 oracle/guard node commands + 2.7 full -n 8 suite and capacity/scheduling evidence; retained by later C(Pn) |
-| O1 exclusion/handoff | P1 | SessionAdmission.mutex | 1.3 real-process tracer | registered tracer + C(P1), retained by C(P9) |
-| O1 validation/independence/ownership | P3 | Admission API + approved OS adapter | 3.2/3.3 independent-name/pool, refusal and fault nodes | registered P3 controls + C(P3), retained by C(P9) |
-| O2 invocation-local span coverage/retained attribution, not cross-invocation serialization | P4 | direct executable/default-loaded integration + approved observations | 4.2 live-span and case-owned post-body no-access/late-access negative controls; 4.3 ordering controls; P3 identity nodes | registered Phase-11 command + budget audit + C(P4), retained by C(P9) |
+| O1 exclusion/handoff | P1 | SessionAdmission.mutex | 1.3 real-process tracer | registered tracer + C(P1), retained by C(P10) |
+| O1 validation/independence/ownership | P3 | Admission API + approved OS adapter | 3.2/3.3 independent-name/pool, refusal and fault nodes | registered P3 controls + C(P3), retained by C(P10) |
+| O2 invocation-local span coverage/retained attribution, not cross-invocation serialization | P4 | direct executable/default-loaded integration + approved observations | 4.2 live-span and case-owned post-body no-access/late-access negative controls; 4.3 ordering controls; P3 identity nodes | registered Phase-11 command + budget audit + C(P4), retained by C(P10) |
 | Foundation file-I/O prerequisite for O3/O4 | P5 | DescriptorOps/PosixDescriptorOps exact file-I/O methods | 5.3 round-trip and 5.4 signature/delegation/fault nodes | five registered P5 node commands + C(P5), retained by later C(Pn) |
 | Input reuse and adapter-wiring prerequisite for O3/O4 | P6 | AcceptanceInputs, Tooling/reader injection and bounded driver | four P6 behavior/driver nodes | four registered commands + C(P6), retained by later C(Pn) |
-| O3 role-scoped foreign-owner reads | P7 | approved orchestrator/helper/runner/evidence boundaries | 7.2/7.3 real-policy external-metadata controls | registered P7 nodes/doc pins + C(P7); actual access P9 |
+| O3 role-scoped foreign-owner reads | P7 | approved orchestrator/helper/runner/evidence boundaries | 7.2/7.3 real-policy external-metadata controls | registered P7 nodes/doc pins + C(P7); actual access P10 |
 | O4 exact safe preparation and helper parity | P8 | verify_host_acceptance.py command/report | 8.2/8.3/8.4 repeat, safety, validator-origin refusal/ambient-isolation and order/status nodes | registered P8 nodes, both retargets, helper parity + C(P8) |
-| O5 actual foreign-owner no-repair rerun | P9 | operator orchestrator and exact supplied report path | approved 9.4 host scenario | 9.9 exact-run audit + current C(P9) |
-| Baseline preservation and historical honesty | P1–P9 | existing pool/tooling/dispatcher commands | earlier registered controls and existing exact-run/sentinel regression | every C(Pn), final applicability/coverage record |
+| O2 opaque live fixed-base accounting | P9 | default-base integration and exact receipts | 9.1 inaccessible prior-run and identity controls | 9.4 live integration + C(P9) |
+| O5 actual foreign-owner no-repair rerun | P10 | operator orchestrator and exact supplied report path | approved 10.4 host scenario | 10.9 exact-run audit + current C(P10) |
+| Baseline preservation and historical honesty | P1–P10 | existing pool/tooling/dispatcher commands | earlier registered controls and existing exact-run/sentinel regression | every C(Pn), final applicability/coverage record |
 
 ## Workflow follow-up
 

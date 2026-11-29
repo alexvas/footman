@@ -116,6 +116,35 @@ def _bootstrap():
                 and loaded_spec.origin == str(expected),
                 "preloaded wrong-root foundation: " + name,
             )
+    validator_name = "_footman_acceptance"
+    validator_path = source / (validator_name + ".py")
+    _require(
+        not validator_path.is_symlink()
+        and validator_path.is_file()
+        and validator_path.resolve() == validator_path,
+        "missing or unsafe checkout acceptance validator: " + str(validator_path),
+    )
+
+    def validator_origin(module):
+        loaded = getattr(module, "__spec__", None)
+        return (
+            getattr(module, "__file__", None) == str(validator_path)
+            and loaded is not None
+            and loaded.origin == str(validator_path)
+        )
+
+    if validator_name in sys.modules:
+        _require(
+            validator_origin(sys.modules[validator_name]),
+            "preloaded wrong-root acceptance validator: " + validator_name,
+        )
+    validator_spec = importlib.machinery.PathFinder.find_spec(
+        validator_name, [str(source)]
+    )
+    _require(
+        validator_spec is not None and validator_spec.origin == str(validator_path),
+        "acceptance validator spec/root disagreement",
+    )
     spec = importlib.machinery.PathFinder.find_spec("footman", [str(source)])
     _require(
         spec is not None and spec.origin == str(source / "footman/__init__.py"),
@@ -129,6 +158,19 @@ def _bootstrap():
     from footman.filesystem.descriptors import DirectoryDescriptor, OwnedDescriptor
     from footman.filesystem.operations import PosixDescriptorOps
     from footman.process import OwnedProcess, ProcessStream, StreamOutcome
+
+    try:
+        validator = importlib.import_module(validator_name)
+    except Exception as error:
+        raise ValueError(
+            f"cannot import checkout acceptance validator: {validator_path}: {error}"
+        ) from error
+    _require(
+        validator_origin(validator)
+        and not validator_path.is_symlink()
+        and validator_path.resolve() == validator_path,
+        "imported wrong-root acceptance validator: " + validator_name,
+    )
 
     # Validate what import actually selected, not only the PathFinder preflight.
     for name, module in tuple(sys.modules.items()):
@@ -272,6 +314,160 @@ class _Core:
                 # Invocation status remains authoritative even if quarantine
                 # itself is impossible; never accept report.json in isolation.
                 failures.complete()
+            raise
+
+    def prepare_dist(self, run, report):
+        # Bootstrap has already validated both file and spec origins.
+        validator = sys.modules["_footman_acceptance"]
+        observation = report["dist_preparation"] = {
+            "schema_version": 1,
+            "root": str(self.root),
+            "before": None,
+            "actions": [],
+            "after": None,
+            "complete": False,
+            "error": None,
+        }
+        stage = "profile"
+        try:
+            inputs = validator.AcceptanceInputs(self.root, ops=self.ops)
+            project = self.root / "pyproject.toml"
+            profile = inputs.read(project)
+            predictions = inputs.predict()
+            _require(
+                inputs.read(project) == profile,
+                "build profile changed during prediction",
+            )
+            actions = observation["actions"] = [
+                {"path": str(path.relative_to(self.root)), "result": "not_attempted"}
+                for path in predictions
+            ]
+            evidence = run / "dist-preparation-before.json"
+
+            def publish_before():
+                data = _canonical(
+                    {
+                        "root": str(self.root),
+                        "validator": {
+                            "module": validator.__name__,
+                            "origin": validator.__spec__.origin,
+                        },
+                        "profile": {"sha256": hashlib.sha256(profile).hexdigest()},
+                        "predictions": [action["path"] for action in actions],
+                        "before": observation["before"],
+                    }
+                )
+                self.write(evidence, data)
+                _require(
+                    self.read(evidence) == data,
+                    "dist preparation before readback mismatch",
+                )
+
+            stage = "before-inventory"
+            with self.Directory.open_secure_path(
+                self.ops, self.root, require_owner=False
+            ) as root:
+                try:
+                    named = root.stat_child("dist")
+                except FileNotFoundError:
+                    named = None
+                if named is None:
+                    observation["before"] = []
+                    stage = "publication"
+                    publish_before()
+                    stage = "validation"
+                    try:
+                        root.stat_child("dist")
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise ValueError("dist directory appeared during preparation")
+                    for action in actions:
+                        action["result"] = "absent"
+                    observation["after"] = []
+                    stage = "release"
+                else:
+                    with root.open_directory("dist", require_owner=False) as dist:
+                        held = self.ops.fstat(dist.fd)
+                        dist_identity = (held.st_dev, held.st_ino)
+
+                        def check_dist():
+                            current = root.stat_child("dist")
+                            _require(
+                                stat.S_ISDIR(current.st_mode)
+                                and (current.st_dev, current.st_ino) == dist_identity,
+                                "dist directory identity changed",
+                            )
+
+                        _require(
+                            (named.st_dev, named.st_ino) == dist_identity,
+                            "dist directory identity changed on open",
+                        )
+                        identities = {}
+                        before = observation["before"] = inputs._inventory_held_dist(
+                            dist, identities=identities
+                        )
+                        stage = "validation"
+                        for path, action in zip(predictions, actions, strict=True):
+                            info = identities.get(path.name)
+                            if info is not None and not (
+                                stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                            ):
+                                action["result"] = "failed"
+                                raise ValueError(
+                                    "unsafe dist destination: " + str(path)
+                                )
+
+                        stage = "publication"
+                        publish_before()
+                        removed = set()
+                        for path, action in zip(predictions, actions, strict=True):
+                            stage = "validation"
+                            try:
+                                check_dist()
+                                try:
+                                    current = dist.stat_child(path.name)
+                                except FileNotFoundError:
+                                    current = None
+                                original = identities.get(path.name)
+                                if original is None and current is None:
+                                    action["result"] = "absent"
+                                    continue
+                                _require(
+                                    original is not None
+                                    and current is not None
+                                    and validator._dist_identity(current)
+                                    == validator._dist_identity(original),
+                                    "dist destination identity changed: " + str(path),
+                                )
+                                stage = "unlink"
+                                dist.unlink_child(path.name)
+                            except BaseException:
+                                action["result"] = "failed"
+                                raise
+                            action["result"] = "removed"
+                            removed.add(str(path))
+                        stage = "after-inventory"
+                        check_dist()
+                        after = observation["after"] = inputs._inventory_held_dist(
+                            dist, identities={}
+                        )
+                        _require(
+                            after
+                            == [item for item in before if item["path"] not in removed],
+                            "dist inventory changed outside authorized removals",
+                        )
+                        stage = "release"
+            observation["complete"] = True
+            stage = "publication"
+            self.publish(run, report)
+        except BaseException as error:
+            observation["complete"] = False
+            observation["error"] = {
+                "stage": stage,
+                "type": type(error).__name__,
+                "message": str(error),
+            }
             raise
 
     def inventory(self, roots):
@@ -879,6 +1075,7 @@ def main(argv=None):
         ],
         "resource_reconciliation": {"evidence": "retained", "run_directory": str(run)},
         "first_unexpected_status": None,
+        "dist_preparation": None,
     }
     primary = None
     first = None
@@ -901,6 +1098,7 @@ def main(argv=None):
             )
             image = output.decode().rstrip("\n")
             report["resolved_image_id"] = image
+            core.prepare_dist(run, report)
             manifest_path = run / "build-manifest.json"
             status, _, _ = core.command(
                 [

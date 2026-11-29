@@ -1299,12 +1299,19 @@ well as all six source roots, executable bits/link targets/untracked scoped file
 and Git revision metadata; a checkout of HEAD alone does not reproduce local
 scoped changes. Keep generated development evidence and manifests outside the
 checkout. Transfer the six source roots plus README.md and matching Git revision
-metadata to the host root, **never the development `dist/` directory**. The host
-root must not already contain either predicted `dist/footman-0.1.0.tar.gz` or
-`dist/footman-0.1.0-py3-none-any.whl`: both names currently exist in the candidate
-checkout, so copying that checkout wholesale would block a fresh host build.
-Operator invocation may create those attributed build outputs in its selected
-root, subject to the collision guards and explicit remedies above. Transfer exact
+metadata to the host root, **never the development `dist/` directory**. The
+orchestrator invocation authorizes removing only the two prior files predicted
+by the validated checkout profile: currently `dist/footman-0.1.0.tar.gz` and
+`dist/footman-0.1.0-py3-none-any.whl`. Keep exclusive control of the selected root
+through preparation and build; copy either prior artifact elsewhere first if you
+want to keep it. The orchestrator validates both destinations and retains the
+before-inventory in `dist-preparation-before.json` before its first unlink. It
+records actual actions and reconciles remaining contents in `dist_preparation`
+before launching the helper. If preparation fails, it stops without retrying or
+restoring a file already removed. No unrelated cleanup, ownership or permission
+repair is authorized, and this is not protection against a concurrent writer.
+The standalone helper still refuses occupied output paths and deletes nothing;
+its explicit remedies above are unchanged. Transfer exact
 wheel and manifest together as separate external evidence, preserving the recorded absolute
 wheel path if consumed by a matching runner; never hand-edit a manifest to bless
 a relocated/swapped artifact. The single host command builds its own fresh bound
@@ -1348,8 +1355,9 @@ The stop/resume/fix/re-run protocol (planning tasks 11.14–11.18) is:
 4. Diagnose prerequisites/environment separately from assertion/cleanup defects.
    Preserve every failed attempt as historical. For fixes, add Docker-free RED
    regressions where possible, fix, repeat full GREEN/introspection/readiness,
-   stop again and have **only the operator** rerun in a fresh directory after
-   the explicit build-collision remedies. No automatic host retry/background run.
+   stop again and have **only the operator** rerun in a fresh results directory
+   with exclusive checkout control and any desired extra artifact copies made
+   beforehand. No automatic host retry/background run.
 5. Final validation requires both currently applicable environment legs, all
    intended controls/normal assertions and reconciled resources. Relevant input
    changes or missing/stale evidence require affected-leg re-verification; stub
@@ -2573,6 +2581,33 @@ bits and retained run identity checks are unchanged.
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_shared_roles_preserve_path_and_access_checks -n 1 --dist worksteal --tb=short -q
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_shared_reads_grant_no_cleanup_authority -n 1 --dist worksteal --tb=short -q
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_acceptance_shared_role_release_preserves_failure_authority -n 1 --dist worksteal --tb=short -q
+```
+
+## Bounded acceptance rerun controls (P8)
+
+The focused rerun uses a disposable complete checkout and the existing external
+Docker simulator. It does not touch the real results base or require Docker.
+
+```sh
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_rerun_removes_only_predicted_outputs -n 1 --dist worksteal --tb=short -q
+```
+
+The loaded-entry layout probe passively observes `os.mkdir` for the exact
+fixture `dist` path and `os.remove` within it, including descriptor-relative
+attempts. It does not inject filesystem faults.
+
+```sh
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_validates_both_outputs_before_unlink -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_dist_preparation_refuses_fifo_before_unlink -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_dist_preparation_preserves_partial_failure_evidence -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_refuses_replaced_dist_destination -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_dist_preparation_release_is_once_only -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_leaves_late_helper_collision_untouched -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_rejects_wrong_origin_acceptance_validator_before_tools -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_rejects_missing_or_corrupt_acceptance_validator -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_ignores_ambient_acceptance_validator_poison -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_dist_preparation_evidence_failure_blocks_build -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_orchestrator_dist_preparation_order_and_first_status -n 1 --dist worksteal --tb=short -q
 ```
 
 ## Future improvements to grouped G

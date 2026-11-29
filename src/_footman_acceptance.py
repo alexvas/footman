@@ -146,6 +146,36 @@ class AcceptanceInputs:
         path = Path(path)
         return self._read_path(path, shared=_checkout_input(self.root, path))
 
+    def _inventory_held_dist(
+        self,
+        dist: DirectoryDescriptor,
+        *,
+        identities: dict[str, os.stat_result] | None = None,
+    ) -> list[dict[str, object]]:
+        """Borrow an already validated dist directory without releasing it."""
+        result = []
+        for name in sorted(dist.list_names()):
+            info = dist.stat_child(name)
+            record: dict[str, object] = {
+                "path": str(self.root / "dist" / name),
+                "kind": stat.S_IFMT(info.st_mode),
+            }
+            if stat.S_ISREG(info.st_mode):
+                record["sha256"] = hashlib.sha256(
+                    self.read_child(dist, name)
+                ).hexdigest()
+            elif stat.S_ISLNK(info.st_mode):
+                record["target"] = self.ops.readlinkat(dist.fd, name)
+            if identities is not None:
+                require(
+                    _dist_identity(info) == _dist_identity(dist.stat_child(name)),
+                    "dist entry changed during inventory: " + name,
+                )
+                identities[name] = info
+                record.update(device=info.st_dev, inode=info.st_ino, size=info.st_size)
+            result.append(record)
+        return result
+
     def predict(self) -> tuple[Path, Path]:
         return _predict(self)
 
@@ -436,6 +466,18 @@ def _predict(self: AcceptanceInputs) -> tuple[Path, Path]:
     )
 
 
+def _dist_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
 def _dist_inventory(self: AcceptanceInputs) -> list[dict[str, object]]:
     require_owner = not _shared_root(self.root)
     with DirectoryDescriptor.open_secure_path(
@@ -444,21 +486,7 @@ def _dist_inventory(self: AcceptanceInputs) -> list[dict[str, object]]:
         if "dist" not in directory.list_names():
             return []
         with directory.open_directory("dist", require_owner=require_owner) as dist:
-            result = []
-            for name in sorted(dist.list_names()):
-                info = dist.stat_child(name)
-                record: dict[str, object] = {
-                    "path": str(self.root / "dist" / name),
-                    "kind": stat.S_IFMT(info.st_mode),
-                }
-                if stat.S_ISREG(info.st_mode):
-                    record["sha256"] = hashlib.sha256(
-                        self.read_child(dist, name)
-                    ).hexdigest()
-                elif stat.S_ISLNK(info.st_mode):
-                    record["target"] = self.ops.readlinkat(dist.fd, name)
-                result.append(record)
-            return result
+            return self._inventory_held_dist(dist)
 
 
 def validate_identity(value, roots):

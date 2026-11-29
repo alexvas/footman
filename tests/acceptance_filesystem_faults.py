@@ -16,7 +16,17 @@ class RecordingOps:
         self.events = []
         self.fired = []
         self.counts = Counter()
+        self.readback_counts = Counter()
         self.faults = faults
+
+    def _replace(self, destination, source):
+        before = self.delegate.statat(None, destination, follow_symlinks=False)
+        self.delegate.replaceat(None, source, None, destination)
+        after = self.delegate.statat(None, destination, follow_symlinks=False)
+        return {
+            "before": [before.st_dev, before.st_ino],
+            "after": [after.st_dev, after.st_ino],
+        }
 
     def _directory(self, fd):
         if fd is None:
@@ -56,7 +66,11 @@ class RecordingOps:
             self.events.append(event)
             selected = None
             for index, fault in enumerate(self.faults):
-                if (fault["operation"], fault["target"], fault["occurrence"]) == (
+                if fault["effect"] != "replace_after_readback" and (
+                    fault["operation"],
+                    fault["target"],
+                    fault["occurrence"],
+                ) == (
                     *key,
                     occurrence,
                 ):
@@ -79,16 +93,28 @@ class RecordingOps:
                 if effect == "short_write":
                     args = args[0], memoryview(args[1])[: parameters["maximum_bytes"]]
                 if effect == "replace_entry":
-                    before = self.delegate.statat(None, target, follow_symlinks=False)
-                    self.delegate.replaceat(
-                        None, parameters["replacement_path"], None, target
+                    event["replacement"] = self._replace(
+                        target, parameters["replacement_path"]
                     )
-                    after = self.delegate.statat(None, target, follow_symlinks=False)
-                    event["replacement"] = {
-                        "before": [before.st_dev, before.st_ino],
-                        "after": [after.st_dev, after.st_ino],
-                    }
                 result = delegate(*args, **kwargs)
+                if operation == "read" and not result and args[1] > 0:
+                    self.readback_counts[target] += 1
+                    for index, fault in enumerate(self.faults):
+                        if (
+                            fault["effect"] == "replace_after_readback"
+                            and fault["target"] == target
+                            and fault["occurrence"] == self.readback_counts[target]
+                        ):
+                            self.fired.append(index)
+                            params = fault["parameters"]
+                            event["readback_occurrence"] = self.readback_counts[target]
+                            event["replacement_destination"] = params[
+                                "destination_path"
+                            ]
+                            event["replacement"] = self._replace(
+                                params["destination_path"], params["replacement_path"]
+                            )
+                            break
                 if operation == "openat":
                     self.borrowed[result] = target
                 if operation == "fstat":

@@ -69,6 +69,15 @@ def _validate_fault(fault, roots):
     elif effect == "short_write" and operation == "write":
         _record(parameters, {"maximum_bytes"})
         _integer(parameters["maximum_bytes"], 1)
+    elif effect == "replace_after_readback" and operation == "read":
+        _record(parameters, {"destination_path", "replacement_path"})
+        destination = _path(parameters["destination_path"])
+        replacement = _path(parameters["replacement_path"])
+        if len({target, destination, replacement}) != 3 or not all(
+            any(_below(path, root) for root in roots)
+            for path in (destination, replacement)
+        ):
+            raise ValueError("invalid readback replacement fixture paths")
     elif effect == "replace_entry" and operation == "statat":
         _record(parameters, {"replacement_path"})
         replacement = _path(parameters["replacement_path"])

@@ -233,14 +233,13 @@ def remove_created_results_base(base, identity):
 
 
 @contextmanager
-def retained_results_sentinel(base, evidence):
+def retained_results_sentinel(base, evidence, *, name="prior-run-sentinel"):
     """Own one deterministic prior run independently of integration ledgers."""
     from tests import host_results_support as results
 
     ledger = results.ResultsLedger(base, evidence)
     with accounting_scope(ledger.finish):
         with DirectoryDescriptor.open_secure_path(p.OPS, base) as parent:
-            name = "prior-run-sentinel"
             with parent.create_directory(name, mode=0o700) as child:
                 info = os.fstat(child.fd)
                 ledger.claim_receipt(
@@ -530,6 +529,7 @@ from types import SimpleNamespace
 
 root = Path(ROOT)
 launch_requests = []
+dist_mutation_attempts = []
 exec_requests = []
 reservations = []
 base_creations = []
@@ -563,6 +563,22 @@ def tracked_mkdir(path, mode=0o777, *, dir_fd=None):
 os.mkdir = tracked_mkdir
 
 def audit(event, arguments):
+    if event in {"os.mkdir", "os.remove"}:
+        path = Path(os.fsdecode(arguments[0]))
+        fd = arguments[-1]
+        if not path.is_absolute():
+            if fd == -1 or fd is None:
+                path = Path.cwd() / path
+            else:
+                try:
+                    path = Path(os.readlink('/proc/self/fd/' + str(fd))) / path
+                except OSError:
+                    path = None
+        if path is not None and (
+            event == "os.mkdir" and path == root / "dist"
+            or event == "os.remove" and path.parent == root / "dist"
+        ):
+            dist_mutation_attempts.append([event, str(path)])
     if event == "os.system":
         raise RuntimeError("unowned shell execution is forbidden")
     if event == "os.exec":
@@ -746,6 +762,7 @@ finally:
                    "logging_restored": logging_state() == before_logging,
                    "bootstrap_import_root": str(getattr(module, "bootstrap_import_root", "")),
                    "launch_requests": launch_requests, "exec_requests": exec_requests,
+                   "dist_mutation_attempts": dist_mutation_attempts,
                    "exclusive_reservations": reservations,
                    "exclusive_base_creations": base_creations,
                    "fault_events": globals().get("fault_events", []),

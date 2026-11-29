@@ -616,7 +616,8 @@ publications = []
 def replace(src, dst, *args, **kwargs):
     if str(dst) == 'report.json':
         publications.append(str(dst))
-        if len(publications) == 2:
+        # Initial, completed dist preparation, then final report.
+        if len(publications) == 3:
             raise OSError('final report persistence failure')
     return original_replace(src, dst, *args, **kwargs)
 os.replace = replace
@@ -1218,7 +1219,8 @@ def replace(src, dst, *args, **kwargs):
     result = original_replace(src, dst, *args, **kwargs)
     if str(dst) == 'report.json':
         publications += 1
-        if publications == 2:
+        # Do not arm the final-only faults at the dist preparation gate.
+        if publications == 3:
             final_run = Path(os.readlink('/proc/self/fd/' + str(kwargs['dst_dir_fd'])))
     if str(dst).endswith('.failed'):
         assert not quarantined

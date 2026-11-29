@@ -72,6 +72,7 @@ def _validate_locations(request, request_path, observation):
         raise ValueError("driver evidence must be external to checkout")
     if observation.exists():
         raise ValueError("observation already exists")
+    entry, argv = request["entry"], request["argv"]
     for fault in request["faults"]:
         target = _path(fault["target"], missing=True)
         replacement = fault["parameters"].get("replacement_path")
@@ -79,13 +80,41 @@ def _validate_locations(request, request_path, observation):
             raise ValueError("fault selects driver evidence")
         if replacement is not None:
             source = _path(replacement)
-            if source in (request_path, observation) or target in (root, scratch):
+            destination = target
+            if fault["effect"] == "replace_after_readback":
+                expected = (
+                    scratch
+                    / "orchestrator-results"
+                    / next(_publication_uuids()).hex
+                    / "dist-preparation-before.json"
+                )
+                destination = _path(fault["parameters"]["destination_path"])
+                if (
+                    entry != "orchestrator"
+                    or target != expected
+                    or destination.parent != root / "dist"
+                    or not source.is_relative_to(scratch)
+                    or source.is_relative_to(scratch / "orchestrator-results")
+                ):
+                    raise ValueError("invalid pre-action readback replacement scope")
+            if {source, destination} & {request_path, observation} or destination in (
+                root,
+                scratch,
+            ):
                 raise ValueError(
                     "replacement selects a fixture root or driver evidence"
                 )
-            if not source.is_file() or not target.is_file():
+            if not source.is_file() or not destination.is_file():
                 raise ValueError("replacement requires case-owned regular files")
-    entry, argv = request["entry"], request["argv"]
+            if fault["effect"] == "replace_after_readback":
+                identities = set()
+                for path in (source, destination, request_path):
+                    info = path.stat(follow_symlinks=False)
+                    identities.add((info.st_dev, info.st_ino))
+                if len(identities) != 3:
+                    raise ValueError(
+                        "readback replacement aliases source, destination or request"
+                    )
     if entry == "orchestrator":
         if len(argv) != 1 or not argv[0] or argv[0].startswith("-"):
             raise ValueError("expected one local image tag")

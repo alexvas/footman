@@ -144,6 +144,10 @@ An invalid second destination blocks deletion of the first. Failure to publish o
 - **WHEN** predicted conflicts are inspected
 - **THEN** validate both entries and ancestry no-follow before any unlink, record absent entries as no-ops, remove only stable ordinary regular files by exact basename through the sole dist capability after identity recheck, and refuse symlinks/dangling links/directories/special nodes/aliases/unsafe ancestry/changed identities without broad deletion, repair or hostile-writer protection claims
 
+#### Scenario: Inventory and identity reuse with a held dist capability
+- **WHEN** the orchestrator has validated and acquired `dist/` for preparation
+- **THEN** reuse the same private no-follow traversal as public `AcceptanceInputs.dist_inventory()`, borrowing the sole caller-owned capability for attributed before/after inventory without transferring release authority; compute final comparison keys using the shared pure `_dist_identity` on already-obtained metadata, keeping the four public operations unchanged and adding neither a second `dist` owner nor a command coordinator
+
 #### Scenario: Fresh checkout without dist
 - **WHEN** `dist/` is genuinely absent under the safely validated checkout
 - **THEN** preserve `AcceptanceInputs.dist_inventory()` missing-directory behavior: record empty before and after inventories and two `absent` actions, do not create `dist/` or attempt an unlink during preparation, and allow the helper to build after both evidence gates; inaccessible or unsafe ancestry instead fails preparation and blocks the helper
@@ -151,6 +155,8 @@ An invalid second destination blocks deletion of the first. Failure to publish o
 #### Scenario: Replacement before final identity recheck
 - **WHEN** a destination changes before the final identity recheck
 - **THEN** the observed mismatch blocks its deletion and build; no atomic compare-and-unlink or protection against a hostile namespace change after that check is claimed, and deterministic controls do not replace entries inside the unlink operation
+- **WHEN** the P8 test driver uses the pre-action readback trigger instead of the existing `replace_entry/statat` seam
+- **THEN** replace only the predeclared case-owned regular destination at the selected positive-count EOF read of the exact fixture's `dist-preparation-before.json`, before the final identity recheck and any unlink, and record the original and replacement identities without adding a production hook
 
 #### Scenario: Separate preparation evidence
 - **WHEN** preparation acts or fails

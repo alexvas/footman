@@ -9,6 +9,8 @@ import ast
 import json
 import os
 import re
+import stat
+import sys
 import tomllib
 from pathlib import Path
 
@@ -4963,6 +4965,713 @@ def test_orchestrator_core_wrong_root_runner_is_refused_before_exec_module(tmp_p
     assert b"root" in output.lower() or b"unsafe" in output.lower()
 
 
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "missing",
+        "empty",
+        "one",
+        "both",
+        "symlink",
+        "dangling",
+        "directory",
+        "alias",
+        "unsafe-dist",
+    ],
+)
+def test_orchestrator_validates_both_outputs_before_unlink(tmp_path, layout):
+    from tests import host_orchestration_support as core
+
+    prepared = core.prepare(tmp_path, build_status=31)
+    dist = prepared["root"] / "dist"
+    unrelated = dist / "unrelated-stale.whl"
+    sdist = dist / "footman-0.1.0.tar.gz"
+    wheel_path = dist / "footman-0.1.0-py3-none-any.whl"
+    valid = layout in {"missing", "empty", "one", "both"}
+    if layout in {"missing", "unsafe-dist"}:
+        unrelated.unlink()
+        dist.rmdir()
+        if layout == "unsafe-dist":
+            target = tmp_path / "outside-dist"
+            target.mkdir()
+            p.write(target / sdist.name, b"outside")
+            dist.symlink_to(target, target_is_directory=True)
+    elif layout != "empty":
+        p.write(sdist, b"previous sdist")
+        if layout == "both":
+            p.write(wheel_path, b"previous wheel")
+        elif layout == "symlink":
+            wheel_path.symlink_to(unrelated)
+        elif layout == "dangling":
+            wheel_path.symlink_to(dist / "absent")
+        elif layout == "directory":
+            wheel_path.mkdir()
+        elif layout == "alias":
+            os.link(sdist, wheel_path)
+
+    result, observed, calls, names = core.invoke(prepared, substitute=False)
+    _, report = core_report(prepared, names)
+    preparation = report["dist_preparation"]
+    builds = [call for call in calls if call["mode"] == "build"]
+    if valid:
+        assert result["status"] == 31 and len(builds) == 1
+        assert preparation["complete"] is True and preparation["error"] is None
+        assert preparation["actions"] == [
+            {
+                "path": f"dist/{sdist.name}",
+                "result": "removed" if layout in {"one", "both"} else "absent",
+            },
+            {
+                "path": f"dist/{wheel_path.name}",
+                "result": "removed" if layout == "both" else "absent",
+            },
+        ]
+        assert not sdist.exists() and not wheel_path.exists()
+        if layout == "missing":
+            assert observed["dist_mutation_attempts"] == []
+            assert preparation["before"] == preparation["after"] == []
+            assert not dist.exists()
+    else:
+        assert result["status"] == 1 and not builds
+        assert observed["dist_mutation_attempts"] == []
+        assert preparation["complete"] is False and preparation["error"]
+        assert p.read(sdist if layout != "unsafe-dist" else target / sdist.name) == (
+            b"previous sdist" if layout != "unsafe-dist" else b"outside"
+        )
+    if layout not in {"missing", "unsafe-dist"}:
+        assert p.read(unrelated) == b"never select this wheel"
+
+
+def _invoke_dist_preparation_driver(tmp_path, prepared, faults=(), *, environment=None):
+    from tests import host_orchestration_support as core
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+    request = tmp_path / "request.json"
+    observation = tmp_path / "observation.json"
+    p.write(
+        request,
+        p.canonical(
+            {
+                "schema_version": 1,
+                "entry": "orchestrator",
+                "prepared_root": str(prepared["root"]),
+                "argv": [core.TAG],
+                "scratch_root": str(scratch),
+                "faults": list(faults),
+            }
+        ),
+    )
+    candidate = core.snapshot_candidate()
+    result = wheel.command(
+        [
+            sys.executable,
+            "-P",
+            "tests/acceptance_filesystem_driver.py",
+            "--request",
+            str(request),
+            "--observation",
+            str(observation),
+        ],
+        cwd=h.ROOT,
+        env=wheel.clean_environment(
+            {"PATH": str(prepared["tools"]) + os.pathsep + os.environ["PATH"]}
+        )
+        | (environment or {}),
+        timeout_seconds=30,
+    )
+    assert core.snapshot_candidate() == candidate
+    run = scratch / "orchestrator-results/01950000000070008000000000000001"
+    return result, p.load(observation), run
+
+
+def _dist_preparation_case(tmp_path, **options):
+    from tests import host_orchestration_support as core
+
+    prepared = core.prepare(tmp_path, **({"build_status": 31} | options))
+    root = prepared["root"]
+    sdist = root / "dist/footman-0.1.0.tar.gz"
+    wheel_path = root / "dist/footman-0.1.0-py3-none-any.whl"
+    p.write(sdist, b"old sdist")
+    p.write(wheel_path, b"old wheel")
+    return prepared, sdist, wheel_path
+
+
+@pytest.mark.parametrize(
+    ("gate", "operation", "occurrence"),
+    [
+        ("before", "write", 1),
+        ("before", "fsync", 1),
+        ("before", "read", 1),
+        ("completed", "replaceat", 2),
+        # The initial report read occupies the first data read and EOF.
+        ("completed", "read", 3),
+    ],
+)
+def test_orchestrator_dist_preparation_evidence_failure_blocks_build(
+    tmp_path, gate, operation, occurrence
+):
+    import errno
+    from collections import Counter
+
+    prepared, sdist, wheel_path = _dist_preparation_case(tmp_path)
+    run_path = (
+        tmp_path / "scratch/orchestrator-results/01950000000070008000000000000001"
+    )
+    target = run_path / (
+        "report.json" if gate == "completed" else "dist-preparation-before.json"
+    )
+    fault = _acceptance_role_fault(target, operation, "os_error", errno=errno.EIO)
+    fault["occurrence"] = occurrence
+    result, observation, run = _invoke_dist_preparation_driver(
+        tmp_path, prepared, [fault]
+    )
+    assert observation["faults_fired"] == [0]
+    assert result["status"] == observation["entry_status"] == 1, result
+    report = p.load(run / "report.json")
+    (inspect,) = report["commands"]
+    assert inspect["argv"][1:3] == ["image", "inspect"] and inspect["status"] == 0
+    assert inspect["cleanup_complete"] is True
+    assert report["first_unexpected_status"] == 1
+    assert report["success"] is False and report["legs"] == []
+    calls = prepared["control"].parent / "calls"
+    assert [p.load(calls / name)["mode"] for name in h.root_names(calls)] == ["docker"]
+    preparation = report["dist_preparation"]
+    assert preparation["complete"] is False
+    assert preparation["error"]["stage"] == "publication"
+    assert preparation["error"]["type"] == "OSError"
+    events = observation["events"]
+    (failure,) = [
+        event
+        for event in events
+        if event["operation"] == operation
+        and event["target"] == str(target)
+        and event["occurrence"] == occurrence
+    ]
+    assert failure["outcome"] == "failed"
+    opens = Counter(
+        e["target"]
+        for e in events
+        if e["operation"] == "openat" and e["outcome"] == "returned"
+    )
+    closes = [e for e in events if e["operation"] == "close"]
+    assert all(e["outcome"] == "released" for e in closes)
+    assert Counter(e["target"] for e in closes) == opens
+    assert opens[str(sdist.parent)] == 1
+    # The failed acceptance envelope is not a successful run even though the
+    # observed inspect child and local descriptors settled.
+    assert observation["cleanup_complete"] is False
+    unlinks = [event for event in events if event["operation"] == "unlinkat"]
+    if gate == "completed":
+        assert [event["target"] for event in unlinks] == [str(sdist), str(wheel_path)]
+        assert [action["result"] for action in preparation["actions"]] == [
+            "removed",
+            "removed",
+        ]
+        assert not sdist.exists() and not wheel_path.exists()
+    else:
+        assert unlinks == []
+        assert [action["result"] for action in preparation["actions"]] == [
+            "not_attempted",
+            "not_attempted",
+        ]
+        assert preparation["after"] is None
+        assert p.read(sdist) == b"old sdist" and p.read(wheel_path) == b"old wheel"
+    assert p.read(sdist.parent / "unrelated-stale.whl") == b"never select this wheel"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "inspect-status",
+        "inspect-id",
+        "profile",
+        "uv-env",
+        "hatch-env",
+        "uv-config",
+    ],
+)
+def test_orchestrator_dist_preparation_order_and_first_status(tmp_path, case):
+    import hashlib
+
+    prepared, sdist, wheel_path = _dist_preparation_case(
+        tmp_path,
+        inspect_status=23 if case == "inspect-status" else 0,
+        **({"inspect_output": b"invalid"} if case == "inspect-id" else {}),
+    )
+    root = prepared["root"]
+    environment = {}
+    if case == "profile":
+        project = root / "pyproject.toml"
+        contents = p.read(project)
+        changed = contents.replace(b'name = "footman"', b'name = "other"', 1)
+        assert changed != contents
+        h.replace(project, changed)
+    elif case == "uv-env":
+        environment["UV_NO_BUILD"] = "1"
+    elif case == "hatch-env":
+        environment["HATCH_BUILD_TARGET"] = "wheel"
+    elif case == "uv-config":
+        p.write(root / "uv.toml", b"# Unsupported discovered config\n")
+    original = {str(path): (path.stat(), p.read(path)) for path in (sdist, wheel_path)}
+    result, observation, run = _invoke_dist_preparation_driver(
+        tmp_path, prepared, environment=environment
+    )
+    report = p.load(run / "report.json")
+    events = observation["events"]
+    unlinks = [event for event in events if event["operation"] == "unlinkat"]
+    if case != "success":
+        expected_status = 23 if case == "inspect-status" else 1
+        assert result["status"] == observation["entry_status"] == expected_status, (
+            result
+        )
+        assert report["first_unexpected_status"] == expected_status
+        (inspect,) = report["commands"]
+        assert inspect["argv"][1:3] == ["image", "inspect"]
+        assert not unlinks
+        assert not (run / "dist-preparation-before.json").exists()
+        assert all(p.read(path) == payload for path, (_, payload) in original.items())
+        if case.startswith("inspect-"):
+            assert report["dist_preparation"] is None
+        else:
+            assert report["dist_preparation"]["complete"] is False
+        return
+
+    assert result["status"] == observation["entry_status"] == 31, result
+    assert report["first_unexpected_status"] == 31
+    inspect, build = report["commands"]
+    assert [inspect["status"], build["status"]] == [0, 31]
+    assert inspect["argv"][1:3] == ["image", "inspect"]
+    assert Path(build["argv"][0]).name == "build-acceptance-wheel"
+    preparation = report["dist_preparation"]
+    assert preparation["complete"] is True and preparation["error"] is None
+    assert [row["result"] for row in preparation["actions"]] == ["removed", "removed"]
+    before_path = run / "dist-preparation-before.json"
+    before = p.load(before_path)
+    assert before["root"] == str(root)
+    assert before["validator"] == {
+        "module": "_footman_acceptance",
+        "origin": str(root / "src/_footman_acceptance.py"),
+    }
+    assert before["profile"] == {
+        "sha256": hashlib.sha256(p.read(root / "pyproject.toml")).hexdigest()
+    }
+    assert before["predictions"] == [
+        str(path.relative_to(root)) for path in (sdist, wheel_path)
+    ]
+    assert before["before"] == preparation["before"]
+    by_path = {item["path"]: item for item in before["before"]}
+    for path, (info, payload) in original.items():
+        assert by_path[path] == {
+            "path": path,
+            "kind": stat.S_IFREG,
+            "device": info.st_dev,
+            "inode": info.st_ino,
+            "size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+
+    def positions(operation, path):
+        return [
+            i
+            for i, event in enumerate(events)
+            if event["operation"] == operation and event["target"] == str(path)
+        ]
+
+    assert [event["target"] for event in unlinks] == [str(sdist), str(wheel_path)]
+    initial, completed, final = positions("replaceat", run / "report.json")
+    initial_read, completed_read, final_read = positions("openat", run / "report.json")
+    inspect_end = positions("write", run / "inspect-stderr.txt")[0]
+    publish_before = positions("write", before_path)[0]
+    read_before = positions("read", before_path)[-1]
+    unlink_sdist = positions("unlinkat", sdist)[0]
+    unlink_wheel = positions("unlinkat", wheel_path)[0]
+    release_dist = positions("close", sdist.parent)[-1]
+    build_end = positions("write", run / "build-stderr.txt")[0]
+    assert (
+        initial
+        < initial_read
+        < inspect_end
+        < publish_before
+        < read_before
+        < unlink_sdist
+        < unlink_wheel
+        < release_dist
+        < completed
+        < completed_read
+        < build_end
+        < final
+        < final_read
+    )
+    for path in (sdist, wheel_path):
+        assert any(
+            inspect_end < index < publish_before for index in positions("read", path)
+        )
+    assert not sdist.exists() and not wheel_path.exists()
+
+
+def test_orchestrator_dist_preparation_preserves_partial_failure_evidence(tmp_path):
+    import errno
+
+    from tests import host_orchestration_support as core
+
+    prepared = core.prepare(tmp_path, build_status=31)
+    dist = prepared["root"] / "dist"
+    sdist = dist / "footman-0.1.0.tar.gz"
+    wheel_path = dist / "footman-0.1.0-py3-none-any.whl"
+    p.write(sdist, b"previous sdist")
+    p.write(wheel_path, b"previous wheel")
+    fault = _acceptance_role_fault(
+        wheel_path, "unlinkat", "os_error", errno=errno.EACCES
+    )
+    result, observation, run = _invoke_dist_preparation_driver(
+        tmp_path, prepared, [fault]
+    )
+    assert observation["faults_fired"] == [0]
+    assert result["status"] == observation["entry_status"] == 1, result
+    unlinks = [
+        event for event in observation["events"] if event["operation"] == "unlinkat"
+    ]
+    assert [
+        (event["target"], event["occurrence"], event["outcome"]) for event in unlinks
+    ] == [(str(sdist), 1, "returned"), (str(wheel_path), 1, "failed")]
+    report = p.load(run / "report.json")
+    preparation = report["dist_preparation"]
+    assert preparation["complete"] is False
+    assert preparation["error"]["stage"] == "unlink"
+    assert preparation["actions"] == [
+        {"path": f"dist/{sdist.name}", "result": "removed"},
+        {"path": f"dist/{wheel_path.name}", "result": "failed"},
+    ]
+    (inspect,) = report["commands"]
+    assert inspect["argv"][1:3] == ["image", "inspect"]
+    assert report["first_unexpected_status"] == 1
+    assert not sdist.exists()
+    assert p.read(wheel_path) == b"previous wheel"
+    assert p.read(dist / "unrelated-stale.whl") == b"never select this wheel"
+
+
+@pytest.mark.parametrize(
+    "failure", ["close", "read-close", "interrupt-close", "dist-open"]
+)
+def test_orchestrator_dist_preparation_release_is_once_only(tmp_path, failure):
+    import errno
+
+    from tests import host_orchestration_support as core
+
+    prepared = core.prepare(tmp_path, build_status=31)
+    dist = prepared["root"] / "dist"
+    sdist = dist / "footman-0.1.0.tar.gz"
+    wheel_path = dist / "footman-0.1.0-py3-none-any.whl"
+    p.write(sdist, b"previous sdist")
+    p.write(wheel_path, b"previous wheel")
+    if failure == "dist-open":
+        faults = [
+            _acceptance_role_fault(dist, "openat", "os_error", errno=errno.EACCES)
+        ]
+    else:
+        faults = [_acceptance_role_fault(dist, "close", "os_error", errno=errno.EIO)]
+        if failure == "read-close":
+            faults.append(
+                _acceptance_role_fault(sdist, "read", "os_error", errno=errno.EACCES)
+            )
+        elif failure == "interrupt-close":
+            faults.append(
+                {**_acceptance_role_fault(sdist, "read", "interrupt"), "parameters": {}}
+            )
+    result, observation, run = _invoke_dist_preparation_driver(
+        tmp_path, prepared, faults
+    )
+    assert sorted(observation["faults_fired"]) == list(range(len(faults)))
+    if failure == "interrupt-close":
+        assert result["status"] != 0
+        assert observation["entry_status"] is None
+        assert observation["entry_error"]["type"] == "KeyboardInterrupt"
+    else:
+        assert result["status"] == observation["entry_status"] == 1, result
+    events = observation["events"]
+    closes = [
+        event
+        for event in events
+        if event["operation"] == "close" and event["target"] == str(dist)
+    ]
+    assert [event["outcome"] for event in closes] == (
+        [] if failure == "dist-open" else ["released_then_failed"]
+    )
+    if failure in {"read-close", "interrupt-close"}:
+        leaf_closes = [
+            event
+            for event in events
+            if event["operation"] == "close" and event["target"] == str(sdist)
+        ]
+        assert [event["outcome"] for event in leaf_closes] == ["released"]
+    report = p.load(run / "report.json")
+    (inspect,) = report["commands"]
+    assert inspect["argv"][1:3] == ["image", "inspect"]
+    preparation = report["dist_preparation"]
+    assert preparation["complete"] is False
+    stages = {"release"} if failure == "close" else {"before-inventory", "validation"}
+    assert preparation["error"]["stage"] in stages
+    if failure != "close":
+        assert p.read(sdist) == b"previous sdist"
+        assert p.read(wheel_path) == b"previous wheel"
+        assert not any(event["operation"] == "unlinkat" for event in events)
+
+
+def test_orchestrator_refuses_replaced_dist_destination(tmp_path):
+    from tests import host_orchestration_support as core
+
+    prepared = core.prepare(tmp_path, build_status=31)
+    dist = prepared["root"] / "dist"
+    sdist = dist / "footman-0.1.0.tar.gz"
+    wheel_path = dist / "footman-0.1.0-py3-none-any.whl"
+    p.write(sdist, b"original sdist")
+    p.write(wheel_path, b"original wheel")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    replacement = scratch / "new-sdist"
+    p.write(replacement, b"replacement sdist")
+    original_info, replacement_info = sdist.stat(), replacement.stat()
+    evidence = (
+        scratch
+        / "orchestrator-results/01950000000070008000000000000001/dist-preparation-before.json"
+    )
+    fault = _acceptance_role_fault(
+        evidence,
+        "read",
+        "replace_after_readback",
+        destination_path=str(sdist),
+        replacement_path=str(replacement),
+    )
+    result, observation, run = _invoke_dist_preparation_driver(
+        tmp_path, prepared, [fault]
+    )
+    assert observation["faults_fired"] == [0]
+    (event,) = [item for item in observation["events"] if "replacement" in item]
+    assert event["target"] == str(evidence)
+    assert event["readback_occurrence"] == 1
+    assert event["replacement"] == {
+        "before": [original_info.st_dev, original_info.st_ino],
+        "after": [replacement_info.st_dev, replacement_info.st_ino],
+    }
+    assert not any(item["operation"] == "unlinkat" for item in observation["events"])
+    assert result["status"] == observation["entry_status"] == 1, result
+    report = p.load(run / "report.json")
+    (inspect,) = report["commands"]
+    assert inspect["argv"][1:3] == ["image", "inspect"]
+    assert report["dist_preparation"]["complete"] is False
+    assert p.read(sdist) == b"replacement sdist"
+    assert p.read(wheel_path) == b"original wheel"
+    assert not replacement.exists()
+
+
+def test_orchestrator_leaves_late_helper_collision_untouched(tmp_path):
+    from tests import host_orchestration_support as core
+
+    prepared = core.prepare(tmp_path)
+    root = prepared["root"]
+    collision = root / "dist/footman-0.1.0-py3-none-any.whl"
+    helper = root / "scripts/build_acceptance_wheel.py"
+    h.replace(helper, p.read(h.ROOT / "scripts/build_acceptance_wheel.py"))
+    wrapper = root / "scripts/build-acceptance-wheel"
+    h.replace(
+        wrapper,
+        (
+            f"#!{sys.executable}\n"
+            "import os, sys\nfrom pathlib import Path\n"
+            f"sys.path[:0] = {[str(root), str(root / 'src')]!r}\n"
+            "from tests import mcp_provenance as p\n"
+            f"p.write(Path({str(collision)!r}), b'late collision')\n"
+            f"os.environ['PYTHONPATH'] = {str(root / 'src')!r}\n"
+            f"os.execv(sys.executable, [sys.executable, '-P', {str(helper)!r}, *sys.argv[1:]])\n"
+        ).encode(),
+    )
+    wrapper.chmod(0o700)
+    prepared["profile"]["source_identity"] = h.inventory(root)[0]
+    result, observed, _, names = core.invoke(prepared, substitute=False)
+    assert result["status"] == 1, result
+    assert not observed["leg_states"]
+    run, report = core_report(prepared, names)
+    preparation = report["dist_preparation"]
+    assert preparation["complete"] is True
+    assert [row["result"] for row in preparation["actions"]] == ["absent", "absent"]
+    operation = p.load(run / "build-manifest-operation.json")
+    assert operation["attempted"] is False and operation["status"] is None
+    assert "conflicts:" in operation["error"]
+    assert p.read(collision) == b"late collision"
+    assert p.read(root / "dist/unrelated-stale.whl") == b"never select this wheel"
+    assert not (root / "dist/footman-0.1.0.tar.gz").exists()
+
+
+def test_orchestrator_dist_preparation_refuses_fifo_before_unlink(tmp_path):
+    from tests import host_orchestration_support as core
+
+    prepared = core.prepare(tmp_path, build_status=31)
+    dist = prepared["root"] / "dist"
+    sdist = dist / "footman-0.1.0.tar.gz"
+    fifo = dist / "footman-0.1.0-py3-none-any.whl"
+    p.write(sdist, b"previous sdist")
+    os.mkfifo(fifo)
+    result, observation, run = _invoke_dist_preparation_driver(tmp_path, prepared)
+    assert result["status"] == observation["entry_status"] == 1, result
+    report = p.load(run / "report.json")
+    assert report["dist_preparation"]["complete"] is False
+    (inspect,) = report["commands"]
+    assert inspect["argv"][1:3] == ["image", "inspect"]
+    assert p.read(sdist) == b"previous sdist"
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+
+
+@pytest.mark.parametrize("fault", ["symlink", "preload"])
+def test_orchestrator_rejects_wrong_origin_acceptance_validator_before_tools(
+    tmp_path, fault
+):
+    from tests import host_orchestration_support as core
+
+    prepared = core.prepare(tmp_path, build_status=31)
+    selected = prepared["root"] / "src/_footman_acceptance.py"
+    other = tmp_path / "_footman_acceptance.py"
+    p.write(
+        other, b'"""Valid Python fixture from outside the selected source root."""\n'
+    )
+    setup = ""
+    if fault == "symlink":
+        selected.unlink()
+        selected.symlink_to(other)
+        diagnostic = "missing or unsafe checkout acceptance validator:"
+    else:
+        setup = f"""
+validator_spec = importlib.util.spec_from_file_location('_footman_acceptance', {str(other)!r})
+validator = importlib.util.module_from_spec(validator_spec)
+sys.modules[validator_spec.name] = validator
+validator_spec.loader.exec_module(validator)
+"""
+        diagnostic = "preloaded wrong-root acceptance validator:"
+    _assert_validator_preflight_refused(prepared, setup, diagnostic)
+
+
+@pytest.mark.parametrize("fault", ["missing", "corrupt"])
+def test_orchestrator_rejects_missing_or_corrupt_acceptance_validator(tmp_path, fault):
+    from tests import host_orchestration_support as core
+
+    prepared = core.prepare(tmp_path, build_status=31)
+    selected = prepared["root"] / "src/_footman_acceptance.py"
+    if fault == "missing":
+        selected.unlink()
+        diagnostic = "missing or unsafe checkout acceptance validator:"
+    else:
+        h.replace(selected, b"def\n")
+        diagnostic = "cannot import checkout acceptance validator:"
+    _assert_validator_preflight_refused(prepared, "", diagnostic)
+
+
+def test_orchestrator_ignores_ambient_acceptance_validator_poison(tmp_path):
+    from tests import host_orchestration_support as core
+
+    prepared = core.prepare(tmp_path, build_status=31)
+    poison = tmp_path / "poison"
+    poison.mkdir()
+    p.write(
+        poison / "_footman_acceptance.py",
+        b'raise RuntimeError("AMBIENT_VALIDATOR_EXECUTED")\n',
+    )
+    result, observed, calls, names = core.invoke(
+        prepared, substitute=False, environment={"PYTHONPATH": str(poison)}
+    )
+    assert result["status"] == observed["call_status"] == 31, result
+    assert {call["mode"] for call in calls} == {"docker", "build"}
+    assert b"AMBIENT_VALIDATOR_EXECUTED" not in result["stdout"] + result["stderr"]
+    run, report = core_report(prepared, names)
+    assert report["dist_preparation"]["complete"] is True
+    before = p.load(run / "dist-preparation-before.json")
+    assert str(prepared["root"] / "src/_footman_acceptance.py").encode() in p.canonical(
+        before
+    )
+
+
+def _assert_validator_preflight_refused(prepared, setup, diagnostic):
+    from tests import host_orchestration_support as core
+
+    root = prepared["root"]
+    artifact = root / "dist/footman-0.1.0.tar.gz"
+    p.write(artifact, b"must survive refused preflight")
+    # Attribute the intentionally edited fixture, not the pristine source.
+    prepared["profile"]["source_identity"] = h.inventory(root)[0]
+    prepared["profile"]["build_input_identity"] = wheel.inventory(root)[0]
+    result, observed, calls, names = core.invoke(
+        prepared, substitute=False, probe_setup=setup
+    )
+    assert result["status"] == 1, result
+    assert observed["call_status"] is None
+    assert observed["error"]["type"] == "ValueError"
+    assert observed["error"]["message"].startswith(diagnostic)
+    assert not calls and not observed["launch_requests"] and not names
+    assert p.read(artifact) == b"must survive refused preflight"
+
+
+@pytest.mark.sleepy
+def test_orchestrator_rerun_removes_only_predicted_outputs(tmp_path, admission):
+    import time
+
+    from tests import host_integration_support as integration
+    from tests import host_orchestration_support as core
+    from tests import host_results_support as results
+
+    expected = (
+        "dist/footman-0.1.0.tar.gz",
+        "dist/footman-0.1.0-py3-none-any.whl",
+    )
+    with admission.shared_pool.acquire(deadline=time.monotonic() + 120):
+        prepared = integration.prepare(tmp_path)
+        root = prepared["root"]
+        unrelated = root / "dist/unrelated-stale.whl"
+        unrelated.parent.mkdir(exist_ok=True)
+        p.write(unrelated, b"unrelated retained artifact")
+        retained = tmp_path / "retained-results"
+        retained.mkdir()
+        ledger = results.ResultsLedger(
+            prepared["base"],
+            retained,
+            disposable_venv_profiles=(*core.CASES, "normal"),
+            quiescence=lambda: integration.require_quiescence(prepared),
+        )
+        prepared["_results_ledger"] = ledger
+        try:
+            environment = integration.environment(prepared)
+            first, _, _, first_names = core.invoke(
+                prepared, substitute=False, environment=environment
+            )
+            assert first["status"] == 0, first
+            first_run, _ = core_report(prepared, first_names)
+            first_report = p.read(first_run / "report.json")
+            prior = [p.read(root / relative) for relative in expected]
+            assert all(prior)
+
+            second, _, _, names = core.invoke(
+                prepared, substitute=False, environment=environment
+            )
+            assert second["status"] == 0, second
+            (fresh,) = set(names) - set(first_names)
+            assert set(names) == {*first_names, fresh}
+            report = results.read_accepted_report(
+                prepared["base"] / fresh / "report.json"
+            )
+            assert report["success"] is True
+            preparation = report["dist_preparation"]
+            assert preparation["complete"] is True and preparation["error"] is None
+            assert preparation["actions"] == [
+                {"path": relative, "result": "removed"} for relative in expected
+            ]
+            for relative in expected:
+                assert p.read(root / relative)
+            assert p.read(unrelated) == b"unrelated retained artifact"
+            assert p.read(first_run / "report.json") == first_report
+            assert core.snapshot_candidate() == prepared["profile"]["candidate_before"]
+        finally:
+            ledger.finish()
+
+
 def test_orchestrator_core_repeat_reserves_fresh_evidence_without_reusing_prior_report(
     tmp_path,
 ):
@@ -4974,8 +5683,8 @@ def test_orchestrator_core_repeat_reserves_fresh_evidence_without_reusing_prior_
     first_run, _ = core_report(prepared, names)
     first_bytes = p.read(first_run / "report.json")
     artifacts = attribution.dist_identity(prepared["root"])
-    # The synthetic build boundary refuses a repeat; the core must still reserve
-    # fresh evidence and preserve the first observation, not scan/reuse dist.
+    # Preparation consumes exactly the two outputs before the controlled
+    # helper failure; the first observation and unrelated artifact survive.
     control = p.load(prepared["control"])
     control["build"]["status"] = 31
     h.replace(prepared["control"], p.canonical(control))
@@ -4984,10 +5693,21 @@ def test_orchestrator_core_repeat_reserves_fresh_evidence_without_reusing_prior_
     assert observed["legs"] == [] and set(names) < set(after)
     assert len(after) == 2
     assert p.read(first_run / "report.json") == first_bytes
-    assert attribution.dist_identity(prepared["root"]) == artifacts
+    assert attribution.dist_identity(prepared["root"]) == {
+        "unrelated-stale.whl": artifacts["unrelated-stale.whl"]
+    }
     (new_name,) = set(after) - set(names)
     failed = p.load(prepared["base"] / new_name / "report.json")
     assert failed["success"] is False and failed["first_unexpected_status"] == 31
+    preparation = failed["dist_preparation"]
+    assert preparation["complete"] is True
+    assert preparation["actions"] == [
+        {"path": "dist/footman-0.1.0.tar.gz", "result": "removed"},
+        {"path": "dist/footman-0.1.0-py3-none-any.whl", "result": "removed"},
+    ]
+    assert {
+        Path(item["path"]).name: item["sha256"] for item in preparation["before"]
+    } == {name: item["sha256"] for name, item in artifacts.items()}
 
 
 def test_orchestrator_exact_shebang_refuses_missing_path_interpreter_before_script_execution(
@@ -5334,6 +6054,25 @@ def test_retained_results_sentinel_has_independent_once_only_cleanup(
         assert not live
     assert results.inventory(base) == before
     assert p.load(evidence / "reconciled.json")["complete"] is True
+
+
+def test_fresh_sentinel_preserves_prior_sentinel_without_adopting_it(tmp_path):
+    from tests import host_orchestration_support as core
+    from tests import host_results_support as results
+
+    base = tmp_path / "base"
+    old = base / "prior-run-sentinel"
+    old.mkdir(parents=True)
+    p.write(old / "report.json", b"prior unclaimed evidence")
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    before = results.inventory(base)
+    with core.retained_results_sentinel(
+        base, evidence, name="case-owned-sentinel"
+    ) as ledger:
+        assert set(ledger.claims) == {"case-owned-sentinel"}
+        assert p.read(old / "report.json") == b"prior unclaimed evidence"
+    assert results.inventory(base) == before
 
 
 @pytest.mark.parametrize(
@@ -5790,7 +6529,12 @@ def test_orchestrator_unpatched_default_direct_and_loaded_legs_reconcile_exact_r
             sentinel_evidence = tmp_path / "prior-run-evidence"
             sentinel_evidence.mkdir()
             sentinel_scope.enter_context(
-                core.retained_results_sentinel(base, sentinel_evidence)
+                core.retained_results_sentinel(
+                    base,
+                    sentinel_evidence,
+                    name="prior-run-sentinel-"
+                    + hashlib_for_contract(os.fsencode(tmp_path)),
+                )
             )
             for mode in ("loaded", "direct", "unknown-option"):
                 evidence = tmp_path / ("default-" + mode)
@@ -5850,13 +6594,7 @@ def _execute_prepared_host_leg(leg):
                             control["manifest"]["source_inventory"],
                         ) = h.inventory(prepared["root"])
                         h.replace(prepared["control"], p.canonical(control))
-                        # Fresh scripted build outputs; only this prepared root's
-                        # exact attributed prior artifacts, never candidate dist.
-                        for name in (
-                            "footman-0.1.0.tar.gz",
-                            "footman-0.1.0-py3-none-any.whl",
-                        ):
-                            (prepared["root"] / "dist" / name).unlink()
+                        prior_direct_dist = attribution.dist_identity(prepared["root"])
                     argv = (
                         [core.TAG]
                         if mode == "direct"
@@ -5915,6 +6653,28 @@ def _execute_prepared_host_leg(leg):
                         )
                         core.check_synthetic_leg_report(report)
                         if mode == "direct":
+                            preparation = report["dist_preparation"]
+                            assert preparation["complete"] is True
+                            assert preparation["actions"] == [
+                                {
+                                    "path": "dist/footman-0.1.0.tar.gz",
+                                    "result": "removed",
+                                },
+                                {
+                                    "path": "dist/footman-0.1.0-py3-none-any.whl",
+                                    "result": "removed",
+                                },
+                            ]
+                            assert {
+                                Path(item["path"]).name: item["sha256"]
+                                for item in preparation["before"]
+                            } == {
+                                name: item["sha256"]
+                                for name, item in prior_direct_dist.items()
+                            }
+                            assert [
+                                Path(item["path"]).name for item in preparation["after"]
+                            ] == ["unrelated-stale.whl"]
                             assert sorted(item["mode"] for item in calls) == [
                                 "build",
                                 "docker",

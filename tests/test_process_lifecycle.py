@@ -8,32 +8,43 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Sequence
+from types import ModuleType
+from typing import Never, TypedDict, Unpack
 from unittest import mock
 
 import pytest
 
 from footman.filesystem.descriptors import OwnedDescriptor
 from footman.filesystem.operations import PosixDescriptorOps
-from tests.clock_support import await_event
+from footman.filesystem.streams import OwnedStream
+from footman.process import (
+    FailurePhase,
+    LifecycleResult,
+    OwnedProcess,
+    ProcessStream,
+    StopPolicy,
+)
+from tests.clock_support import ManualClock, await_event
 
 pytestmark = pytest.mark.process_time
 
 
 @pytest.fixture
-def api():
+def api() -> ModuleType:
     return importlib.import_module("footman.process")
 
 
 class Pipe:
-    def __init__(self, error=None):
+    def __init__(self, error: BaseException | None = None) -> None:
         self.attempts = 0
         self.error = error
         self.hook = None
 
-    def read(self, size):
+    def read(self, size: int) -> bytes:
         return b""
 
-    def close(self):
+    def close(self) -> None:
         self.attempts += 1
         if self.hook:
             self.hook()
@@ -42,48 +53,58 @@ class Pipe:
 
 
 class Child:
-    def __init__(self, errors=(None, None)):
+    def __init__(self, errors: Sequence[BaseException | None] = (None, None)) -> None:
         self.stdout, self.stderr = (Pipe(error) for error in errors)
         self.returncode = None
         self.actions = []
 
-    def poll(self):
+    def poll(self) -> int | None:
         return self.returncode
 
-    def terminate(self):
+    def terminate(self) -> None:
         self.actions.append("terminate")
         self.returncode = -15
 
-    def kill(self):
+    def kill(self) -> None:
         self.actions.append("kill")
         self.returncode = -9
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: float | None = None) -> int:
         self.actions.append("wait")
         if self.returncode is None:
-            raise subprocess.TimeoutExpired("child", timeout)
+            # Preserve the synthetic timeout, including None.
+            raise subprocess.TimeoutExpired("child", timeout)  # ty: ignore[invalid-argument-type]
         return self.returncode
 
 
-def launch(api, child, **kw):
+class LaunchOptions(TypedDict, total=False):
+    deadline_seconds: float | None
+    capture_limit: int
+    on_launched: Callable[[], None] | None
+    reporter: Callable[..., None] | None
+    stop_policy: StopPolicy | None
+    stdin_mode: str
+
+
+def launch(api: ModuleType, child: Child, **kw: Unpack[LaunchOptions]) -> OwnedProcess:
     return api.OwnedProcess.launch(
         ["child"], factory=lambda *a, **k: child, grace_seconds=0.04, **kw
     )
 
 
-def secondary(error):
+def secondary(error: BaseException | None) -> list[BaseException]:
     return getattr(error, "_transaction_secondary", [])
 
 
-def selected(result):
+def selected(result: LifecycleResult) -> BaseException | None:
     return result.failures[0].error if result.failures else None
 
 
-def failure_errors(result):
+def failure_errors(result: LifecycleResult) -> tuple[BaseException, ...]:
     return tuple(f.error for f in result.failures)
 
 
-def workers():
+def workers() -> list[threading.Thread]:
     return [t for t in threading.enumerate() if t.name.startswith("owned-process-")]
 
 
@@ -99,7 +120,9 @@ def workers():
         {"popen_kwargs": {"stdin": subprocess.PIPE}},
     ],
 )
-def test_invalid_config_never_launches(api, kw):
+def test_invalid_config_never_launches(
+    api: ModuleType, kw: dict[str, list[str] | int | dict[str, int | bool | None]]
+) -> None:
     factory = mock.Mock()
     options = {"argv": ["child"], "factory": factory, **kw}
     with pytest.raises((ValueError, TypeError)):
@@ -107,7 +130,7 @@ def test_invalid_config_never_launches(api, kw):
     factory.assert_not_called()
 
 
-def test_factory_receives_devnull_stdin(api):
+def test_factory_receives_devnull_stdin(api: ModuleType) -> None:
     child = Child()
     child.returncode = 0
     factory = mock.Mock(return_value=child)
@@ -122,7 +145,9 @@ def test_factory_receives_devnull_stdin(api):
     "seam", ["_prepare_stream", "_new_event", "_new_lock", "_make_continuation"]
 )
 @pytest.mark.parametrize("position", [1, 2])
-def test_preparation_failure_before_factory(api, seam, position):
+def test_preparation_failure_before_factory(
+    api: ModuleType, seam: str, position: int
+) -> None:
     if seam == "_make_continuation" and position == 2:
         position = 1
     factory = mock.Mock()
@@ -130,7 +155,9 @@ def test_preparation_failure_before_factory(api, seam, position):
     calls = 0
     error = RuntimeError("preparation")
 
-    def fail(*a, **k):
+    def fail(
+        *a: Callable[[], None], **k: str
+    ) -> OwnedStream | threading.Event | threading.Lock | threading.Thread:
         nonlocal calls
         calls += 1
         if calls == position:
@@ -146,12 +173,14 @@ def test_preparation_failure_before_factory(api, seam, position):
 
 
 @pytest.mark.parametrize("after_start", [False, True])
-def test_continuation_start_failure_cleans_idle_worker(api, after_start):
+def test_continuation_start_failure_cleans_idle_worker(
+    api: ModuleType, after_start: bool
+) -> None:
     original = threading.Thread.start
     failure = RuntimeError("startup")
     factory = mock.Mock()
 
-    def start(t):
+    def start(t: threading.Thread) -> None:
         if t.name.endswith("cleanup"):
             if after_start:
                 original(t)
@@ -166,7 +195,7 @@ def test_continuation_start_failure_cleans_idle_worker(api, after_start):
     assert not workers()
 
 
-def test_factory_failure_stops_prepared_continuation(api):
+def test_factory_failure_stops_prepared_continuation(api: ModuleType) -> None:
     failure = OSError("factory")
     owner = api.OwnedProcess.launch(["child"], factory=mock.Mock(side_effect=failure))
     result = owner.capture()
@@ -186,7 +215,9 @@ def test_factory_failure_stops_prepared_continuation(api):
     ],
 )
 @pytest.mark.parametrize("position", [1, 2])
-def test_setup_fault_accounts_for_both_pipes(api, seam, position):
+def test_setup_fault_accounts_for_both_pipes(
+    api: ModuleType, seam: str, position: int
+) -> None:
     if seam == "_start_supervisor":
         position = 1
     child = Child()
@@ -194,7 +225,7 @@ def test_setup_fault_accounts_for_both_pipes(api, seam, position):
     real_method = getattr(api.OwnedProcess, seam)
     calls = 0
 
-    def fail(self, *a, **k):
+    def fail(self: OwnedProcess, *a: int, **k: int) -> threading.Thread | None:
         nonlocal calls
         calls += 1
         if calls == position:
@@ -211,7 +242,9 @@ def test_setup_fault_accounts_for_both_pipes(api, seam, position):
     assert owner.wait_cleanup(1).complete and not workers()
 
 
-def test_duplicate_factory_stream_gets_only_one_release_authority(api):
+def test_duplicate_factory_stream_gets_only_one_release_authority(
+    api: ModuleType,
+) -> None:
     child = Child()
     child.stderr = child.stdout
     owner = launch(api, child)
@@ -221,7 +254,9 @@ def test_duplicate_factory_stream_gets_only_one_release_authority(api):
     assert owner.wait_cleanup(1).complete and not workers()
 
 
-def test_supervision_cannot_race_prepared_transfer(api, process_clock):
+def test_supervision_cannot_race_prepared_transfer(
+    api: ModuleType, process_clock: ManualClock
+) -> None:
     child = Child()
     real_transfer = api.OwnedProcess._transfer
     real_arm = api.OwnedProcess._start_supervisor
@@ -234,19 +269,25 @@ def test_supervision_cannot_race_prepared_transfer(api, process_clock):
     deadline_request = threading.Event()
     transfers, armed = [], []
 
-    def shutdown(self, **kw):
-        result = real_shutdown(self, **kw)
-        if kw.get("reason") == "deadline":
+    def shutdown(
+        self: OwnedProcess,
+        *,
+        primary: BaseException | None = None,
+        reason: str,
+        deliver: bool = True,
+    ) -> LifecycleResult:
+        result = real_shutdown(self, primary=primary, reason=reason, deliver=deliver)
+        if reason == "deadline":
             deadline_request.set()
         return result
 
-    def arm(self):
+    def arm(self: OwnedProcess) -> None:
         # The startup boundary is an observed hook: it records how many
         # transfers had completed when supervision became possible.
         armed.append((len(transfers), self._requested))
         real_arm(self)
 
-    def transfer(self, index):
+    def transfer(self: OwnedProcess, index: int) -> None:
         # Explicit deadline pressure before the ordering assertion: the 0.01 s
         # deadline is already behind logical time while this transfer runs.
         process_clock.advance(0.015625, label="deadline-pressure")
@@ -282,7 +323,7 @@ def test_supervision_cannot_race_prepared_transfer(api, process_clock):
                 assert owner.wait_cleanup(1).complete and not workers()
 
 
-def test_callback_failure_reaps_and_closes(api):
+def test_callback_failure_reaps_and_closes(api: ModuleType) -> None:
     child = Child()
     error = RuntimeError("callback")
     owner = launch(api, child, on_launched=mock.Mock(side_effect=error))
@@ -293,12 +334,12 @@ def test_callback_failure_reaps_and_closes(api):
     assert child.returncode is not None
 
 
-def test_second_transfer_interruption_outranks_first_ordinary(api):
+def test_second_transfer_interruption_outranks_first_ordinary(api: ModuleType) -> None:
     child = Child()
     first, second = OSError("first"), KeyboardInterrupt("second")
     seen = []
 
-    def reject(self, index):
+    def reject(self: OwnedProcess, index: int) -> Never:
         seen.append(self)
         assert self._acquired == [True, True]
         assert self._transferred == [False, False]
@@ -320,7 +361,12 @@ def test_second_transfer_interruption_outranks_first_ordinary(api):
 @pytest.mark.parametrize(
     "operation", [None, OSError, ValueError, RuntimeError, KeyboardInterrupt]
 )
-def test_shutdown_precedence_and_terminal_ledger(api, position, error_type, operation):
+def test_shutdown_precedence_and_terminal_ledger(
+    api: ModuleType,
+    position: int,
+    error_type: type[BaseException],
+    operation: type[BaseException] | None,
+) -> None:
     close = error_type("close")
     primary = operation("operation") if operation else None
     faults = [None, None]
@@ -343,14 +389,14 @@ def test_shutdown_precedence_and_terminal_ledger(api, position, error_type, oper
 @pytest.mark.parametrize("close_type", [OSError, RuntimeError])
 @pytest.mark.parametrize("position", [0, 1])
 def test_domain_operation_preserves_identity_and_secondary_diagnostics(
-    api, close_type, position
-):
+    api: ModuleType, close_type: type[BaseException], position: int
+) -> None:
     class DomainError(Exception):
         pass
 
     operation = DomainError("domain operation")
     prior = OSError("existing diagnostic")
-    operation._transaction_secondary = [prior]
+    operation._transaction_secondary = [prior]  # type: ignore  # dynamic diagnostic
     close = close_type("close")
     faults = [None, None]
     faults[position] = close
@@ -369,7 +415,7 @@ def test_domain_operation_preserves_identity_and_secondary_diagnostics(
     assert sum(f.error is displaced for f in result.failures) == 1
 
 
-def test_both_close_failures_and_reentrant_concurrent_shutdown(api):
+def test_both_close_failures_and_reentrant_concurrent_shutdown(api: ModuleType) -> None:
     first, second = OSError("first"), KeyboardInterrupt("second")
     child = Child((first, second))
     owner = launch(api, child)
@@ -391,26 +437,32 @@ def test_both_close_failures_and_reentrant_concurrent_shutdown(api):
 
 
 class StalledPipe(Pipe):
-    def __init__(self, error=None):
+    def __init__(self, error: BaseException | None = None) -> None:
         super().__init__(error)
         self.entered = threading.Event()
         self.release = threading.Event()
         self.reader_done = threading.Event()
 
-    def fileno(self):
+    def fileno(self) -> int:
         return 123456  # Unknown fd: a deterministic reader is installed below.
 
-    def close(self):
+    def close(self) -> None:
         assert self.reader_done.is_set(), "close beneath a live reader"
         super().close()
 
 
-def stalled(api, child, **kw):
+class StalledOptions(LaunchOptions, total=False):
+    late_error: BaseException | None
+
+
+def stalled(
+    api: ModuleType, child: Child, **kw: Unpack[StalledOptions]
+) -> tuple[OwnedProcess, StalledPipe]:
     pipe = StalledPipe(kw.pop("late_error", None))
     child.stdout = pipe
     original_read = api.OwnedProcess._read
 
-    def read(self, index):
+    def read(self: OwnedProcess, index: int) -> None:
         if index == 0:
             pipe.entered.set()
             pipe.release.wait()
@@ -429,7 +481,9 @@ def stalled(api, child, **kw):
 
 @pytest.mark.sleepy
 @pytest.mark.parametrize("join_error", [OSError, RuntimeError, KeyboardInterrupt])
-def test_join_failure_cannot_skip_safe_cleanup_and_reap(api, join_error):
+def test_join_failure_cannot_skip_safe_cleanup_and_reap(
+    api: ModuleType, join_error: type[BaseException]
+) -> None:
     child = Child((None, OSError("sibling")))
     owner, pipe = stalled(api, child)
     failure = join_error("join")
@@ -449,8 +503,8 @@ def test_join_failure_cannot_skip_safe_cleanup_and_reap(api, join_error):
 @pytest.mark.parametrize("late_error", [None, OSError, RuntimeError, KeyboardInterrupt])
 @pytest.mark.real_process_time
 def test_incomplete_retains_same_owner_and_late_outcome_without_mutation(
-    api, late_error
-):
+    api: ModuleType, late_error: type[BaseException] | None
+) -> None:
     child = Child()
     failure = late_error("late") if late_error else None
     owner, pipe = stalled(api, child, late_error=failure)
@@ -487,7 +541,9 @@ def test_incomplete_retains_same_owner_and_late_outcome_without_mutation(
 
 @pytest.mark.sleepy
 @pytest.mark.parametrize("active", [False, True])
-def test_incomplete_context_exit_exposes_observation(api, active):
+def test_incomplete_context_exit_exposes_observation(
+    api: ModuleType, active: bool
+) -> None:
     child = Child()
     owner, pipe = stalled(api, child)
     primary = KeyboardInterrupt("active") if active else None
@@ -500,26 +556,26 @@ def test_incomplete_context_exit_exposes_observation(api, active):
                     raise primary
         if primary:
             assert caught.value is primary
-        assert caught.value.cleanup is owner
+        assert caught.value.cleanup is owner  # type: ignore  # dynamically attached cleanup
     finally:
         pipe.release.set()
         assert owner.wait_cleanup(1).complete
 
 
 @pytest.mark.sleepy
-def test_failed_launch_exposes_retained_cleanup(api):
+def test_failed_launch_exposes_retained_cleanup(api: ModuleType) -> None:
     child = Child()
     pipe = StalledPipe()
     child.stdout = pipe
     error = OSError("callback")
 
-    def read(self, index):
+    def read(self: OwnedProcess, index: int) -> None:
         if index == 0:
             pipe.entered.set()
             pipe.release.wait()
             pipe.reader_done.set()
 
-    def callback():
+    def callback() -> Never:
         assert pipe.entered.wait(1)
         raise error
 
@@ -541,7 +597,7 @@ def test_failed_launch_exposes_retained_cleanup(api):
 
 
 @pytest.mark.sleepy
-def test_reap_failure_is_incomplete_and_does_not_skip_pipes(api):
+def test_reap_failure_is_incomplete_and_does_not_skip_pipes(api: ModuleType) -> None:
     child = Child()
     error = OSError("wait")
     original = child.wait
@@ -556,14 +612,16 @@ def test_reap_failure_is_incomplete_and_does_not_skip_pipes(api):
         assert owner.wait_cleanup(1).complete
 
 
-def real(api, program, **kw):
+def real(api: ModuleType, program: str, **kw: Unpack[LaunchOptions]) -> OwnedProcess:
     return api.OwnedProcess.launch(
         [sys.executable, "-c", program], grace_seconds=0.2, **kw
     )
 
 
 @pytest.mark.real_process_time
-def test_real_large_simultaneous_capture_is_bounded_and_drained(api):
+def test_real_large_simultaneous_capture_is_bounded_and_drained(
+    api: ModuleType,
+) -> None:
     with real(
         api,
         "import os; os.write(1,b'x'*200000); os.write(2,b'y'*200000)",
@@ -576,10 +634,12 @@ def test_real_large_simultaneous_capture_is_bounded_and_drained(api):
 
 
 @pytest.mark.real_process_time
-def test_real_stream_callbacks_are_isolated_and_receive_only_bytes(api, caplog):
+def test_real_stream_callbacks_are_isolated_and_receive_only_bytes(
+    api: ModuleType, caplog: pytest.LogCaptureFixture
+) -> None:
     calls = []
 
-    def callback(name, chunk):
+    def callback(name: ProcessStream, chunk: bytes) -> Never:
         assert name in api.ProcessStream and isinstance(chunk, bytes)
         calls.append((name, chunk))
         raise ValueError("isolated callback")
@@ -593,7 +653,7 @@ def test_real_stream_callbacks_are_isolated_and_receive_only_bytes(api, caplog):
 
 @pytest.mark.sleepy
 @pytest.mark.real_process_time
-def test_real_descendant_held_pipe_and_deadline_are_bounded(api):
+def test_real_descendant_held_pipe_and_deadline_are_bounded(api: ModuleType) -> None:
     start = time.monotonic()
     with real(
         api,
@@ -610,13 +670,20 @@ def test_real_descendant_held_pipe_and_deadline_are_bounded(api):
 
 @pytest.mark.sleepy
 @pytest.mark.real_process_time
-def test_real_partial_startup_and_reader_failure_do_not_corrupt_unrelated_fd(api):
+def test_real_partial_startup_and_reader_failure_do_not_corrupt_unrelated_fd(
+    api: ModuleType,
+) -> None:
     failure = OSError("reader")
     for seam in ("_start_reader", "_read_chunk"):
         original = getattr(api.OwnedProcess, seam)
         calls = 0
 
-        def fail(self, *a, original=original, **k):
+        def fail(
+            self: OwnedProcess,
+            *a: int,
+            original: Callable[..., bytes | None] = original,
+            **k: int,
+        ) -> bytes | None:
             nonlocal calls
             calls += 1
             if calls == 2:
@@ -638,7 +705,9 @@ def test_real_partial_startup_and_reader_failure_do_not_corrupt_unrelated_fd(api
 
 
 @pytest.mark.parametrize("position", [1, 2])
-def test_actual_stream_lock_failure_is_prelaunch(api, position):
+def test_actual_stream_lock_failure_is_prelaunch(
+    api: ModuleType, position: int
+) -> None:
     import footman.filesystem.streams as streams
 
     real_prepare = api._prepare_stream
@@ -646,7 +715,7 @@ def test_actual_stream_lock_failure_is_prelaunch(api, position):
     calls = 0
     factory = mock.Mock()
 
-    def prepare(**kw):
+    def prepare(**kw: str) -> OwnedStream:
         nonlocal calls
         calls += 1
         if calls == position:
@@ -663,7 +732,9 @@ def test_actual_stream_lock_failure_is_prelaunch(api, position):
 
 
 @pytest.mark.parametrize("position", [0, 1])
-def test_missing_stream_releases_present_sibling(api, position):
+def test_missing_stream_releases_present_sibling(
+    api: ModuleType, position: int
+) -> None:
     child = Child()
     sibling = child.stderr if position == 0 else child.stdout
     setattr(child, ("stdout", "stderr")[position], None)
@@ -674,13 +745,15 @@ def test_missing_stream_releases_present_sibling(api, position):
 
 
 @pytest.mark.parametrize("position", [1, 2])
-def test_start_then_raise_retains_started_worker(api, position):
+def test_start_then_raise_retains_started_worker(
+    api: ModuleType, position: int
+) -> None:
     original = threading.Thread.start
     child = Child()
     error = RuntimeError("after start")
     calls = 0
 
-    def start(t):
+    def start(t: threading.Thread) -> None:
         nonlocal calls
         original(t)
         if "reader" in t.name:
@@ -696,12 +769,14 @@ def test_start_then_raise_retains_started_worker(api, position):
 
 
 @pytest.mark.real_process_time
-def test_blocking_close_retains_winning_outcome_without_unbounded_caller_wait(api):
+def test_blocking_close_retains_winning_outcome_without_unbounded_caller_wait(
+    api: ModuleType,
+) -> None:
     child = Child((OSError("late close"), None))
     owner = launch(api, child)
     entered, release = threading.Event(), threading.Event()
 
-    def hook():
+    def hook() -> None:
         entered.set()
         release.wait()
 
@@ -718,11 +793,11 @@ def test_blocking_close_retains_winning_outcome_without_unbounded_caller_wait(ap
 
 
 @pytest.mark.sleepy
-def test_descriptorless_close_unblocks_internal_reader(api):
+def test_descriptorless_close_unblocks_internal_reader(api: ModuleType) -> None:
     child = Child()
     entered, released = threading.Event(), threading.Event()
 
-    def read(size):
+    def read(size: int) -> bytes:
         entered.set()
         released.wait()
         return b""
@@ -739,7 +814,7 @@ def test_descriptorless_close_unblocks_internal_reader(api):
     assert child.stdout.attempts == child.stderr.attempts == 1 and not workers()
 
 
-def test_both_ordinary_close_failures_retained_once(api):
+def test_both_ordinary_close_failures_retained_once(api: ModuleType) -> None:
     first, second = OSError("first"), OSError("second")
     child = Child((first, second))
     owner = launch(api, child)
@@ -752,7 +827,7 @@ def test_both_ordinary_close_failures_retained_once(api):
 
 
 @pytest.mark.sleepy
-def test_no_callbacks_after_incomplete_delivery(api):
+def test_no_callbacks_after_incomplete_delivery(api: ModuleType) -> None:
     child = Child()
     owner, pipe = stalled(api, child)
     callback = mock.Mock()
@@ -772,7 +847,9 @@ def test_no_callbacks_after_incomplete_delivery(api):
 
 @pytest.mark.sleepy
 @pytest.mark.real_process_time
-def test_real_ignored_termination_transitions_to_kill_without_cleanup_defect(api):
+def test_real_ignored_termination_transitions_to_kill_without_cleanup_defect(
+    api: ModuleType,
+) -> None:
     with real(
         api,
         "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)",
@@ -785,7 +862,9 @@ def test_real_ignored_termination_transitions_to_kill_without_cleanup_defect(api
     )
 
 
-def test_join_oserror_remains_a_defect_over_active_ordinary_failure(api):
+def test_join_oserror_remains_a_defect_over_active_ordinary_failure(
+    api: ModuleType,
+) -> None:
     child = Child()
     owner = launch(api, child)
     primary, defect = OSError("operation"), OSError("join defect")
@@ -796,14 +875,16 @@ def test_join_oserror_remains_a_defect_over_active_ordinary_failure(api):
     assert result.complete and child.stdout.attempts == child.stderr.attempts == 1
 
 
-def test_operation_interruption_installed_during_concurrent_shutdown(api):
+def test_operation_interruption_installed_during_concurrent_shutdown(
+    api: ModuleType,
+) -> None:
     child = Child((RuntimeError("close"), None))
     owner = launch(api, child)
     entered, proceed = threading.Event(), threading.Event()
     real_join = owner._join_reader
     primary = KeyboardInterrupt("operation")
 
-    def join(index, timeout):
+    def join(index: int, timeout: float) -> None:
         entered.set()
         proceed.wait(0.5)
         real_join(index, timeout)
@@ -816,11 +897,16 @@ def test_operation_interruption_installed_during_concurrent_shutdown(api):
         recorded = threading.Event()
         original_record = owner._ledger.record
 
-        def record(exc, *args, **kwargs):
-            result = original_record(exc, *args, **kwargs)
-            if exc is primary:
+        def record(
+            error: BaseException,
+            *,
+            ordinary: tuple[type[Exception], ...] = (OSError,),
+            phase: FailurePhase = FailurePhase.COORDINATION,
+            stream: ProcessStream | None = None,
+        ) -> None:
+            original_record(error, ordinary=ordinary, phase=phase, stream=stream)
+            if error is primary:
                 recorded.set()
-            return result
 
         owner._ledger.record = record
         observer = threading.Thread(
@@ -838,7 +924,9 @@ def test_operation_interruption_installed_during_concurrent_shutdown(api):
     assert child.stdout.attempts == child.stderr.attempts == 1
 
 
-def test_concurrent_operation_interruptions_preserve_first_identity(api):
+def test_concurrent_operation_interruptions_preserve_first_identity(
+    api: ModuleType,
+) -> None:
     child = Child()
     owner = api.OwnedProcess.launch(
         ["child"], factory=lambda *a, **k: child, grace_seconds=1
@@ -848,17 +936,17 @@ def test_concurrent_operation_interruptions_preserve_first_identity(api):
     real_join = owner._join_reader
     results = {}
 
-    def join(index, timeout):
+    def join(index: int, timeout: float) -> None:
         entered.set()
         proceed.wait()
         real_join(index, timeout)
 
-    def request(name, primary):
+    def request(name: str, primary: BaseException) -> None:
         results[name] = owner.shutdown(primary=primary)
 
     real_wait = owner._phase_done.wait
 
-    def wait(timeout=None):
+    def wait(timeout: float | None = None) -> bool:
         if threading.current_thread().name == "second-shutdown":
             merged.set()
         return real_wait(timeout)
@@ -908,8 +996,13 @@ def test_concurrent_operation_interruptions_preserve_first_identity(api):
 @pytest.mark.parametrize("position", [0, 1])
 @pytest.mark.parametrize("context_exit", [False, True])
 def test_deadline_completed_undelivered_primary_refreshes_outcome(
-    api, operation_type, close_type, position, context_exit, process_clock
-):
+    api: ModuleType,
+    operation_type: type[BaseException],
+    close_type: type[BaseException],
+    position: int,
+    context_exit: bool,
+    process_clock: ManualClock,
+) -> None:
     operation, close = operation_type("operation"), close_type("close")
     faults = [None, None]
     faults[position] = close
@@ -956,8 +1049,11 @@ def test_deadline_completed_undelivered_primary_refreshes_outcome(
 @pytest.mark.parametrize("operation_type", [ValueError, KeyboardInterrupt])
 @pytest.mark.parametrize("context_exit", [False, True])
 def test_primary_merged_between_status_publication_and_phase_completion(
-    api, operation_type, context_exit, process_clock
-):
+    api: ModuleType,
+    operation_type: type[BaseException],
+    context_exit: bool,
+    process_clock: ManualClock,
+) -> None:
     child = Child((OSError("close"), None))
     owner = api.OwnedProcess.launch(
         ["child"], factory=lambda *a, **k: child, grace_seconds=1
@@ -967,22 +1063,22 @@ def test_primary_merged_between_status_publication_and_phase_completion(
     real_set, real_wait = owner._phase_done.set, owner._phase_done.wait
     results, raised = [], []
 
-    def set_phase_done():
+    def set_phase_done() -> None:
         published.set()  # _status exists, but phase notification is still pending.
         proceed.wait()
         real_set()
 
-    def wait_phase_done(timeout=None):
+    def wait_phase_done(timeout: float | None = None) -> bool:
         if threading.current_thread().name == "gap-shutdown":
             merged.set()
         return real_wait(timeout)
 
-    def deliver():
+    def deliver() -> None:
         if context_exit:
             try:
                 with owner:
                     raise operation
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - assert the exact propagated primary
                 raised.append(exc)
             results.append(owner.cleanup_status)
         else:
@@ -1033,7 +1129,7 @@ def test_primary_merged_between_status_publication_and_phase_completion(
 
 @pytest.mark.sleepy
 @pytest.mark.real_process_time
-def test_real_deadline_concurrent_shutdown(api):
+def test_real_deadline_concurrent_shutdown(api: ModuleType) -> None:
     owner = real(api, "import time; time.sleep(10)", deadline_seconds=0.05)
     ts = [threading.Thread(target=owner.shutdown) for _ in range(4)]
     for t in ts:

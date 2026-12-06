@@ -1,5 +1,6 @@
 """upstream Jigbox 6BC.5 RED: first-delivery reporter interruption and cleanup precedence."""
 
+from typing import Never
 from unittest import mock
 
 import pytest
@@ -14,29 +15,31 @@ pytestmark = pytest.mark.process_time
 @pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit, GeneratorExit])
 @pytest.mark.parametrize("callback_kind", ["chunk", "end"])
 def test_first_delivery_interruption_preserves_identity_and_independent_cleanup(
-    source, kind, callback_kind
-):
+    source: str, kind: type[BaseException], callback_kind: str
+) -> None:
     stream, _ = enums()
     first, later = kind("first"), SystemExit("later")
     close_error = OSError("independent close")
     child = Child()
     close = child.stdout.close
 
-    def fail_close():
+    def fail_close() -> Never:
         close()
         raise close_error
 
     child.stdout.close = fail_close
     calls, reports = [], []
 
-    def report(error, **context):
+    def report(error: Exception, **context: process.ProcessStream | str) -> None:
         reports.append(error)
         if source == "reporter":
             raise first if len(reports) == 1 else later
         if source == "fallback":
             raise ValueError("ordinary reporter error")
 
-    def callback(identity, value):
+    def callback(
+        identity: process.ProcessStream, value: bytes | process.StreamOutcome
+    ) -> Never:
         calls.append((callback_kind, identity))
         if source == "callback":
             raise first if len(calls) == 1 else later
@@ -44,7 +47,7 @@ def test_first_delivery_interruption_preserves_identity_and_independent_cleanup(
 
     ends = []
 
-    def end(identity, terminal):
+    def end(identity: process.ProcessStream, terminal: process.StreamOutcome) -> None:
         ends.append(identity)
         if callback_kind == "end":
             callback(identity, terminal)

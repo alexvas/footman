@@ -296,7 +296,7 @@ class SnapshotReservation:
                     raise SnapshotError("Git metadata exceeds supported bounded size")
                 else:
                     output.extend(data)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - preserve sink or parser failure while draining the child
                 # Generic callbacks are diagnostic-only. Domain storage/parser
                 # status is independent; continue draining/discarding safely.
                 failure = error

@@ -226,7 +226,9 @@ assert c.read(Path(record['stderr_path'])) == b'synthetic stderr'
 
 
 @pytest.mark.sleepy
-@pytest.mark.parametrize("branch", ["read", "write", "inventory", "publish", "mkdir"])
+@pytest.mark.parametrize(
+    "branch", ["read", "write", "inventory", "publish", "mkdir", "public-mode"]
+)
 @pytest.mark.parametrize(
     "fault", ["operation", "operation-close", "close", "interrupt", "interrupt-close"]
 )
@@ -268,6 +270,8 @@ if fault != 'close':
         os.write = fail
     elif branch == 'publish':
         os.replace = fail
+    elif branch == 'public-mode':
+        Ops.fchmod = fail
     else:
         Ops.mkdirat = fail
 caught = None
@@ -280,6 +284,8 @@ try:
         c.inventory(m._BUILD_ROOTS)
     elif branch == 'publish':
         c.publish(report_dir, {{'state':'incomplete'}})
+    elif branch == 'public-mode':
+        c.write(output_path, b'evidence', public=True)
     else:
         c.mkdir(external / 'new-directory')
 except BaseException as error:
@@ -553,6 +559,38 @@ repeated.run(first.close, ordinary=(Exception,))
 repeated.run(second.close, ordinary=(Exception,))
 assert repeated.complete() is None
 assert len(closed) == 3
+""",
+    )
+
+
+def test_report_and_stream_publication_sets_modes_despite_private_umask(tmp_path):
+    prepared = core.prepare(tmp_path)
+    isolated(
+        prepared,
+        f"""
+from stat import S_IMODE
+assert os.umask(0o077) >= 0
+run = Path({str(tmp_path)!r}) / 'publication-run'
+leg = run / 'normal'
+evidence = leg / 'evidence'
+workspace = leg / 'workspace'
+for directory in (run, leg, evidence):
+    c.mkdir(directory, searchable=True)
+    assert S_IMODE(directory.stat().st_mode) == 0o755
+c.mkdir(workspace)
+c.write(run / 'private.json', b'private')
+assert S_IMODE(workspace.stat().st_mode) == 0o700
+assert S_IMODE((run / 'private.json').stat().st_mode) == 0o600
+for state in ('initial', 'failed'):
+    c.publish(run, {{'state': state}})
+    assert c.load(run / 'report.json')['state'] == state
+    assert S_IMODE((run / 'report.json').stat().st_mode) == 0o644
+for directory, prefix in ((run, 'build-'), (evidence, '')):
+    paths = c.retain_streams(directory, prefix, b'out', b'err')
+    for stream, expected in (('stdout', b'out'), ('stderr', b'err')):
+        output = Path(paths[f'{{stream}}_path'])
+        assert c.read(output) == expected
+        assert S_IMODE(output.stat().st_mode) == 0o644
 """,
     )
 
@@ -980,14 +1018,14 @@ def test_multiple_preparation_failures_do_not_prevent_other_legs(tmp_path):
     prepared = core.prepare(tmp_path)
     setup = """
 preparation_mkdir, original_write = module._Core.mkdir, module._Core.write
-def mkdir(self, path):
+def mkdir(self, path, **options):
     if path.name == 'workspace' and path.parent.name == 'argv':
         raise OSError('argv workspace unavailable')
-    return preparation_mkdir(self, path)
-def write(self, path, data):
+    return preparation_mkdir(self, path, **options)
+def write(self, path, data, **options):
     if path.name == 'expectation_input.json' and path.parent.parent.parent.name == 'cleanup':
         raise OSError('cleanup expectation unavailable')
-    return original_write(self, path, data)
+    return original_write(self, path, data, **options)
 module._Core.mkdir, module._Core.write = mkdir, write
 """
 

@@ -340,7 +340,7 @@ class LaunchJournal:
             outcome.error = error
             try:
                 self._publish(slot, outcome)
-            except BaseException as publication_error:
+            except BaseException as publication_error:  # noqa: BLE001 - retain the original acquisition failure
                 # A single-reference fallback still gives coherent snapshots.
                 slot.outcome = outcome
                 _secondary(error, publication_error)
@@ -419,11 +419,11 @@ class LaunchJournal:
         """Ordinary diagnostic defects are secondary; the first control wins."""
         try:
             primary.add_note(self.render_diagnostics())
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - record diagnostic failure without replacing primary
             _secondary(primary, error)
             try:
                 primary.add_note("deadline diagnostics unavailable")
-            except BaseException as note_error:
+            except BaseException as note_error:  # noqa: BLE001 - also retain failure of fallback diagnostics
                 _secondary(primary, note_error)
 
 

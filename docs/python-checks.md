@@ -68,6 +68,8 @@ second import root. Missing foundation fails closed, without ambient fallback.
 - `ruff check` and `ruff format --check` run with the repository
   configuration, `--no-cache`, and no fixing flags. Check mode never rewrites
   a source file, and compilation never writes bytecode.
+- Ruff enables `BLE001` for broad exception catches. Intentional catches retain
+  a targeted suppression explaining the boundary or cleanup contract.
 
 ## Source selection rules
 

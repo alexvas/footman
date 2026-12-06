@@ -1538,7 +1538,7 @@ def test_logical_scenario_restores_only_container_clock(source, exit_kind):
             if failure is not None:
                 raise failure
             scenario.execute()
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - assert interruption identity and restored clocks
         caught = error
     assert caught is failure
     assert (container.time, process.time, supervision.time) == originals

@@ -42,10 +42,10 @@ import math
 import numbers
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Hashable, Mapping
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Protocol
+from typing import Protocol, cast
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +61,7 @@ class Advancement:
     label: str | None = None
 
 
-def _as_real_float(value: object, kind: str) -> float:
+def _as_real_float[ValueT](value: ValueT, kind: str) -> float:
     """Return *value* as a float, or raise an actionable ``TypeError`` naming *kind*."""
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise TypeError(
@@ -280,7 +280,7 @@ class _Waitable(_Signalling, Protocol):
     def wait(self, timeout: float | None = ...) -> bool: ...
 
 
-def _validated_interval(seconds: object, kind: str, *, label: str) -> float:
+def _validated_interval[ValueT](seconds: ValueT, kind: str, *, label: str) -> float:
     """Return *seconds* as a finite nonnegative float or raise actionably.
 
     ``kind`` names the installed scenario function and ``label`` names the
@@ -330,11 +330,11 @@ class _RetainedDomain:
     """
 
     module: ModuleType
-    original: object
+    original: ModuleType | _ModuleTime
     domain: _Domain
 
 
-_ACTIVE_DOMAINS: dict[object, list[_Domain]] = {}
+_ACTIVE_DOMAINS: dict[ModuleType, list[_Domain]] = {}
 _ACTIVE_PARTICIPANTS: dict[ManualClock, int] = {}
 _RETAINED_DOMAINS: dict[ManualClock, list[_RetainedDomain]] = {}
 # One lock guards all three registries: a module may only leave its timeline
@@ -363,7 +363,7 @@ def _restore_retained_domains(entries: list[_RetainedDomain]) -> None:
                 stack.pop()
                 if not stack:
                     del _ACTIVE_DOMAINS[entry.module]
-        entry.module.time = entry.original
+        entry.module.time = entry.original  # type: ignore  # restore dynamically patched module
 
 
 def _retained_domains_for(module: ModuleType) -> list[_RetainedDomain]:
@@ -383,7 +383,7 @@ def _retained_domains_for(module: ModuleType) -> list[_RetainedDomain]:
 
 def _leave_domain(
     module: ModuleType,
-    original: object,
+    original: ModuleType | _ModuleTime,
     domain: _Domain,
     *,
     error: BaseException | None,
@@ -409,7 +409,7 @@ def _leave_domain(
                 if not stack:
                     del _ACTIVE_DOMAINS[module]
     if not pending:
-        module.time = original
+        module.time = original  # type: ignore  # restore dynamically patched module
         return
     module_name = getattr(module, "__name__", repr(module))
     note = (
@@ -435,11 +435,18 @@ class _ModuleTime:
     measurement keep working inside a patched module.
     """
 
-    def __init__(self, real: object, domain: _Domain) -> None:
+    def __init__(self, real: ModuleType | _ModuleTime, domain: _Domain) -> None:
         self._real = real
         self._domain = domain
 
-    def __getattr__(self, name: str) -> object:
+    def __getattr__(
+        self, name: str
+    ) -> (
+        Callable[..., float | int | None | str | time.struct_time | bytes]
+        | int
+        | str
+        | tuple[str, ...]
+    ):
         domain = self._domain
         if name in domain.functions:
             clock = domain.clock
@@ -457,7 +464,7 @@ def module_clock(
     clock: ManualClock,
     *,
     functions: tuple[str, ...] = ("monotonic",),
-) -> Iterator[ModuleClock]:
+) -> Generator[ModuleClock]:
     """Install *clock* as *module*'s time reference and restore it on exit.
 
     The shared standard-library ``time`` module is never patched: only this
@@ -530,7 +537,7 @@ def module_clock(
         else:
             _ACTIVE_DOMAINS[module] = [wanted]
     try:
-        module.time = _ModuleTime(original, wanted)
+        module.time = _ModuleTime(original, wanted)  # type: ignore  # install dynamic clock
         yield ModuleClock(module=module, clock=clock, functions=requested)
     except BaseException as propagating:
         _leave_domain(module, original, wanted, error=propagating)
@@ -543,19 +550,15 @@ def module_clock(
 class _Replacement:
     """One attribute swap plus its exactly-once undo."""
 
-    target: object
-    attribute: str
-    existed: bool
-    original: object
+    restore: Callable[[], None]
 
     def undo(self) -> None:
-        if self.existed:
-            setattr(self.target, self.attribute, self.original)
-        else:
-            delattr(self.target, self.attribute)
+        self.restore()
 
 
-def _replace_attribute(target: object, attribute: str, value: object) -> _Replacement:
+def _replace_attribute[TargetT, ValueT](
+    target: TargetT, attribute: str, value: ValueT
+) -> _Replacement:
     """Install *value* as *target*'s instance attribute and return its undo.
 
     Only an existing *instance* attribute is put back: where the replaced name
@@ -572,7 +575,14 @@ def _replace_attribute(target: object, attribute: str, value: object) -> _Replac
     existed = attribute in namespace
     original = namespace.get(attribute)
     setattr(target, attribute, value)
-    return _Replacement(target, attribute, existed, original)
+
+    def restore() -> None:
+        if existed:
+            setattr(target, attribute, original)
+        else:
+            delattr(target, attribute)
+
+    return _Replacement(restore)
 
 
 class StagePause:
@@ -613,7 +623,7 @@ def stage_pause(
     *,
     function: str = "_policy_pause",
     label: str = "stage-pause",
-) -> Iterator[StagePause]:
+) -> Generator[StagePause]:
     """Advance *clock* by each interval *module*'s selected pause requests.
 
     Only this named function advances logical time, and only by the finite
@@ -690,20 +700,21 @@ class ModelledWait:
 
 
 @contextlib.contextmanager
-def model_event_wait(
-    event: object,
+def model_event_wait[EventT](
+    event: EventT,
     clock: ManualClock,
     *,
     attribute: str = "wait",
     label: str = "event-timeout",
-) -> Iterator[ModelledWait]:
+) -> Generator[ModelledWait]:
     """Model *event*'s selected wait attribute on one selected timeline.
 
     The replacement never blocks, so a pending policy loop must terminate on
     logical time.  Real completion is still observable: the returned value is
     the real event's state after the charged interval, never a manufactured one.
     """
-    wait = ModelledWait(event, clock, label)  # type: ignore[arg-type]
+    # Dynamic event adapters are validated by their use at the test boundary.
+    wait = ModelledWait(event, clock, label)  # ty: ignore[invalid-argument-type]
     replacement = _replace_attribute(event, attribute, wait.wait)
     try:
         yield wait
@@ -804,7 +815,7 @@ class JoinBudget:
 @contextlib.contextmanager
 def join_budget(
     clock: ManualClock, *, total: float, label: str = "join"
-) -> Iterator[JoinBudget]:
+) -> Generator[JoinBudget]:
     """Model one wait/join allowance of *total* logical seconds.
 
     The allowance is armed once, on entry: a scenario that observes the
@@ -865,7 +876,7 @@ class _WaitAttachments:
         self.settle = settle
         self._modelled_waits: list[ModelledWait] = []
         self._real_watchdogs: list[RealWatchdog] = []
-        self._installed: list[tuple[object, str, _Replacement]] = []
+        self._installed: list[tuple[Hashable, str, _Replacement]] = []
         self._hook: _Replacement | None = None
         self._settlement_failure: BaseException | None = None
         self._restored = False
@@ -879,7 +890,7 @@ class _WaitAttachments:
         return tuple(attribute for _, attribute, _ in self._installed)
 
     @property
-    def owners(self) -> tuple[object, ...]:
+    def owners(self) -> tuple[Hashable, ...]:
         """Every owner whose events this attachment replaced."""
         return tuple(dict.fromkeys(owner for owner, _, _ in self._installed))
 
@@ -906,7 +917,7 @@ class _WaitAttachments:
         """The settlement error that keeps this attachment installed, if any."""
         return self._settlement_failure
 
-    def install(self, owner: object) -> None:
+    def install[OwnerT](self, owner: OwnerT) -> None:
         """Resolve and validate one owner's selected events, then replace them.
 
         Every selection is looked up and every watchdog target validated before
@@ -914,7 +925,7 @@ class _WaitAttachments:
         a half-installed owner whose remaining waits are part scenario and part
         real.
         """
-        prepared: list[tuple[str, object, Callable[[float | None], bool]]] = []
+        prepared: list[tuple[str, _Waitable, Callable[[float | None], bool]]] = []
         for selection in self.modelled:
             event = getattr(owner, selection.attribute)
             adapter = ModelledWait(event, self.clock, selection.label)
@@ -929,7 +940,11 @@ class _WaitAttachments:
             prepared.append((selection.attribute, event, adapter.wait))
         for attribute, event, wait in prepared:
             self._installed.append(
-                (owner, attribute, _replace_attribute(event, "wait", wait))
+                (
+                    cast(Hashable, owner),
+                    attribute,
+                    _replace_attribute(event, "wait", wait),
+                )
             )
 
     def restore(self) -> None:
@@ -1028,9 +1043,9 @@ class _WaitAttachments:
         _restore_retained_domains(retained)
 
 
-def _prepare_selections(
-    modelled: object,
-    watchdogs: object,
+def _prepare_selections[ModelledT, WatchdogsT](
+    modelled: ModelledT,
+    watchdogs: WatchdogsT,
 ) -> tuple[tuple[_ModelledSelection, ...], tuple[_WatchdogSelection, ...]]:
     """Validate and normalise the selected owner events of one attachment."""
     prepared_modelled = tuple(
@@ -1065,9 +1080,9 @@ def _prepare_selections(
     return prepared_modelled, prepared_watchdogs
 
 
-def _selection_pairs(
-    spec: object, kind: str, allowed: tuple[int, ...]
-) -> tuple[tuple[object, ...], ...]:
+def _selection_pairs[SpecT](
+    spec: SpecT, kind: str, allowed: tuple[int, ...]
+) -> tuple[tuple[str | int | float | None, ...], ...]:
     """Return normalised selections for one attachment family.
 
     A bare tuple whose first element is an attribute name selects one owner
@@ -1076,11 +1091,12 @@ def _selection_pairs(
     malformed selection cannot silently attach an adapter to the wrong attribute.
     """
     if isinstance(spec, tuple) and spec and isinstance(spec[0], str):
-        candidates: tuple[object, ...] = (spec,)
+        candidates: tuple[tuple[str | int | float | None, ...], ...] = (spec,)
     elif isinstance(spec, Mapping):
         candidates = tuple(spec.items())
     else:
-        candidates = tuple(spec)  # type: ignore[arg-type]
+        # Preserve tuple's runtime rejection of non-iterable selections.
+        candidates = tuple(spec)  # ty: ignore[invalid-argument-type]
     prepared = []
     for candidate in candidates:
         if not isinstance(candidate, tuple) or len(candidate) not in allowed:
@@ -1093,7 +1109,7 @@ def _selection_pairs(
     return tuple(prepared)
 
 
-def _positive_interval(seconds: object, kind: str) -> float:
+def _positive_interval[ValueT](seconds: ValueT, kind: str) -> float:
     """Return *seconds* as a strictly positive finite interval."""
     interval = _validated_interval(seconds, kind, label=kind)
     if interval == 0.0:
@@ -1103,7 +1119,7 @@ def _positive_interval(seconds: object, kind: str) -> float:
     return interval
 
 
-def _class_real_wait(target: object, kind: str) -> Callable[..., bool]:
+def _class_real_wait[TargetT](target: TargetT, kind: str) -> Callable[..., bool]:
     """Return the real wait that *target*'s **class** provides, or refuse.
 
     An instance attribute named ``wait`` is exactly what ``model_event_wait``,
@@ -1127,10 +1143,10 @@ def _class_real_wait(target: object, kind: str) -> Callable[..., bool]:
     return real_wait  # type: ignore[return-value]
 
 
-def _prepare_attachment(
+def _prepare_attachment[ModelledT, WatchdogsT](
     clock: ManualClock,
-    modelled: object,
-    watchdogs: object,
+    modelled: ModelledT,
+    watchdogs: WatchdogsT,
     settle: Callable[[], None] | None,
 ) -> _WaitAttachments:
     """Validate one attachment specification without installing anything."""
@@ -1192,7 +1208,7 @@ def _add_note(error: BaseException, note: str) -> None:
     notes.append(note)
 
 
-def await_event(event: object, timeout: float, *, name: str) -> bool:
+def await_event[EventT](event: EventT, timeout: float, *, name: str) -> bool:
     """Wait for *actual* completion through the real path, charging no time.
 
     This is the separate real-wait path a modelled timeout must never become:
@@ -1257,20 +1273,21 @@ def await_condition(
 
 
 @contextlib.contextmanager
-def real_watchdog(
-    event: object,
+def real_watchdog[EventT](
+    event: EventT,
     timeout: float,
     *,
     attribute: str = "wait",
     name: str = "watchdog",
-) -> Iterator[RealWatchdog]:
+) -> Generator[RealWatchdog]:
     """Give one selected event a real ceiling while logical time stays frozen.
 
     The installed wait keeps real semantics and reports the real state; use
     :func:`await_event` when the test itself must fail on expiry.
     """
     ceiling = _positive_interval(timeout, f"real watchdog {name}")
-    watchdog = RealWatchdog(event, ceiling, name)  # type: ignore[arg-type]
+    # Dynamic event adapters are validated by their use at the test boundary.
+    watchdog = RealWatchdog(event, ceiling, name)  # ty: ignore[invalid-argument-type]
     replacement = _replace_attribute(event, attribute, watchdog.wait)
     try:
         yield watchdog
@@ -1330,7 +1347,7 @@ def settlement_guard(
     clock: ManualClock,
     *,
     settle: Callable[[], None] | None = None,
-) -> Iterator[_WaitAttachments]:
+) -> Generator[_WaitAttachments]:
     """Retain a clock domain until settlement, without replacing any waits.
 
     Recovery uses ``settle_and_restore`` just like a wait attachment.
@@ -1348,14 +1365,14 @@ def settlement_guard(
 
 
 @contextlib.contextmanager
-def owner_waits(
-    owner: object,
+def owner_waits[OwnerT, ModelledT, WatchdogsT](
+    owner: OwnerT,
     clock: ManualClock,
     *,
-    modelled: object = (),
-    watchdogs: object = (),
+    modelled: ModelledT | tuple[()] = (),
+    watchdogs: WatchdogsT | tuple[()] = (),
     settle: Callable[[], None] | None = None,
-) -> Iterator[_WaitAttachments]:
+) -> Generator[_WaitAttachments]:
     """Attach scenario waits to one owner's selected events for a whole scenario.
 
     The clock domain and the wait adapters must outlive the owner's workers:
@@ -1383,15 +1400,15 @@ def owner_waits(
 
 
 @contextlib.contextmanager
-def attached_waits(
+def attached_waits[ModelledT, WatchdogsT](
     target: type,
     clock: ManualClock,
     *,
     startup: str = "_start_supervisor",
-    modelled: object = (),
-    watchdogs: object = (),
+    modelled: ModelledT | tuple[()] = (),
+    watchdogs: WatchdogsT | tuple[()] = (),
     settle: Callable[[], None] | None = None,
-) -> Iterator[_WaitAttachments]:
+) -> Generator[_WaitAttachments]:
     """Install scenario waits on every owner through one selected startup hook.
 
     Owners created while the context is active get their waits installed
@@ -1411,12 +1428,19 @@ def attached_waits(
         )
     attachment = _prepare_attachment(clock, modelled, watchdogs, settle)
 
-    def start_attached(owner: object, *args: object, **kwargs: object) -> object:
-        attachment.install(owner)
-        return hook(owner, *args, **kwargs)
+    def wrap_startup[ResultT](
+        original: Callable[..., ResultT],
+    ) -> Callable[..., ResultT]:
+        def start_attached[OwnerT, ArgT, KwargT](
+            owner: OwnerT, *args: ArgT, **kwargs: KwargT
+        ) -> ResultT:
+            attachment.install(owner)
+            return original(owner, *args, **kwargs)
+
+        return start_attached
 
     try:
-        replacement = _replace_attribute(target, startup, start_attached)
+        replacement = _replace_attribute(target, startup, wrap_startup(hook))
     except BaseException:
         attachment.discharge()
         raise

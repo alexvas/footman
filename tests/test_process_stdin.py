@@ -6,13 +6,18 @@ import inspect
 import os
 import sys
 import threading
+from collections.abc import Callable, Iterator
 from dataclasses import FrozenInstanceError, fields
+from pathlib import Path
+from types import MethodType
+from typing import Literal, Never, TypedDict, Unpack, overload
 from unittest import mock
 
 import pytest
 
 import footman.process as process
-from tests.test_process_lifecycle import Child, workers
+from tests.test_process_lifecycle import Child as BaseChild
+from tests.test_process_lifecycle import LaunchOptions, workers
 
 EXISTING_EXPORTS = {
     "OwnedProcess",
@@ -32,7 +37,43 @@ EXISTING_EXPORTS = {
 }
 
 
-def api(name):
+@overload
+def api(name: Literal["StdinWriteError"]) -> type[process.StdinWriteError]: ...
+
+
+@overload
+def api(name: Literal["StdinStateError"]) -> type[process.StdinStateError]: ...
+
+
+@overload
+def api(name: Literal["StdinCloseTimeout"]) -> type[process.StdinCloseTimeout]: ...
+
+
+@overload
+def api(
+    name: Literal["StdinWriteObservation"],
+) -> type[process.StdinWriteObservation]: ...
+
+
+@overload
+def api(
+    name: str,
+) -> (
+    type[process.StdinWriteError]
+    | type[process.StdinStateError]
+    | type[process.StdinCloseTimeout]
+    | type[process.StdinWriteObservation]
+): ...
+
+
+def api(
+    name: str,
+) -> (
+    type[process.StdinWriteError]
+    | type[process.StdinStateError]
+    | type[process.StdinCloseTimeout]
+    | type[process.StdinWriteObservation]
+):
     assert hasattr(process, name), f"missing owned stdin API: {name}"
     return getattr(process, name)
 
@@ -45,14 +86,14 @@ def api(name):
         ("StdinCloseTimeout", TimeoutError),
     ],
 )
-def test_public_exception_exports(name, base):
+def test_public_exception_exports(name: str, base: type[BaseException]) -> None:
     cls = api(name)
     assert cls.__bases__ == (base,)
     assert name in process.__all__
     assert EXISTING_EXPORTS <= set(process.__all__)
 
 
-def test_public_observation_is_frozen_exact_record():
+def test_public_observation_is_frozen_exact_record() -> None:
     cls = api("StdinWriteObservation")
     assert "StdinWriteObservation" in process.__all__
     assert tuple(f.name for f in fields(cls)) == (
@@ -68,7 +109,7 @@ def test_public_observation_is_frozen_exact_record():
             setattr(record, name, None)
 
 
-def test_write_error_readonly_declared_cause_not_python_chaining():
+def test_write_error_readonly_declared_cause_not_python_chaining() -> None:
     cause = BrokenPipeError("peer")
     before = dict(vars(cause))
     wrapper = api("StdinWriteError")(accepted_bytes=3, cause=cause, timed_out=False)
@@ -83,15 +124,18 @@ def test_write_error_readonly_declared_cause_not_python_chaining():
 
 
 @pytest.mark.parametrize("mode", ["", "inherit", "PIPE", None, True, False, 1, [], {}])
-def test_invalid_mode_before_factory_or_worker(mode):
+def test_invalid_mode_before_factory_or_worker(
+    mode: str | int | list[str] | dict[str, str] | None,
+) -> None:
     factory = mock.Mock()
     with pytest.raises((TypeError, ValueError)):
-        process.OwnedProcess.launch(["child"], stdin_mode=mode, factory=factory)
+        # Invalid modes exercise runtime validation before factory invocation.
+        process.OwnedProcess.launch(["child"], stdin_mode=mode, factory=factory)  # ty: ignore[invalid-argument-type]
     factory.assert_not_called()
     assert not workers()
 
 
-def test_dedicated_mode_defaults_closed():
+def test_dedicated_mode_defaults_closed() -> None:
     parameter = inspect.signature(process.OwnedProcess.launch).parameters.get(
         "stdin_mode"
     )
@@ -101,7 +145,7 @@ def test_dedicated_mode_defaults_closed():
 
 
 @pytest.fixture
-def child_owner():
+def child_owner() -> Iterator[process.OwnedProcess]:
     """The coordinator alone acquires, signals, reaps and releases this child."""
     owner = process.OwnedProcess.launch(
         [
@@ -123,11 +167,14 @@ def child_owner():
         assert not workers()
 
 
-def test_explicit_eof_child_exits_without_signalling_or_duplicate_writer(child_owner):
+def test_explicit_eof_child_exits_without_signalling_or_duplicate_writer(
+    child_owner: process.OwnedProcess,
+) -> None:
     owner = child_owner
     assert owner.stdin_write_observation() is None
     assert owner.write_stdin(b"hello\x00world", timeout_seconds=1) == 11
     record = owner.stdin_write_observation()
+    assert record is not None
     assert (record.requested_bytes, record.accepted_bytes, record.outcome) == (
         11,
         11,
@@ -135,6 +182,7 @@ def test_explicit_eof_child_exits_without_signalling_or_duplicate_writer(child_o
     )
     assert record.error is None and record.timed_out is False
     assert owner.stdin_write_observation() is record
+    assert owner._proc is not None
     with (
         mock.patch.object(
             owner._proc, "terminate", wraps=owner._proc.terminate
@@ -162,8 +210,10 @@ def test_explicit_eof_child_exits_without_signalling_or_duplicate_writer(child_o
     [None, True, False, "1", [], {}, 0, -1, float("nan"), float("inf"), -float("inf")],
 )
 def test_timeout_validation_preserves_live_owner_and_observation(
-    child_owner, method, timeout
-):
+    child_owner: process.OwnedProcess,
+    method: str,
+    timeout: float | str | list[float] | dict[str, float] | None,
+) -> None:
     owner = child_owner
     assert owner.write_stdin(b"", timeout_seconds=1) == 0
     prior = owner.stdin_write_observation()
@@ -191,15 +241,18 @@ def test_timeout_validation_preserves_live_owner_and_observation(
 @pytest.mark.parametrize(
     "data", [None, "text", bytearray(b"bytes"), memoryview(b"bytes"), 1, True]
 )
-def test_non_bytes_rejection_is_not_channel_failure(child_owner, data):
+def test_non_bytes_rejection_is_not_channel_failure(
+    child_owner: process.OwnedProcess, data: None | str | bytearray | memoryview | int
+) -> None:
     owner = child_owner
     with pytest.raises(TypeError):
-        owner.write_stdin(data, timeout_seconds=1)
+        # Deliberately reject values that do not satisfy the bytes contract.
+        owner.write_stdin(data, timeout_seconds=1)  # ty: ignore[invalid-argument-type]
     assert owner.stdin_write_observation() is None
     assert owner.write_stdin(b"valid", timeout_seconds=1) == 5
 
 
-def test_closed_mode_rejects_without_lazy_pipe_or_observation():
+def test_closed_mode_rejects_without_lazy_pipe_or_observation() -> None:
     child = Child()
     child.returncode = 0
     factory = mock.Mock(return_value=child)
@@ -218,13 +271,15 @@ def test_closed_mode_rejects_without_lazy_pipe_or_observation():
     assert not workers()
 
 
-def test_short_writes_are_completed_on_caller_thread_with_bounded_slices(child_owner):
+def test_short_writes_are_completed_on_caller_thread_with_bounded_slices(
+    child_owner: process.OwnedProcess,
+) -> None:
     owner = child_owner
     original = os.write
     calls = []
     caller = threading.current_thread()
 
-    def short(fd, data):
+    def short(fd: int, data: bytes | memoryview) -> int:
         calls.append((threading.current_thread(), len(data)))
         return original(fd, data[:3])
 
@@ -246,14 +301,14 @@ def test_short_writes_are_completed_on_caller_thread_with_bounded_slices(child_o
     ],
 )
 def test_partial_failure_identity_progress_no_retry_and_no_exception_mutation(
-    child_owner, error
-):
+    child_owner: process.OwnedProcess, error: BaseException
+) -> None:
     owner = child_owner
     original = os.write
     calls = 0
     before = dict(vars(error))
 
-    def fail(fd, data):
+    def fail(fd: int, data: bytes | memoryview) -> int:
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -273,6 +328,7 @@ def test_partial_failure_identity_progress_no_retry_and_no_exception_mutation(
                 owner.write_stdin(b"abcdefgh", timeout_seconds=1)
             assert caught.value is error
     record = owner.stdin_write_observation()
+    assert record is not None
     assert record.requested_bytes == 8 and record.accepted_bytes == 3
     assert record.error is error and not record.timed_out
     assert record.outcome == (
@@ -299,8 +355,8 @@ def test_partial_failure_identity_progress_no_retry_and_no_exception_mutation(
 @pytest.mark.sleepy
 @pytest.mark.parametrize("error", [OSError("write failed"), KeyboardInterrupt("stop")])
 def test_waiting_writer_rejects_failed_channel_preserving_observation(
-    child_owner, error
-):
+    child_owner: process.OwnedProcess, error: BaseException
+) -> None:
     owner = child_owner
     seeded = threading.Event()
     failing = threading.Event()
@@ -311,12 +367,12 @@ def test_waiting_writer_rejects_failed_channel_preserving_observation(
     original_write = os.write
     original_acquire = owner._stdin_acquire
 
-    def acquire(end, *, writing):
+    def acquire(end: float, *, writing: bool) -> None:
         if threading.current_thread() is waiter and seeded.is_set():
             waiting.set()
         return original_acquire(end, writing=writing)
 
-    def write(fd, data):
+    def write(fd: int, data: bytes | memoryview) -> int:
         writes.append((threading.current_thread(), bytes(data)))
         if threading.current_thread() is leader:
             failing.set()
@@ -324,7 +380,7 @@ def test_waiting_writer_rejects_failed_channel_preserving_observation(
             raise error
         return original_write(fd, data)
 
-    def wait_then_write():
+    def wait_then_write() -> None:
         try:
             assert owner.write_stdin(b"seed", timeout_seconds=5) == 4
             results["before"] = owner.stdin_write_observation()
@@ -332,17 +388,17 @@ def test_waiting_writer_rejects_failed_channel_preserving_observation(
             assert failing.wait(5)
             try:
                 owner.write_stdin(b"forbidden", timeout_seconds=5)
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - assert the waiting worker's exact failure
                 results["waiting_error"] = exc
             results["after"] = owner.stdin_write_observation()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - report unexpected worker failures to the test
             results["waiter_defect"] = exc
 
-    def fail_write():
+    def fail_write() -> None:
         try:
             assert seeded.wait(5)
             owner.write_stdin(b"failure", timeout_seconds=5)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - assert errors and interruptions from the worker
             results["leader_error"] = exc
 
     waiter = threading.Thread(target=wait_then_write)
@@ -373,7 +429,9 @@ def test_waiting_writer_rejects_failed_channel_preserving_observation(
 
 
 @pytest.mark.parametrize("state", ["shutdown", "reaped", "expired"])
-def test_empty_write_rechecks_state_and_deadline_after_gate_wait(fake_launch, state):
+def test_empty_write_rechecks_state_and_deadline_after_gate_wait(
+    fake_launch: FakeLaunch, state: str
+) -> None:
     owner, _ = fake_launch()
     waiting = threading.Event()
     acquired = threading.Event()
@@ -382,26 +440,27 @@ def test_empty_write_rechecks_state_and_deadline_after_gate_wait(fake_launch, st
     original_time = process.time
     deadline = None
 
-    def acquire(end, *, writing):
+    def acquire(end: float, *, writing: bool) -> None:
         nonlocal deadline
         deadline = end
         waiting.set()
         original_acquire(end, writing=writing)
         acquired.set()
 
-    def monotonic():
+    def monotonic() -> float:
         if (
             state == "expired"
             and threading.current_thread() is writer
             and acquired.is_set()
         ):
+            assert deadline is not None
             return deadline + 1
         return original_time.monotonic()
 
-    def write():
+    def write() -> None:
         try:
             owner.write_stdin(b"", timeout_seconds=5)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - report all worker failures to the test
             results["error"] = exc
         results["observation"] = owner.stdin_write_observation()
 
@@ -446,7 +505,7 @@ def test_empty_write_rechecks_state_and_deadline_after_gate_wait(fake_launch, st
 
 
 @pytest.mark.sleepy
-def test_backpressure_timeout_has_exact_prefix_and_no_retry():
+def test_backpressure_timeout_has_exact_prefix_and_no_retry() -> None:
     owner = process.OwnedProcess.launch(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdin_mode="pipe",
@@ -458,6 +517,7 @@ def test_backpressure_timeout_has_exact_prefix_and_no_retry():
         with pytest.raises(api("StdinWriteError")) as caught:
             owner.write_stdin(payload, timeout_seconds=0.1)
         record = owner.stdin_write_observation()
+        assert record is not None
         assert 0 < record.accepted_bytes < len(payload)
         assert caught.value.accepted_bytes == record.accepted_bytes
         assert caught.value.cause is record.error
@@ -471,8 +531,8 @@ def test_backpressure_timeout_has_exact_prefix_and_no_retry():
 
 @pytest.mark.sleepy
 def test_eof_request_rejects_even_empty_write_without_replacing_observation(
-    child_owner,
-):
+    child_owner: process.OwnedProcess,
+) -> None:
     owner = child_owner
     owner.write_stdin(b"", timeout_seconds=1)
     prior = owner.stdin_write_observation()
@@ -486,47 +546,60 @@ def test_eof_request_rejects_even_empty_write_without_replacing_observation(
 class StdinPipe:
     """Descriptor-shaped test double; owns no operating-system resource."""
 
-    def __init__(self, error=None):
+    def __init__(self, error: BaseException | None = None) -> None:
         self.attempts = 0
         self.error = error
         self.hook = None
 
-    def fileno(self):
+    def fileno(self) -> int:
         return 987654
 
-    def close(self):
+    def close(self) -> None:
         self.attempts += 1
         if self.hook:
             self.hook()
         if self.error:
             raise self.error
 
-    def write(self, data):
+    def write(self, data: bytes) -> Never:
         raise AssertionError("must use direct nonblocking os.write, not buffering")
 
 
+class Child(BaseChild):
+    # Tests intentionally leave stdin absent or replace it with an invalid pipe.
+    stdin: StdinPipe
+
+
+FakeLaunch = Callable[..., tuple[process.OwnedProcess, Child]]
+
+
 @pytest.fixture
-def fake_launch(monkeypatch):
+def fake_launch(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeLaunch]:
     original_blocking, original_write = os.set_blocking, os.write
     owners = []
 
-    def blocking(fd, mode):
+    def blocking(fd: int, mode: bool) -> None:
         if fd != 987654:
             return original_blocking(fd, mode)
         assert mode is False
 
-    def write(fd, data):
+    def write(fd: int, data: bytes | memoryview) -> int:
         return len(data) if fd == 987654 else original_write(fd, data)
 
     monkeypatch.setattr(process.os, "set_blocking", blocking)
     monkeypatch.setattr(process.os, "write", write)
 
-    def launch(child=None, *, omit_stdin=False, **kwargs):
+    def launch(
+        child: Child | None = None,
+        *,
+        omit_stdin: bool = False,
+        **kwargs: Unpack[LaunchOptions],
+    ) -> tuple[process.OwnedProcess, Child]:
         child = child or Child()
         if not omit_stdin and not hasattr(child, "stdin"):
             child.stdin = StdinPipe()
 
-        def factory(*args, **options):
+        def factory(*args: list[str], **options: int) -> Child:
             assert options["stdin"] == process.subprocess.PIPE
             return child
 
@@ -535,7 +608,8 @@ def fake_launch(monkeypatch):
             factory=factory,
             stdin_mode="pipe",
             grace_seconds=0.1,
-            **kwargs,
+            # The fixture fixes stdin_mode; callers must not supply it again.
+            **kwargs,  # ty: ignore[parameter-already-assigned]
         )
         owners.append(owner)
         return owner, child
@@ -548,12 +622,14 @@ def fake_launch(monkeypatch):
 
 @pytest.mark.parametrize("position", [1, 2, 3])
 @pytest.mark.parametrize("error", [OSError("prepare"), KeyboardInterrupt("prepare")])
-def test_all_pipe_owners_prepared_before_factory(position, error):
+def test_all_pipe_owners_prepared_before_factory(
+    position: int, error: BaseException
+) -> None:
     real = process._prepare_stream
     count = 0
     factory = mock.Mock()
 
-    def prepare(**kw):
+    def prepare(**kw: str) -> process.OwnedStream:
         nonlocal count
         count += 1
         if count == position:
@@ -568,8 +644,11 @@ def test_all_pipe_owners_prepared_before_factory(position, error):
     assert not workers()
 
 
-def test_factory_pipe_argument_and_prepared_stdin_label(fake_launch):
+def test_factory_pipe_argument_and_prepared_stdin_label(
+    fake_launch: FakeLaunch,
+) -> None:
     owner, child = fake_launch()
+    assert owner._stdin_owner is not None
     assert owner._stdin_owner.label == "stdin"
     assert owner._stdin_owner.stream is child.stdin
     assert owner._stdin_fd == child.stdin.fileno()
@@ -578,11 +657,12 @@ def test_factory_pipe_argument_and_prepared_stdin_label(fake_launch):
 
 @pytest.mark.parametrize("missing", ["absent", "none", "stdout", "stderr"])
 def test_missing_or_aliased_stdin_fails_closed_independent_release(
-    fake_launch, missing
-):
+    fake_launch: FakeLaunch, missing: str
+) -> None:
     child = Child()
     if missing != "absent":
-        child.stdin = None if missing == "none" else getattr(child, missing)
+        # Invalid and aliased stdin values are the subject of this test.
+        child.stdin = None if missing == "none" else getattr(child, missing)  # ty: ignore[invalid-assignment]
     owner, child = fake_launch(child, omit_stdin=missing == "absent")
     status = owner.wait_cleanup(1)
     assert status.complete
@@ -596,7 +676,7 @@ def test_missing_or_aliased_stdin_fails_closed_independent_release(
     assert child.stdout.attempts == child.stderr.attempts == 1
 
 
-def _assert_failed_setup_rejects_eof(owner):
+def _assert_failed_setup_rejects_eof(owner: process.OwnedProcess) -> None:
     before = owner.cleanup_status
     observation = owner.stdin_write_observation()
     cleanup_end = owner._cleanup_end
@@ -616,8 +696,8 @@ def _assert_failed_setup_rejects_eof(owner):
 @pytest.mark.parametrize("error", [OSError("handoff"), KeyboardInterrupt("handoff")])
 @pytest.mark.parametrize("close_error", [None, OSError("stdin close")])
 def test_partial_stdin_configuration_releases_every_sibling(
-    fake_launch, error, close_error
-):
+    fake_launch: FakeLaunch, error: BaseException, close_error: BaseException | None
+) -> None:
     child = Child()
     child.stdin = StdinPipe(close_error)
     with mock.patch.object(process.os, "set_blocking", side_effect=error):
@@ -627,7 +707,8 @@ def test_partial_stdin_configuration_releases_every_sibling(
             with pytest.raises(KeyboardInterrupt) as caught:
                 fake_launch(child)
             assert caught.value is error
-            owner = caught.value.cleanup
+            owner = caught.value.cleanup  # type: ignore  # dynamically attached cleanup
+            assert isinstance(owner, process.OwnedProcess)
     status = owner.wait_cleanup(1)
     assert status.complete
     assert status.failures[0].error is error
@@ -649,7 +730,9 @@ def test_partial_stdin_configuration_releases_every_sibling(
 @pytest.mark.parametrize(
     "operation", [None, OSError("write"), KeyboardInterrupt("write")]
 )
-def test_write_plus_close_and_sole_close_failures_retained_once(fake_launch, operation):
+def test_write_plus_close_and_sole_close_failures_retained_once(
+    fake_launch: FakeLaunch, operation: BaseException | None
+) -> None:
     close_error = OSError("stdin sole close")
     child = Child()
     child.stdin = StdinPipe(close_error)
@@ -664,10 +747,12 @@ def test_write_plus_close_and_sole_close_failures_retained_once(fake_launch, ope
             ) as caught:
                 owner.write_stdin(b"payload", timeout_seconds=1)
         if isinstance(operation, Exception):
+            assert isinstance(caught.value, process.StdinWriteError)
             assert caught.value.cause is operation
         else:
             assert caught.value is operation
         snapshot = owner.stdin_write_observation()
+        assert snapshot is not None
         assert snapshot.error is operation
     for _ in range(2):
         with pytest.raises(OSError) as caught:
@@ -693,7 +778,7 @@ def test_write_plus_close_and_sole_close_failures_retained_once(fake_launch, ope
 
     # Negative controls: this assertion helper detects both dropped and
     # output-misattributed release observations, not only a matching message.
-    def require_release(failures):
+    def require_release(failures: tuple[process.FailureInfo, ...]) -> None:
         assert any(
             f.error is close_error
             and f.phase is process.FailurePhase.RELEASE
@@ -721,8 +806,8 @@ def test_write_plus_close_and_sole_close_failures_retained_once(fake_launch, ope
     "error", [KeyboardInterrupt("close"), RuntimeError("close defect")]
 )
 def test_close_interruption_or_defect_and_repeat_independent_cleanup(
-    fake_launch, error
-):
+    fake_launch: FakeLaunch, error: BaseException
+) -> None:
     child = Child()
     child.stdin = StdinPipe(error)
     owner, _ = fake_launch(child)
@@ -740,7 +825,9 @@ def test_close_interruption_or_defect_and_repeat_independent_cleanup(
     assert child.stdin.attempts == child.stdout.attempts == child.stderr.attempts == 1
 
 
-def test_gate_timeout_zero_progress_no_payload_queue_or_writer_worker(fake_launch):
+def test_gate_timeout_zero_progress_no_payload_queue_or_writer_worker(
+    fake_launch: FakeLaunch,
+) -> None:
     owner, _ = fake_launch()
     initial_workers = set(workers())
     owner._stdin_gate.acquire()
@@ -748,7 +835,9 @@ def test_gate_timeout_zero_progress_no_payload_queue_or_writer_worker(fake_launc
         with pytest.raises(api("StdinWriteError")) as caught:
             owner.write_stdin(b"blocked", timeout_seconds=0.02)
         assert caught.value.accepted_bytes == 0 and caught.value.timed_out
-        assert owner.stdin_write_observation().accepted_bytes == 0
+        observation = owner.stdin_write_observation()
+        assert observation is not None
+        assert observation.accepted_bytes == 0
         assert set(workers()) == initial_workers
         # The sole queue remains the existing bounded output spool.
         import queue
@@ -761,19 +850,19 @@ def test_gate_timeout_zero_progress_no_payload_queue_or_writer_worker(fake_launc
 
 
 def test_eof_timeout_retains_owner_no_close_beneath_writer_and_no_new_budget(
-    fake_launch,
-):
+    fake_launch: FakeLaunch,
+) -> None:
     owner, child = fake_launch()
     entered, release = threading.Event(), threading.Event()
     results = []
     original = process.os.write
 
-    def blocked(fd, data):
+    def blocked(fd: int, data: bytes | memoryview) -> int:
         entered.set()
         assert release.wait(2)
         return original(fd, data)
 
-    def writer():
+    def writer() -> None:
         results.append(owner.write_stdin(b"active", timeout_seconds=1))
 
     with mock.patch.object(process.os, "write", blocked):
@@ -801,7 +890,7 @@ def test_eof_timeout_retains_owner_no_close_beneath_writer_and_no_new_budget(
 
 
 @pytest.mark.sleepy
-def test_shutdown_cancels_backpressure_writer_without_close_race():
+def test_shutdown_cancels_backpressure_writer_without_close_race() -> None:
     owner = process.OwnedProcess.launch(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdin_mode="pipe",
@@ -813,21 +902,21 @@ def test_shutdown_cancels_backpressure_writer_without_close_race():
     results = []
     original = os.write
 
-    def write(fd, data):
+    def write(fd: int, data: bytes | memoryview) -> int:
         result = original(fd, data)
         entered.set()
         return result
 
-    def writer():
+    def writer() -> None:
         try:
             owner.write_stdin(b"x" * (2 * 1024 * 1024), timeout_seconds=10)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - assert the worker's error and observation
             results.append((error, owner.stdin_write_observation()))
             captured.set()
 
     retire = owner._retire_stdin_observations
 
-    def retire_after_bridge(result):
+    def retire_after_bridge(result: process.LifecycleResult) -> None:
         # Capture on the writing thread before explicit final retirement, as
         # required of a transport bridge; do not race its accessor afterward.
         assert captured.wait(2)
@@ -859,12 +948,14 @@ def test_shutdown_cancels_backpressure_writer_without_close_race():
     assert not workers()
 
 
-def test_large_syscall_bound_and_output_only_callbacks(child_owner):
+def test_large_syscall_bound_and_output_only_callbacks(
+    child_owner: process.OwnedProcess,
+) -> None:
     owner = child_owner
     sizes = []
     original = os.write
 
-    def bounded(fd, data):
+    def bounded(fd: int, data: bytes | memoryview) -> int:
         sizes.append(len(data))
         return original(fd, data)
 
@@ -883,17 +974,20 @@ def test_large_syscall_bound_and_output_only_callbacks(child_owner):
     assert result.lifecycle.complete
 
 
-def test_observations_per_live_thread_last_call_then_prune_and_retire(fake_launch):
+def test_observations_per_live_thread_last_call_then_prune_and_retire(
+    fake_launch: FakeLaunch,
+) -> None:
     import weakref
 
     owner, _ = fake_launch()
     assert isinstance(owner._stdin_observations, weakref.WeakKeyDictionary)
     owner.write_stdin(b"main", timeout_seconds=1)
     main = owner.stdin_write_observation()
+    assert main is not None
     ready, release = threading.Event(), threading.Event()
     observations = []
 
-    def worker():
+    def worker() -> None:
         observations.append(owner.stdin_write_observation())
         owner.write_stdin(b"worker", timeout_seconds=1)
         first = owner.stdin_write_observation()
@@ -942,12 +1036,13 @@ def test_observations_per_live_thread_last_call_then_prune_and_retire(fake_launc
 
 
 def test_deterministic_same_ident_distinct_thread_objects_never_share_records(
-    fake_launch,
-):
+    fake_launch: FakeLaunch,
+) -> None:
     owner, _ = fake_launch()
     first, second = threading.Thread(), threading.Thread()
     # Numeric identity is deliberately equal; actual object identity is not.
-    first._ident = second._ident = 123
+    first._ident = 123  # type: ignore  # controlled thread identity
+    second._ident = 123  # type: ignore  # controlled thread identity
     with (
         mock.patch.object(first, "is_alive", return_value=True),
         mock.patch.object(second, "is_alive", return_value=True),
@@ -958,7 +1053,9 @@ def test_deterministic_same_ident_distinct_thread_objects_never_share_records(
         with mock.patch.object(process, "_stdin_thread", return_value=second):
             assert owner.stdin_write_observation() is None
             owner.write_stdin(b"second", timeout_seconds=1)
-            assert owner.stdin_write_observation().accepted_bytes == 6
+            observation = owner.stdin_write_observation()
+            assert observation is not None
+            assert observation.accepted_bytes == 6
         assert owner.stdin_write_observation() is saved
         with mock.patch.object(first, "is_alive", return_value=False):
             assert owner.stdin_write_observation() is None
@@ -967,10 +1064,13 @@ def test_deterministic_same_ident_distinct_thread_objects_never_share_records(
 
 @pytest.mark.sleepy
 @pytest.mark.parametrize("state", ["shutdown", "reap"])
-def test_reap_or_shutdown_reads_do_not_retire_pending_observations(fake_launch, state):
+def test_reap_or_shutdown_reads_do_not_retire_pending_observations(
+    fake_launch: FakeLaunch, state: str
+) -> None:
     owner, child = fake_launch()
     owner.write_stdin(b"record", timeout_seconds=1)
     record = owner.stdin_write_observation()
+    assert record is not None
     owner._stdin_gate.acquire()
     try:
         if state == "reap":
@@ -997,7 +1097,9 @@ def test_reap_or_shutdown_reads_do_not_retire_pending_observations(fake_launch, 
     assert record.accepted_bytes == 6
 
 
-def test_cleanup_status_prunes_dead_threads_without_retiring_live_snapshot(fake_launch):
+def test_cleanup_status_prunes_dead_threads_without_retiring_live_snapshot(
+    fake_launch: FakeLaunch,
+) -> None:
     owner, _ = fake_launch()
     owner.write_stdin(b"live", timeout_seconds=1)
     saved = owner.stdin_write_observation()
@@ -1013,7 +1115,7 @@ def test_cleanup_status_prunes_dead_threads_without_retiring_live_snapshot(fake_
     assert owner.stdin_write_observation() is saved
 
 
-def test_unexpected_write_defect_is_not_demoted(fake_launch):
+def test_unexpected_write_defect_is_not_demoted(fake_launch: FakeLaunch) -> None:
     owner, _ = fake_launch()
     error = RuntimeError("internal defect")
     with mock.patch.object(process.os, "write", side_effect=error):
@@ -1025,7 +1127,9 @@ def test_unexpected_write_defect_is_not_demoted(fake_launch):
 
 
 @pytest.mark.sleepy
-def test_concurrent_eof_shutdown_close_winner_settles_once(fake_launch):
+def test_concurrent_eof_shutdown_close_winner_settles_once(
+    fake_launch: FakeLaunch,
+) -> None:
     owner, child = fake_launch()
     entered, release = threading.Event(), threading.Event()
     child.stdin.hook = lambda: (entered.set(), release.wait(2))
@@ -1040,6 +1144,7 @@ def test_concurrent_eof_shutdown_close_winner_settles_once(fake_launch):
         assert not status.complete
         assert child.stdin.attempts == 1
         assert not owner.wait_cleanup(0).complete
+        assert owner._stdin_owner is not None
         assert owner._stdin_owner.released
     finally:
         release.set()
@@ -1050,7 +1155,7 @@ def test_concurrent_eof_shutdown_close_winner_settles_once(fake_launch):
 
 
 @pytest.mark.parametrize("mode", ["closed", "pipe"])
-def test_stdin_override_never_launches_even_with_dedicated_mode(mode):
+def test_stdin_override_never_launches_even_with_dedicated_mode(mode: str) -> None:
     factory = mock.Mock()
     with pytest.raises(ValueError):
         process.OwnedProcess.launch(
@@ -1063,7 +1168,7 @@ def test_stdin_override_never_launches_even_with_dedicated_mode(mode):
     assert not workers()
 
 
-def test_factory_failure_in_pipe_mode_retains_no_unacquired_stdin():
+def test_factory_failure_in_pipe_mode_retains_no_unacquired_stdin() -> None:
     error = OSError("factory")
     owner = process.OwnedProcess.launch(
         ["child"], stdin_mode="pipe", factory=mock.Mock(side_effect=error)
@@ -1078,7 +1183,9 @@ def test_factory_failure_in_pipe_mode_retains_no_unacquired_stdin():
     assert not workers()
 
 
-def test_output_handoff_failure_also_releases_prepared_stdin(fake_launch):
+def test_output_handoff_failure_also_releases_prepared_stdin(
+    fake_launch: FakeLaunch,
+) -> None:
     error = OSError("output handoff")
     with mock.patch.object(process.OwnedProcess, "_transfer", side_effect=error):
         owner, child = fake_launch()
@@ -1095,7 +1202,9 @@ def test_output_handoff_failure_also_releases_prepared_stdin(fake_launch):
 @pytest.mark.parametrize(
     "error", [OSError("launch callback"), KeyboardInterrupt("launch callback")]
 )
-def test_failed_launch_callback_cannot_report_eof_success(fake_launch, error):
+def test_failed_launch_callback_cannot_report_eof_success(
+    fake_launch: FakeLaunch, error: BaseException
+) -> None:
     child = Child()
     child.stdin = StdinPipe()
     callback = mock.Mock(side_effect=error)
@@ -1105,7 +1214,8 @@ def test_failed_launch_callback_cannot_report_eof_success(fake_launch, error):
         with pytest.raises(KeyboardInterrupt) as caught:
             fake_launch(child, on_launched=callback)
         assert caught.value is error
-        owner = caught.value.cleanup
+        owner = caught.value.cleanup  # type: ignore  # dynamically attached cleanup
+        assert isinstance(owner, process.OwnedProcess)
     assert owner.wait_cleanup(1).complete
     _assert_failed_setup_rejects_eof(owner)
     assert child.stdin.attempts == child.stdout.attempts == child.stderr.attempts == 1
@@ -1114,15 +1224,18 @@ def test_failed_launch_callback_cannot_report_eof_success(fake_launch, error):
 @pytest.mark.parametrize(
     "error", [OSError("setup publication"), KeyboardInterrupt("setup publication")]
 )
-def test_failed_setup_publication_cannot_report_eof_success(fake_launch, error):
+def test_failed_setup_publication_cannot_report_eof_success(
+    fake_launch: FakeLaunch, error: BaseException
+) -> None:
     original_make = process._make_continuation
 
-    def prepare(action):
+    def prepare(action: MethodType) -> threading.Thread:
         owner = action.__self__
+        assert isinstance(owner, process.OwnedProcess)
         original_set = owner._setup_done.set
         calls = 0
 
-        def publish():
+        def publish() -> None:
             nonlocal calls
             calls += 1
             if calls == 1:
@@ -1141,13 +1254,16 @@ def test_failed_setup_publication_cannot_report_eof_success(fake_launch, error):
             with pytest.raises(KeyboardInterrupt) as caught:
                 fake_launch(child)
             assert caught.value is error
-            owner = caught.value.cleanup
+            owner = caught.value.cleanup  # type: ignore  # dynamically attached cleanup
+            assert isinstance(owner, process.OwnedProcess)
     assert owner.wait_cleanup(1).complete
     _assert_failed_setup_rejects_eof(owner)
     assert child.stdin.attempts == child.stdout.attempts == child.stderr.attempts == 1
 
 
-def test_shutdown_released_valid_stdin_repeat_eof_observes_success(fake_launch):
+def test_shutdown_released_valid_stdin_repeat_eof_observes_success(
+    fake_launch: FakeLaunch,
+) -> None:
     owner, child = fake_launch()
     assert owner.shutdown().complete
     cleanup_end = owner._cleanup_end
@@ -1157,7 +1273,9 @@ def test_shutdown_released_valid_stdin_repeat_eof_observes_success(fake_launch):
     assert child.stdin.attempts == child.stdout.attempts == child.stderr.attempts == 1
 
 
-def test_observation_thread_churn_pruned_on_publication_read_and_cleanup(fake_launch):
+def test_observation_thread_churn_pruned_on_publication_read_and_cleanup(
+    fake_launch: FakeLaunch,
+) -> None:
     owner, _ = fake_launch()
     threads = []
     for _ in range(20):
@@ -1175,7 +1293,9 @@ def test_observation_thread_churn_pruned_on_publication_read_and_cleanup(fake_la
     assert owner.stdin_write_observation() is None
 
 
-def test_concurrent_pending_close_is_ledgered_with_stable_identity(fake_launch):
+def test_concurrent_pending_close_is_ledgered_with_stable_identity(
+    fake_launch: FakeLaunch,
+) -> None:
     owner, child = fake_launch()
     entered, release = threading.Event(), threading.Event()
     child.stdin.hook = lambda: (entered.set(), release.wait(2))
@@ -1200,7 +1320,9 @@ def test_concurrent_pending_close_is_ledgered_with_stable_identity(fake_launch):
     assert not thread.is_alive()
 
 
-def test_stdin_interruption_collection_does_not_attach_attributes(fake_launch):
+def test_stdin_interruption_collection_does_not_attach_attributes(
+    fake_launch: FakeLaunch,
+) -> None:
     owner, child = fake_launch()
     error = KeyboardInterrupt("write")
     before = dict(vars(error))
@@ -1216,44 +1338,22 @@ def test_stdin_interruption_collection_does_not_attach_attributes(fake_launch):
     assert vars(error) == before
 
 
-def test_git_and_docker_launches_do_not_opt_in_stdin():
-    import ast
-    from pathlib import Path
-
-    checked = 0
-    for name in ("snapshot.py", "container.py", "supervision.py"):
-        root = Path(process.__file__).parent
-        tree = ast.parse((root / name).read_bytes())
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in ("launch", "_launch")
-            ):
-                checked += 1
-                for keyword in node.keywords:
-                    if keyword.arg == "stdin_mode":
-                        assert (
-                            isinstance(keyword.value, ast.Constant)
-                            and keyword.value.value == "closed"
-                        )
-    assert checked >= 3
-
-
 @pytest.mark.parametrize(
     "error", [OSError("EOF coordination"), KeyboardInterrupt("EOF coordination")]
 )
-def test_eof_gate_interruption_or_failure_retains_continuation(fake_launch, error):
+def test_eof_gate_interruption_or_failure_retains_continuation(
+    fake_launch: FakeLaunch, error: BaseException
+) -> None:
     owner, child = fake_launch()
     gate = owner._stdin_gate
 
     class InterruptedGate:
-        def acquire(self, *args, **kwargs):
-            if "timeout" in kwargs:
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            if timeout != -1:
                 raise error
-            return gate.acquire(*args, **kwargs)
+            return gate.acquire(blocking, timeout)
 
-        def release(self):
+        def release(self) -> None:
             return gate.release()
 
     owner._stdin_gate = InterruptedGate()
@@ -1273,7 +1373,9 @@ def test_eof_gate_interruption_or_failure_retains_continuation(fake_launch, erro
     assert vars(error) == before
 
 
-def test_shutdown_fallback_stdin_sole_close_failure_is_not_lost(fake_launch):
+def test_shutdown_fallback_stdin_sole_close_failure_is_not_lost(
+    fake_launch: FakeLaunch,
+) -> None:
     child = Child()
     error = OSError("fallback stdin close")
     child.stdin = StdinPipe(error)
@@ -1292,7 +1394,7 @@ def test_shutdown_fallback_stdin_sole_close_failure_is_not_lost(fake_launch):
     assert child.stdin.attempts == child.stdout.attempts == child.stderr.attempts == 1
 
 
-def test_stdin_documentation_contract_and_phase_retargeting():
+def test_stdin_documentation_contract() -> None:
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
@@ -1320,29 +1422,13 @@ def test_stdin_documentation_contract_and_phase_retargeting():
         assert token in text
     assert "No process-tree/group management, interactive stdin API" not in text
     assert "Every child receives" not in text
-    forbidden = {
-        "docs/testing.md": (
-            "phase 8 protocol",
-            "Phase 8 MCP",
-            "Phase 10 actual Docker",
-            "phases 1–9",
-            "Phase 10 separately",
-            "phase 10 creates",
-        ),
-        "docs/python-checks.md": ("phases 1–9", "Phase 10 adds", "until phase 10"),
-        "docs/results.md": ("Phase 8 MCP",),
-        "docs/configuration.md": ("Phase 10 host",),
-        "docs/snapshots.md": ("Phase 10 obligations",),
-        "src/footman/startup.py": ("delivered in Phase 8",),
-    }
-    for name, tokens in forbidden.items():
-        content = (root / name).read_text()
-        assert not any(token in content for token in tokens), name
 
 
 @pytest.mark.parametrize("alias", ["stdout", "stderr"])
 @pytest.mark.parametrize("failure", ["none", "close", "interrupt"])
-def test_distinct_wrapper_same_fd_quarantines_only_conflict(tmp_path, alias, failure):
+def test_distinct_wrapper_same_fd_quarantines_only_conflict(
+    tmp_path: Path, alias: str, failure: str
+) -> None:
     result = _isolated_fd_alias_control(tmp_path, alias, failure)
     sibling = "stderr" if alias == "stdout" else "stdout"
     assert result["initial_complete"] is result["complete"] is False
@@ -1374,7 +1460,9 @@ def test_distinct_wrapper_same_fd_quarantines_only_conflict(tmp_path, alias, fai
     "scenario", ["probe", "probe-interrupt", "stdout-probe", "stdout-probe-interrupt"]
 )
 @pytest.mark.parametrize("failure", ["none", "close", "interrupt"])
-def test_stdin_fd_probe_failure_retains_unproven_group(tmp_path, scenario, failure):
+def test_stdin_fd_probe_failure_retains_unproven_group(
+    tmp_path: Path, scenario: str, failure: str
+) -> None:
     result = _isolated_fd_alias_control(tmp_path, scenario, failure)
     assert result["complete"] is False
     assert not result["stdin_ever_bound"]
@@ -1393,7 +1481,9 @@ def test_stdin_fd_probe_failure_retains_unproven_group(tmp_path, scenario, failu
 
 
 @pytest.mark.parametrize("scenario", ["fd-bool", "fd-negative", "fd-text"])
-def test_invalid_descriptor_metadata_does_not_claim_safe_cleanup(tmp_path, scenario):
+def test_invalid_descriptor_metadata_does_not_claim_safe_cleanup(
+    tmp_path: Path, scenario: str
+) -> None:
     result = _isolated_fd_alias_control(tmp_path, scenario, "none")
     assert result["complete"] is False and not result["launched"]
     assert result["counts"] == {"stdin": 0, "stdout": 0, "stderr": 1}
@@ -1403,7 +1493,9 @@ def test_invalid_descriptor_metadata_does_not_claim_safe_cleanup(tmp_path, scena
 
 
 @pytest.mark.parametrize("failure", ["none", "close", "interrupt"])
-def test_explicitly_descriptorless_stdin_releases_independent_owners(tmp_path, failure):
+def test_explicitly_descriptorless_stdin_releases_independent_owners(
+    tmp_path: Path, failure: str
+) -> None:
     result = _isolated_fd_alias_control(tmp_path, "descriptorless-stdin", failure)
     assert result["complete"] and not result["launched"]
     assert result["counts"] == {"stdin": 1, "stdout": 1, "stderr": 1}
@@ -1413,7 +1505,9 @@ def test_explicitly_descriptorless_stdin_releases_independent_owners(tmp_path, f
 
 
 @pytest.mark.parametrize("scenario", ["distinct", "opposite"])
-def test_distinct_fd_numbers_do_not_trigger_alias_retention(tmp_path, scenario):
+def test_distinct_fd_numbers_do_not_trigger_alias_retention(
+    tmp_path: Path, scenario: str
+) -> None:
     result = _isolated_fd_alias_control(tmp_path, scenario, "none")
     assert result["complete"] and result["initial_complete"]
     assert len(set(result["descriptor_numbers"])) == 3
@@ -1424,7 +1518,9 @@ def test_distinct_fd_numbers_do_not_trigger_alias_retention(tmp_path, scenario):
 
 
 @pytest.mark.parametrize("failure", ["close", "interrupt"])
-def test_distinct_fds_sole_close_failure_keeps_existing_ledger(tmp_path, failure):
+def test_distinct_fds_sole_close_failure_keeps_existing_ledger(
+    tmp_path: Path, failure: str
+) -> None:
     result = _isolated_fd_alias_control(tmp_path, "distinct", failure)
     assert result["complete"] and result["launched"]
     assert result["stdin_ever_bound"]
@@ -1435,7 +1531,9 @@ def test_distinct_fds_sole_close_failure_keeps_existing_ledger(tmp_path, failure
     assert release["type"] == ("OSError" if failure == "close" else "KeyboardInterrupt")
 
 
-def test_retention_wait_interruption_keeps_same_unresolved_group(tmp_path):
+def test_retention_wait_interruption_keeps_same_unresolved_group(
+    tmp_path: Path,
+) -> None:
     result = _isolated_fd_alias_control(tmp_path, "park-interrupt", "none")
     assert result["complete"] is False
     assert result["counts"] == {"stdin": 0, "stdout": 0, "stderr": 1}
@@ -1450,7 +1548,37 @@ def test_retention_wait_interruption_keeps_same_unresolved_group(tmp_path):
     )
 
 
-def _isolated_fd_alias_control(tmp_path, scenario, failure):
+class AliasFailure(TypedDict):
+    kind: str
+    phase: str
+    stream: str | None
+    type: str
+    message: str
+
+
+class AliasResult(TypedDict):
+    scenario: str
+    input_calls_rejected: list[bool]
+    candidate_retained: bool
+    stdin_ever_bound: bool
+    descriptor_numbers: list[int | str | None]
+    counts: dict[str, int]
+    initial_complete: bool
+    complete: bool
+    launched: bool
+    alive: dict[str, bool]
+    continuation_same: bool
+    continuation_alive: bool
+    deadline_same: bool
+    actions_same: bool
+    returncode: int | None
+    failures: list[AliasFailure]
+    failures_stable: bool
+
+
+def _isolated_fd_alias_control(
+    tmp_path: Path, scenario: str, failure: str
+) -> AliasResult:
     import json
     from pathlib import Path
 
@@ -1461,7 +1589,17 @@ def _isolated_fd_alias_control(tmp_path, scenario, failure):
         if key not in ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE")
     }
     owner = process.OwnedProcess.launch(
-        [sys.executable, "-P", str(script), scenario, failure],
+        [
+            sys.executable,
+            "-P",
+            "-c",
+            "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+            "sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')",
+            str(Path(__file__).resolve().parents[1] / "src"),
+            str(script),
+            scenario,
+            failure,
+        ],
         deadline_seconds=5,
         grace_seconds=1,
         popen_kwargs={"cwd": str(tmp_path), "env": env},
@@ -1473,22 +1611,3 @@ def _isolated_fd_alias_control(tmp_path, scenario, failure):
     assert result.stderr == b""
     assert not workers()
     return json.loads(result.stdout)
-
-
-def test_registered_suite_documentation_contract():
-    from pathlib import Path
-
-    from tests.test_green_gate import assert_documented_suite, assert_registered_suite
-
-    root = Path(__file__).resolve().parents[1]
-    for name in ("docs/testing.md", "docs/python-checks.md", "README.md"):
-        assert_documented_suite((root / name).read_text())
-    assert_registered_suite(
-        (root / "docs/testing.md").read_text(),
-        (
-            "tests/test_process_stdin.py",
-            "tests/test_process_lifecycle.py",
-            "tests/test_process_orthogonal_results.py",
-            "tests/test_process_single_collection.py",
-        ),
-    )

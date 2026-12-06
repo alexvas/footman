@@ -149,7 +149,7 @@ def execute(
         }
     try:
         run = RetainedRun(application.config, output)
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - release reserved output before reporting or propagating failure
         failures = CleanupFailures(error)
         failures.run(output.close, ordinary=(OSError,))
         selected = failures.complete() or error
@@ -233,7 +233,7 @@ def serve(application: ConfiguredApplication) -> int:
     primary: BaseException | None = None
     try:
         anyio.run(run, application)
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - retain interruption while restoring logging and closing handler
         primary = error
     finally:
         root.handlers = previous

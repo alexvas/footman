@@ -14,8 +14,8 @@ pytestmark = pytest.mark.process_time
 @pytest.mark.parametrize("operation", ["context", "shutdown"])
 @pytest.mark.parametrize("prior_failure", [False, True])
 def test_post_collection_join_interruption_is_new_control_flow(
-    method, operation, prior_failure
-):
+    method: str, operation: str, prior_failure: bool
+) -> None:
     child = Child()
     owner = OwnedProcess.launch(
         ["child"], factory=lambda *a, **k: child, grace_seconds=0.1
@@ -51,7 +51,7 @@ def test_post_collection_join_interruption_is_new_control_flow(
                     owner.shutdown()
             assert caught.value is interruption
             assert join.call_count == 1
-        assert interruption.cleanup is owner
+        assert interruption.cleanup is owner  # type: ignore  # dynamically attached cleanup
         assert not hasattr(interruption, "process_result")
         assert result.lifecycle.failures is snapshot
         failure = next(
@@ -69,7 +69,9 @@ def test_post_collection_join_interruption_is_new_control_flow(
         assert owner.wait_cleanup(1).complete
 
 
-def test_shutdown_new_join_interruption_does_not_replay_delivered_interruption():
+def test_shutdown_new_join_interruption_does_not_replay_delivered_interruption() -> (
+    None
+):
     child = Child()
     owner = OwnedProcess.launch(
         ["child"], factory=lambda *a, **k: child, grace_seconds=0.1
@@ -87,7 +89,7 @@ def test_shutdown_new_join_interruption_does_not_replay_delivered_interruption()
             with pytest.raises(KeyboardInterrupt) as caught:
                 owner.shutdown()
         assert caught.value is new
-        assert new.cleanup is owner
+        assert new.cleanup is owner  # type: ignore  # dynamically attached cleanup
         assert owner.cleanup_status.failures[0].error is original
         assert owner.shutdown().complete
         assert child.stdout.attempts == child.stderr.attempts == 1

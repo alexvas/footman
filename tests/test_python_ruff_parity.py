@@ -29,7 +29,7 @@ from tests.python_check_fixtures import (
     write_source,
 )
 
-SELECTED_RULES = ("E4", "E7", "E9", "F", "I", "B", "SIM115", "RUF100")
+SELECTED_RULES = ("E4", "E7", "E9", "F", "I", "B", "SIM115", "RUF100", "BLE001")
 SELECTED_PREFIXES = ("E4", "E7", "E9", "F", "I", "B")
 
 
@@ -275,6 +275,7 @@ def test_effective_ruff_settings_match_the_declared_policy(checks):
         assert code in SELECTED_RULES or code.startswith(SELECTED_PREFIXES), code
     assert "SIM115" in codes
     assert "RUF100" in codes
+    assert "BLE001" in codes
 
 
 def test_repository_pyproject_is_a_declared_configuration(checks):

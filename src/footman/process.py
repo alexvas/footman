@@ -19,17 +19,23 @@ import time
 import weakref
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Callable, Literal, Protocol, Self
+from types import TracebackType
+from typing import Callable, Literal, Protocol, Self, cast
 
 from footman.filesystem.cleanup import CleanupFailures
-from footman.filesystem.streams import OwnedStream, _bind_prepared, _prepare_stream
+from footman.filesystem.streams import (
+    Closeable,
+    OwnedStream,
+    _bind_prepared,
+    _prepare_stream,
+)
 
 
 def _new_event() -> threading.Event:
     return threading.Event()
 
 
-def _new_lock() -> Any:
+def _new_lock() -> threading.Lock:
     return threading.Lock()
 
 
@@ -446,6 +452,22 @@ def _outcome(failures: _FailureLedger, complete: bool) -> LifecycleResult:
     return failures.result(complete)
 
 
+class _ProcessHandle(Protocol):
+    """The process operations used by the lifecycle coordinator."""
+
+    def wait(self, timeout: float | None = None) -> int: ...
+
+    def terminate(self) -> None: ...
+
+    def kill(self) -> None: ...
+
+
+class _StdinGate(Protocol):
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool: ...
+
+    def release(self) -> None: ...
+
+
 class OwnedProcess:
     """Launch-centered process ownership; callers never receive pipe authority."""
 
@@ -467,8 +489,8 @@ class OwnedProcess:
     _phase_done: threading.Event
     _stopped: list[threading.Event]
     _setup_done: threading.Event
-    _lock: Any
-    _collection_claim: Any
+    _lock: threading.Lock
+    _collection_claim: threading.Lock
     _output: queue.Queue[tuple[int, bytes]]
     _tails: list[bytearray]
     _outcomes: list[StreamOutcome]
@@ -478,7 +500,7 @@ class OwnedProcess:
     _limit: int
     _grace: float
     _deadline: float | None
-    _proc: Any
+    _proc: _ProcessHandle | None
     _known_returncode: int | None
     _readers: list[threading.Thread | None]
     _started: list[bool]
@@ -491,11 +513,11 @@ class OwnedProcess:
     _duplicate_pipe: bool
     _stdin_mode: str
     _stdin_setup_complete: bool
-    _stdin_gate: Any
+    _stdin_gate: _StdinGate
     _stdin_calls: int
     _stdin_preserve_errors: set[int]
     _stdin_owner: OwnedStream | None
-    _stdin_candidate: Any
+    _stdin_candidate: Closeable | None
     _retained_outputs: list[bool]
     _stdin_fd: int | None
     _stdin_eof_deadline: float | None
@@ -509,16 +531,16 @@ class OwnedProcess:
         raise TypeError("use OwnedProcess.launch to acquire a child")
 
     @classmethod
-    def launch(
+    def launch[OptionT](
         cls,
-        argv: Any,
+        argv: list[str] | tuple[str, ...],
         *,
         grace_seconds: float = 1.0,
         deadline_seconds: float | None = None,
         capture_limit: int = 65536,
         stdin_mode: str = "closed",
-        factory: Callable[..., Any] = subprocess.Popen,
-        popen_kwargs: dict[str, Any] | None = None,
+        factory: Callable[..., _ProcessHandle] = subprocess.Popen,
+        popen_kwargs: dict[str, OptionT] | None = None,
         on_launched: Callable[[], None] | None = None,
         stop_policy: StopPolicy | None = None,
         reporter: Callable[..., None] | None = None,
@@ -728,12 +750,12 @@ class OwnedProcess:
                 self._stdin_candidate = None
                 self._stdin_release_done = False
                 self._configure_stdin(fd)
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - retain all setup failures for coordinated cleanup
                 self._ledger.record(exc, phase=FailurePhase.SETUP)
         for index in range(2):
             try:
                 self._transfer(index)
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - retain each transfer failure before cleanup
                 self._ledger.record(
                     exc, phase=FailurePhase.SETUP, stream=tuple(ProcessStream)[index]
                 )
@@ -756,7 +778,7 @@ class OwnedProcess:
             self._setup_done.set()
             with self._lock:
                 self._stdin_setup_complete = stdin_mode == "pipe"
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - settle setup and clean up before delivering failure
             self._setup_done.set()
             with self._lock:
                 if launch_callback:
@@ -770,7 +792,7 @@ class OwnedProcess:
         return self
 
     @staticmethod
-    def _pipe_descriptor(stream: Any) -> int | None:
+    def _pipe_descriptor(stream: Closeable) -> int | None:
         method = getattr(stream, "fileno", None)
         if not callable(method):
             return None
@@ -782,7 +804,7 @@ class OwnedProcess:
             raise TypeError("pipe fileno must return a nonnegative integer")
         return fd
 
-    def _check_stdin_descriptor(self, pipe: Any) -> int | None:
+    def _check_stdin_descriptor(self, pipe: Closeable) -> int | None:
         # An incompatible factory can return different fd-owning wrappers for
         # the same integer descriptor. Do not adopt a second release authority.
         # Hold the candidate through the prepared continuation before probing;
@@ -967,7 +989,7 @@ class OwnedProcess:
         assert self._stdin_owner is not None
         try:
             self._stdin_owner.close()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - publish every stdin release failure to the owner
             with self._lock:
                 self._stdin_close_error = exc
                 self._stdin_preserve_errors.add(id(exc))
@@ -1102,7 +1124,7 @@ class OwnedProcess:
         # Legacy injected clients implement bounded wait rather than poll.
         # This remains coordinator-owned observation, never adapter control.
         try:
-            return self._proc.wait(timeout=0)
+            return cast(_ProcessHandle, self._proc).wait(timeout=0)
         except subprocess.TimeoutExpired:
             return None
 
@@ -1180,7 +1202,7 @@ class OwnedProcess:
     def _reader(self, index: int) -> None:
         try:
             self._read(index)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - reader thread must publish failure and trigger cleanup
             is_read = self._reader_errors[index] is exc
             self._set_outcome(
                 index, StreamOutcome.READ_FAILED if is_read else StreamOutcome.ABORTED
@@ -1209,9 +1231,9 @@ class OwnedProcess:
         # the authority to release a descriptor-backed reader's stream.
         return not self._started[index] or self._stopped[index].is_set()
 
-    def _action(
+    def _action[ResultT](
         self,
-        action: Callable[[], Any],
+        action: Callable[[], ResultT],
         *,
         ordinary: tuple[type[Exception], ...],
         phase: FailurePhase = FailurePhase.COORDINATION,
@@ -1254,7 +1276,7 @@ class OwnedProcess:
         self._release_stdin()
 
     def _wait_child(self, timeout: float) -> None:
-        self._known_returncode = self._proc.wait(timeout=timeout)
+        self._known_returncode = cast(_ProcessHandle, self._proc).wait(timeout=timeout)
         self._reaped = True
 
     def _reap(self, end: float) -> None:
@@ -1270,7 +1292,9 @@ class OwnedProcess:
 
         self._action(wait_for_termination, ordinary=(OSError,), phase=FailurePhase.WAIT)
         if not self._reaped:
-            self._action(lambda: self._proc.kill(), ordinary=(OSError,))
+            self._action(
+                lambda: cast(_ProcessHandle, self._proc).kill(), ordinary=(OSError,)
+            )
             self._action(
                 lambda: self._wait_child(max(0, end - time.monotonic())),
                 ordinary=(OSError, subprocess.TimeoutExpired),
@@ -1308,7 +1332,7 @@ class OwnedProcess:
             ActionResult.__post_init__(observation)
             for failure in observation.failures:
                 self._record_action_failure(index, failure)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - preserve action failures and interruptions for shutdown
             # Preserve the original raised interruption before probing any
             # malformed fields, which can themselves execute user code.
             classified = _FailureLedger()
@@ -1326,7 +1350,7 @@ class OwnedProcess:
             recovered: list[BaseException] = []
             try:
                 supplied = getattr(observation, "failures", ())
-            except BaseException as field_error:
+            except BaseException as field_error:  # noqa: BLE001 - observing a custom field can itself interrupt
                 recovered.append(field_error)
                 supplied = ()
             if isinstance(supplied, (tuple, list)):
@@ -1342,7 +1366,7 @@ class OwnedProcess:
                             if isinstance(item, BaseException)
                             else getattr(item, "error", None)
                         )
-                    except BaseException as field_error:
+                    except BaseException as field_error:  # noqa: BLE001 - retain failures from custom error fields
                         error = field_error
                     if isinstance(error, BaseException):
                         recovered.append(error)
@@ -1469,7 +1493,7 @@ class OwnedProcess:
     def _terminate_if_live(self) -> None:
         if not self._terminate_attempted and self._poll_child() is None:
             self._terminate_attempted = True
-            self._proc.terminate()
+            cast(_ProcessHandle, self._proc).terminate()
 
     def _complete(self) -> bool:
         return (
@@ -1590,7 +1614,7 @@ class OwnedProcess:
             if not self._reaped:
                 try:
                     self._wait_child(0)
-                except BaseException as exc:
+                except BaseException as exc:  # noqa: BLE001 - continuation retains late reap failures
                     # Poll expiry is observation, not a new shutdown budget.
                     # Retain the first new late observation defect once, rather
                     # than accumulating failures forever for a broken factory.
@@ -1652,7 +1676,7 @@ class OwnedProcess:
             try:
                 self._phase_done.wait(max(0, self._shutdown_end - time.monotonic()))
                 break
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - retain interruptions while coordination settles
                 # An interruption while awaiting coordination belongs to this
                 # operation too. Retain it before further independent cleanup
                 # and resume only the original remaining allowance.
@@ -1730,7 +1754,7 @@ class OwnedProcess:
                 raise error
             try:
                 setattr(error, "cleanup", self)  # noqa: B010 - dynamic cleanup attachment; ty rejects direct BaseException attribute assignment
-            except BaseException as observation_error:
+            except BaseException as observation_error:  # noqa: BLE001 - preserve the primary interruption
                 # Observation only, never output. Preserve first interruption
                 # even for error classes refusing normal attribute assignment.
                 with self._lock:
@@ -1738,7 +1762,7 @@ class OwnedProcess:
                     self._status = _outcome(self._ledger, self._status.complete)
                 try:
                     object.__setattr__(error, "cleanup", self)
-                except BaseException as marker_error:
+                except BaseException as marker_error:  # noqa: BLE001 - retain failure of fallback attachment
                     with self._lock:
                         self._ledger.record(marker_error, ordinary=())
                         self._status = _outcome(self._ledger, self._status.complete)
@@ -1760,10 +1784,10 @@ class OwnedProcess:
                 setattr(error, "cleanup", self)  # noqa: B010 - dynamic cleanup attachment; ty rejects direct BaseException attribute assignment
             raise error
 
-    def _invoke_callback(
+    def _invoke_callback[ResultT](
         self,
-        callback: Callable[..., Any],
-        args: tuple[Any, ...],
+        callback: Callable[..., ResultT],
+        args: tuple[ProcessStream, bytes | StreamOutcome],
         kind: str,
         identity: ProcessStream,
         failures: _FailureLedger,
@@ -1776,22 +1800,22 @@ class OwnedProcess:
 
         try:
             callback(*args)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - arbitrary callback failures are reported, not propagated
             try:
                 if self._reporter is None:
                     logging.getLogger(__name__).warning("Process callback failed")
                 else:
                     self._reporter(exc, stream=identity, callback_kind=kind)
-            except Exception:
+            except Exception:  # noqa: BLE001 - reporter failure falls back to a diagnostic
                 try:
                     _fallback_callback_diagnostic()
-                except Exception:
+                except Exception:  # noqa: BLE001 - diagnostic failure must not replace callback handling
                     pass
-                except BaseException as interruption:
+                except BaseException as interruption:  # noqa: BLE001 - retain diagnostic interruptions
                     interrupted(interruption, FailurePhase.REPORTER)
-            except BaseException as interruption:
+            except BaseException as interruption:  # noqa: BLE001 - retain reporter interruptions
                 interrupted(interruption, FailurePhase.REPORTER)
-        except BaseException as interruption:
+        except BaseException as interruption:  # noqa: BLE001 - retain callback interruptions
             interrupted(interruption, FailurePhase.CALLBACK)
 
     def _snapshot_locked(self, lifecycle: LifecycleResult) -> ProcessResult:
@@ -1804,10 +1828,10 @@ class OwnedProcess:
             tuple(zip(ProcessStream, self._outcomes)),  # noqa: B905 - enum/outcome lengths are fixed by ProcessStream
         )
 
-    def _collect(
+    def _collect[ChunkT, EndT](
         self,
-        callback: Callable[[ProcessStream, bytes], Any] | None,
-        on_stream_end: Callable[[ProcessStream, StreamOutcome], Any] | None = None,
+        callback: Callable[[ProcessStream, bytes], ChunkT] | None,
+        on_stream_end: Callable[[ProcessStream, StreamOutcome], EndT] | None = None,
     ) -> ProcessResult:
         failures = _FailureLedger()
         notified = [False, False]
@@ -1871,7 +1895,7 @@ class OwnedProcess:
                 and self._poll_child() is None
             ):
                 time.sleep(0.01)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - collection failures require coordinated shutdown
             failures.record(exc, phase=boundary)
         with self._lock:
             for failure in failures.result(False).failures:
@@ -1932,11 +1956,11 @@ class OwnedProcess:
         self._claim_collection()
         return self._collect(None)
 
-    def stream(
+    def stream[ChunkT, EndT](
         self,
-        callback: Callable[[ProcessStream, bytes], Any],
+        callback: Callable[[ProcessStream, bytes], ChunkT],
         *,
-        on_stream_end: Callable[[ProcessStream, StreamOutcome], Any] | None = None,
+        on_stream_end: Callable[[ProcessStream, StreamOutcome], EndT] | None = None,
     ) -> ProcessResult:
         if not callable(callback) or (
             on_stream_end is not None and not callable(on_stream_end)
@@ -1949,7 +1973,12 @@ class OwnedProcess:
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         reason = "context"
         if self._collection_delivered:
             try:

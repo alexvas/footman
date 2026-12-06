@@ -15,7 +15,8 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
-from typing import get_type_hints
+from types import UnionType
+from typing import Never, get_type_hints
 
 import pytest
 
@@ -39,14 +40,28 @@ _KO = inspect.Parameter.KEYWORD_ONLY
 _EMPTY = inspect.Parameter.empty
 
 
-def _params(func: object) -> list[tuple[str, object, object]]:
+def _borrowed_close(fd: int) -> Never:
+    raise AssertionError("borrowed fd closed")
+
+
+def _params[FuncT](
+    func: FuncT,
+) -> list[
+    tuple[str, inspect._ParameterKind, type[inspect.Parameter.empty] | int | None]
+]:
+    assert callable(func)
     return [
         (parameter.name, parameter.kind, parameter.default)
         for parameter in inspect.signature(func).parameters.values()
     ]
 
 
-_DESIGN_SIGNATURES: dict[str, list[tuple[str, object, object]]] = {
+_DESIGN_SIGNATURES: dict[
+    str,
+    list[
+        tuple[str, inspect._ParameterKind, type[inspect.Parameter.empty] | int | None]
+    ],
+] = {
     "openat": [
         ("self", _POK, _EMPTY),
         ("directory_fd", _POK, _EMPTY),
@@ -83,7 +98,13 @@ _DESIGN_SIGNATURES: dict[str, list[tuple[str, object, object]]] = {
 }
 
 
-def _publication(root, ops, payload, *, owners=None):
+def _publication(
+    root: Path,
+    ops: DescriptorOps,
+    payload: bytes,
+    *,
+    owners: list[OwnedDescriptor] | None = None,
+) -> tuple[bytes, str, str]:
     observed = bytearray()
     with DirectoryDescriptor.open_secure_path(ops, root) as directory:
         if owners is not None:
@@ -119,7 +140,7 @@ def _publication(root, ops, payload, *, owners=None):
     return bytes(observed), relative, absolute
 
 
-def test_descriptor_ops_file_publication_round_trip(tmp_path):
+def test_descriptor_ops_file_publication_round_trip(tmp_path: Path) -> None:
     payload = b"\x00\xff\xe2\x98\x83body\n"
     (tmp_path / "pointer").symlink_to("published")
     assert _publication(tmp_path, PosixDescriptorOps(), payload) == (
@@ -149,7 +170,9 @@ def test_descriptor_ops_file_publication_round_trip(tmp_path):
         ("readlinkat", {"directory_fd": int | None, "name": str, "return": str}),
     ],
 )
-def test_descriptor_ops_extended_signatures(name, annotations):
+def test_descriptor_ops_extended_signatures(
+    name: str, annotations: dict[str, type | UnionType]
+) -> None:
     for interface in (DescriptorOps, PosixDescriptorOps):
         method = getattr(interface, name)
         assert _params(method) == [
@@ -207,18 +230,27 @@ _EXTENDED_CALLS = [
     "name,os_name,arguments,positional,keywords,returned", _EXTENDED_CALLS
 )
 def test_descriptor_ops_extended_delegation(
-    monkeypatch, name, os_name, arguments, positional, keywords, returned
-):
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    os_name: str,
+    arguments: tuple[int | str | bytes | bytearray | memoryview | None, ...],
+    positional: tuple[int | str | bytes | bytearray | memoryview | None, ...],
+    keywords: dict[str, int | None],
+    returned: bytes | str | int | None,
+) -> None:
     adapter = PosixDescriptorOps()
     calls = []
 
-    def external(*args, **kwargs):
+    def external(
+        *args: int | str | bytes | bytearray | memoryview | None,
+        **kwargs: int | None,
+    ) -> bytes | str | int | None:
         calls.append((args, kwargs))
         return returned
 
     with monkeypatch.context() as patches:
         patches.setattr(os, os_name, external)
-        patches.setattr(os, "close", lambda fd: pytest.fail("borrowed fd closed"))
+        patches.setattr(os, "close", _borrowed_close)
         assert getattr(adapter, name)(*arguments) is returned
     assert calls == [(positional, keywords)]
     if name == "write":
@@ -249,19 +281,24 @@ class _IOInterruption(BaseException):
     ],
 )
 def test_descriptor_ops_extended_failures_are_not_retried(
-    monkeypatch, name, os_name, arguments, error_type, code
-):
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    os_name: str,
+    arguments: tuple[int | str | memoryview | None, ...],
+    error_type: type[BaseException],
+    code: int | None,
+) -> None:
     failure = error_type("injected") if code is None else error_type(code, "injected")
     cause = ValueError("original cause")
     calls = []
 
-    def external(*args, **kwargs):
+    def external(*args: int | str | memoryview | None, **kwargs: int | None) -> Never:
         calls.append((args, kwargs))
         raise failure from cause
 
     with monkeypatch.context() as patches:
         patches.setattr(os, os_name, external)
-        patches.setattr(os, "close", lambda fd: pytest.fail("borrowed fd closed"))
+        patches.setattr(os, "close", _borrowed_close)
         with pytest.raises(error_type) as caught:
             getattr(PosixDescriptorOps(), name)(*arguments)
     assert caught.value is failure
@@ -276,7 +313,9 @@ def test_descriptor_ops_extended_failures_are_not_retried(
 @pytest.mark.parametrize(
     "case", ["operation-close", "sole-close", "interruption", "repeat"]
 )
-def test_descriptor_ops_extended_fixture_cleanup_authority(tmp_path, target_name, case):
+def test_descriptor_ops_extended_fixture_cleanup_authority(
+    tmp_path: Path, target_name: str, case: str
+) -> None:
     paths = {name: tmp_path / name for name in ("incoming", "published")}
     paths["directory"] = tmp_path
     target = paths[target_name]
@@ -293,35 +332,41 @@ def test_descriptor_ops_extended_fixture_cleanup_authority(tmp_path, target_name
 
     class Faults(PosixDescriptorOps):
         @staticmethod
-        def path(fd):
+        def path(fd: int) -> Path:
             return Path(os.readlink(f"/proc/self/fd/{fd}"))
 
-        def fault(self, fd):
+        def fault(self, fd: int) -> None:
             if self.path(fd) == target and case in {"operation-close", "interruption"}:
                 raise primary
 
-        def write(self, fd, data):
+        def write(self, fd: int, data: bytes | bytearray | memoryview) -> int:
             self.fault(fd)
             return super().write(fd, data)
 
-        def read(self, fd, count):
+        def read(self, fd: int, count: int) -> bytes:
             self.fault(fd)
             return super().read(fd, count)
 
-        def fsync(self, fd):
+        def fsync(self, fd: int) -> None:
             path = self.path(fd)
             if path == tmp_path:
                 self.fault(fd)
             traces.append(("fsync", path))
             return super().fsync(fd)
 
-        def replaceat(self, src_directory_fd, src_name, dst_directory_fd, dst_name):
+        def replaceat(
+            self,
+            src_directory_fd: int | None,
+            src_name: str,
+            dst_directory_fd: int | None,
+            dst_name: str,
+        ) -> None:
             traces.append(("replace", tmp_path))
             return super().replaceat(
                 src_directory_fd, src_name, dst_directory_fd, dst_name
             )
 
-        def close(self, fd):
+        def close(self, fd: int) -> None:
             path = self.path(fd)
             super().close(fd)
             if path not in paths.values():

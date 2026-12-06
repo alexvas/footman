@@ -20,7 +20,8 @@ it stays below every domain package.
 from __future__ import annotations
 
 import threading
-from typing import Any, Self
+from types import TracebackType
+from typing import Protocol, Self, cast
 
 from footman.filesystem.cleanup import CleanupFailures
 
@@ -28,12 +29,18 @@ _LIVE = "live"
 _RELEASED = "released"
 
 
-class OwnedStream:
+class Closeable(Protocol):
+    """The only stream operation required by the release authority."""
+
+    def close(self) -> None: ...
+
+
+class OwnedStream[StreamT: Closeable]:
     """Exclusively own one already-open fd-owning stream until release."""
 
     __slots__ = ("_stream", "_label", "_state", "_lock")
 
-    def __init__(self, stream: Any, *, label: str) -> None:
+    def __init__(self, stream: StreamT, *, label: str) -> None:
         # Validate and prepare before transfer. Rejected candidates remain
         # caller-owned; constructor failure never grants release authority.
         if not isinstance(label, str) or not label:
@@ -46,14 +53,14 @@ class OwnedStream:
         self._lock = lock
         self._label = label
         self._state = _LIVE
-        self._stream = stream
+        self._stream: StreamT | None = stream
 
     @property
-    def stream(self) -> Any:
+    def stream(self) -> StreamT:
         """Return the borrowed live stream; grants no release authority."""
         if self._state is not _LIVE:
             raise ValueError(f"stream {self._label!r} is not live")
-        return self._stream
+        return cast(StreamT, self._stream)
 
     @property
     def label(self) -> str:
@@ -74,14 +81,19 @@ class OwnedStream:
             if self._state is not _LIVE:
                 return
             self._state = _RELEASED
-            stream = self._stream
+            stream = cast(StreamT, self._stream)
         stream.close()
 
     def __enter__(self) -> Self:
         _ = self.stream
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         if exc is not None:
             # Preserve the active failure: an ordinary close failure is
             # attached as secondary diagnostic context and returning normally
@@ -99,7 +111,7 @@ class OwnedStream:
         self.close()
 
 
-def _prepare_stream(*, label: str) -> OwnedStream:
+def _prepare_stream(*, label: str) -> OwnedStream[Closeable]:
     """Prepare a private empty slot before a resource factory is invoked."""
     if not isinstance(label, str) or not label:
         raise ValueError("stream label must be a non-empty string")
@@ -112,7 +124,7 @@ def _prepare_stream(*, label: str) -> OwnedStream:
     return owner
 
 
-def _bind_prepared(owner: OwnedStream, stream: Any) -> None:
+def _bind_prepared(owner: OwnedStream[Closeable], stream: Closeable) -> None:
     """Account for a factory result using its already-prepared authority.
 
     Private escrow binding precedes fallible interface/setup validation. This

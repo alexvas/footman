@@ -2235,6 +2235,28 @@ live key:
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_fixed_base_nested_same_name_acquisition_is_detected -n 1 --dist worksteal --tb=short -q
 ```
 
+### P9 live accounting isolation
+
+Register and run these disposable controls before changing the live observer.
+They do not replace the recursive inventory or ledger mutation controls. The
+existing unpatched live command listed immediately above is reused unchanged
+for P9 validation, with historical operator evidence left in place. The
+report-selection control covers both a missing receipt and an accepted receipt
+whose directory was replaced. Neither case may open the unexpected report or
+delete its directory during reconciliation.
+
+```sh
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_fixed_base_report_selection_requires_validated_receipt -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_live_ledger_sentinel_owner_detects_in_place_report_mutation -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_loaded_invoke_does_not_descend_into_readable_opaque_history -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_live_ledger_does_not_open_opaque_prior_run -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest 'tests/test_host_acceptance_contracts.py::test_live_ledger_rejects_unaccounted_top_level_changes[addition]' 'tests/test_host_acceptance_contracts.py::test_live_ledger_rejects_unaccounted_top_level_changes[removal]' 'tests/test_host_acceptance_contracts.py::test_live_ledger_rejects_unaccounted_top_level_changes[identity-replacement]' -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_live_ledger_does_not_observe_opaque_interior_mutation -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_live_ledger_opaque_snapshot_lifecycle -n 1 --dist worksteal --tb=short -q
+```
+
+### Fixed-base acquisition measurements
+
 Measure case-owned uncontended acquisition separately from the live hold. Run
 one measurement after all other checks settle, and another under the declared
 read-only verification workload; never overlap a live-base invocation. The

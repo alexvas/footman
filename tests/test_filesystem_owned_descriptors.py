@@ -57,14 +57,20 @@ _FORBIDDEN_PATH_DERIVATION = (
 )
 
 
-def _params(func: object) -> list[tuple[str, object, object]]:
+def _params[FuncT](
+    func: FuncT,
+) -> list[
+    tuple[str, inspect._ParameterKind, type[inspect.Parameter.empty] | int | None]
+]:
+    assert callable(func)
     return [
         (parameter.name, parameter.kind, parameter.default)
         for parameter in inspect.signature(func).parameters.values()
     ]
 
 
-def _return_name(func: object) -> str:
+def _return_name[FuncT](func: FuncT) -> str:
+    assert callable(func)
     annotation = inspect.signature(func).return_annotation
     if annotation is inspect.Signature.empty:
         return "<empty>"
@@ -97,6 +103,34 @@ class _RecordingOps:
         self.close_error: BaseException | None = None
         self.close_errors: dict[int, BaseException] = {}
         self.before_close = None
+
+    def openat(
+        self, directory_fd: int | None, name: str, flags: int, mode: int = 0
+    ) -> int:
+        raise AssertionError("unexpected openat on a synthetic descriptor")
+
+    def fstat(self, fd: int) -> os.stat_result:
+        raise AssertionError("unexpected fstat on a synthetic descriptor")
+
+    def fchmod(self, fd: int, mode: int) -> None:
+        raise AssertionError("unexpected fchmod on a synthetic descriptor")
+
+    def mkdirat(self, directory_fd: int, name: str, mode: int) -> None:
+        raise AssertionError("unexpected mkdirat on a synthetic descriptor")
+
+    def statat(
+        self, directory_fd: int, name: str, *, follow_symlinks: bool
+    ) -> os.stat_result:
+        raise AssertionError("unexpected statat on a synthetic descriptor")
+
+    def listdir(self, fd: int) -> list[str]:
+        raise AssertionError("unexpected listdir on a synthetic descriptor")
+
+    def unlinkat(self, directory_fd: int, name: str) -> None:
+        raise AssertionError("unexpected unlinkat on a synthetic descriptor")
+
+    def rmdirat(self, directory_fd: int, name: str) -> None:
+        raise AssertionError("unexpected rmdirat on a synthetic descriptor")
 
     def close(self, fd: int) -> None:
         self.calls.append(("close", fd))
@@ -189,14 +223,16 @@ class OwnedDescriptorConstructionTests(unittest.TestCase):
         for bad in ("3", 3.0, None, object()):
             with self.subTest(fd=bad):
                 with self.assertRaises(DescriptorError):
-                    OwnedDescriptor(self.ops, bad, label="entry")
+                    # The invalid descriptor exercises runtime validation.
+                    OwnedDescriptor(self.ops, bad, label="entry")  # ty: ignore[invalid-argument-type]
         self.assertEqual(self.ops.calls, [])
 
     def test_rejects_empty_or_non_string_label_before_accepting_ownership(self) -> None:
         for bad in ("", None, 7, object()):
             with self.subTest(label=bad):
                 with self.assertRaises(DescriptorError):
-                    OwnedDescriptor(self.ops, _LIVE_FD, label=bad)
+                    # The invalid label exercises runtime validation.
+                    OwnedDescriptor(self.ops, _LIVE_FD, label=bad)  # ty: ignore[invalid-argument-type]
         self.assertEqual(self.ops.calls, [])
 
     def test_invalid_label_leaves_the_callers_descriptor_open(self) -> None:

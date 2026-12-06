@@ -3,6 +3,7 @@
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from unittest import mock
 
 import pytest
@@ -17,7 +18,12 @@ from tests.test_process_stream_outcomes import Pipe
 pytestmark = pytest.mark.process_time
 
 
-def collect(owner, method, callback=None, end=None):
+def collect(
+    owner: OwnedProcess,
+    method: str,
+    callback: Callable[[process.ProcessStream, bytes], None] | None = None,
+    end: Callable[[process.ProcessStream, process.StreamOutcome], None] | None = None,
+) -> ProcessResult:
     return (
         owner.capture()
         if method == "capture"
@@ -27,7 +33,9 @@ def collect(owner, method, callback=None, end=None):
 
 @pytest.mark.parametrize("method", ["capture", "stream"])
 @pytest.mark.parametrize("kind", [OSError, ValueError, KeyboardInterrupt])
-def test_operation_failure_identity_and_bounded_known_output(method, kind):
+def test_operation_failure_identity_and_bounded_known_output(
+    method: str, kind: type[BaseException]
+) -> None:
     child = Child()
     error = kind("operation observation")
     owner = OwnedProcess.launch(
@@ -63,7 +71,9 @@ def test_operation_failure_identity_and_bounded_known_output(method, kind):
 
 @pytest.mark.parametrize("method", ["capture", "stream"])
 @pytest.mark.parametrize("kind", [OSError, RuntimeError, KeyboardInterrupt])
-def test_reader_failure_retains_clean_sibling_output_and_exact_authority(method, kind):
+def test_reader_failure_retains_clean_sibling_output_and_exact_authority(
+    method: str, kind: type[BaseException]
+) -> None:
     release = threading.Event()
     error = kind("read")
     child = OutcomeChild(
@@ -103,7 +113,9 @@ def test_reader_failure_retains_clean_sibling_output_and_exact_authority(method,
 
 @pytest.mark.parametrize("method", ["capture", "stream"])
 @pytest.mark.parametrize("kind", [OSError, RuntimeError, KeyboardInterrupt])
-def test_wait_failure_retains_bounded_output_and_known_returncode(method, kind):
+def test_wait_failure_retains_bounded_output_and_known_returncode(
+    method: str, kind: type[BaseException]
+) -> None:
     child = Child()
     error = kind("wait")
     owner = OwnedProcess.launch(
@@ -141,19 +153,21 @@ def test_wait_failure_retains_bounded_output_and_known_returncode(method, kind):
 @pytest.mark.sleepy
 @pytest.mark.parametrize("method", ["capture", "stream"])
 @pytest.mark.real_process_time
-def test_real_live_reader_value_and_late_release_are_isolated(method):
+def test_real_live_reader_value_and_late_release_are_isolated(method: str) -> None:
     entered, release_reader, reader_returned = (threading.Event() for _ in range(3))
     late_error = OSError("late release defect")
     original_read, original_close = OwnedProcess._read_chunk, OwnedStream.close
     start_supervisor = OwnedProcess._start_supervisor
     children = []
 
-    def factory(*args, **kwargs):
-        child = subprocess.Popen(*args, **kwargs)
+    def factory(
+        argv: list[str], *, stdin: int, stdout: int, stderr: int
+    ) -> subprocess.Popen[bytes]:
+        child = subprocess.Popen(argv, stdin=stdin, stdout=stdout, stderr=stderr)
         children.append(child)
         return child
 
-    def read(owner, index):
+    def read(owner: OwnedProcess, index: int) -> bytes | None:
         if index == 0:
             entered.set()
             assert release_reader.wait(5), "test-controlled live reader leaked"
@@ -161,14 +175,14 @@ def test_real_live_reader_value_and_late_release_are_isolated(method):
             return b"late output"
         return original_read(owner, index)
 
-    def close(owner):
+    def close(owner: OwnedStream) -> None:
         if owner.label == "stdout":
             assert reader_returned.is_set(), "descriptor released beneath live reader"
             original_close(owner)
             raise late_error
         return original_close(owner)
 
-    def after_child_exit(owner):
+    def after_child_exit(owner: OwnedProcess) -> None:
         # Isolate the live-reader boundary, not scheduling of terminate/kill
         # and reap inside a 50 ms shutdown allowance. Reap the finite fixture
         # through its sole owner before activating the short deadline.
@@ -210,6 +224,8 @@ def test_real_live_reader_value_and_late_release_are_isolated(method):
             )
             if method == "stream":
                 assert len(ends) == 2 and set(ends) == set(snapshot.stream_outcomes)
+            assert children[0].stdout is not None
+            assert children[0].stderr is not None
             assert not children[0].stdout.closed and children[0].returncode is not None
             assert not owner.wait_cleanup(0.01).complete
             delivered_notes = tuple(getattr(error, "__notes__", ()))

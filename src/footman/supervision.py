@@ -79,7 +79,7 @@ class ContainerCleanup:
             self._deadline = context.deadline
             try:
                 self._thread.start()
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - settle action and retain thread-start interruptions
                 self._record(error)
                 self._finished.set()
 
@@ -126,7 +126,7 @@ class ContainerCleanup:
                     operation.result = owner.stream(
                         operation.collector.chunk, on_stream_end=operation.collector.end
                     )
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - reconcile helper lifecycle before delivering failure
                 boundary_error = error
             result = operation.result
             if result is not None:
@@ -221,19 +221,19 @@ class ContainerCleanup:
                             raise ContainerError(
                                 "unexpected removal confirmation output"
                             )
-                except BaseException as error:
+                except BaseException as error:  # noqa: BLE001 - retain helper failure and continue independent confirmation
                     operation.failure = error
                     self._record(error)
                     try:
                         diagnostic = str(error)
-                    except BaseException as rendering_error:
+                    except BaseException as rendering_error:  # noqa: BLE001 - retain even interrupted diagnostic rendering
                         self._record(rendering_error)
                         diagnostic = "cleanup diagnostic rendering unavailable"
                     operation.diagnostics.append(diagnostic)
                     # Independent confirmation follows ordinary rm failures.
                     # Interruption and defects remain authoritative, but do not
                     # grant permission to forget a known external resource.
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - worker publishes any failure before marking completion
             self._record(error)
         finally:
             self._finished.set()
@@ -309,7 +309,7 @@ class RunSupervisor:
             self.execution.execute(
                 startup, command, startup_end=startup_end, command_end=command_end
             )
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - reconcile known resources before delivering interruption
             primary = error
         failures = CleanupFailures(primary)
         self.failure = primary

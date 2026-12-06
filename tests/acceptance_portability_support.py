@@ -1230,7 +1230,7 @@ def exercise_loss(worker, tmp, stage):
                     stream.name, outcome.name
                 ),
             )
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - report collection thread failures to the scenario
             collection_errors.append(error)
 
     ready = tmp / (
@@ -1745,7 +1745,7 @@ def _resource_matrix(
         try:
             _ = self.fd
             live = True
-        except Exception:
+        except Exception:  # noqa: BLE001 - probe whether the descriptor is accessible before close
             live = False
         original_close(self)
         if live:
@@ -1811,12 +1811,12 @@ def _resource_matrix(
                 journal.finish()
             else:
                 p.retain_evidence(destination, manifest, parser, argv)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - assert exact injected failure after independent cleanup
             caught = error
         if journal is not None:
             try:
                 journal.finish()
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - assert repeat cleanup retains the same interruption
                 primitives.check(
                     error is caught, "repeat journal cleanup changed retained failure"
                 )
@@ -1834,7 +1834,7 @@ def _resource_matrix(
     def live(owner):
         try:
             _ = owner.fd
-        except Exception:
+        except Exception:  # noqa: BLE001 - probe descriptor accessibility after cleanup
             return False
         return True
 
@@ -1929,7 +1929,7 @@ def _process_matrix(tmp, fault, action=None, after_successes=0):
                 )
             else:
                 action()
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - inspect interruption identity and settle all owners
             caught = error
         for owner in acquired:
             primitives.check(

@@ -2,6 +2,8 @@
 
 import io
 import threading
+from collections.abc import Callable
+from typing import Never
 from unittest import mock
 
 import pytest
@@ -17,8 +19,11 @@ pytestmark = pytest.mark.process_time
 @pytest.mark.parametrize("close_kind", [None, OSError, RuntimeError, KeyboardInterrupt])
 @pytest.mark.parametrize("position", [0, 1])
 def test_coordination_wait_interruption_retains_lifecycle_and_independent_cleanup(
-    method, kind, close_kind, position
-):
+    method: str,
+    kind: type[BaseException],
+    close_kind: type[BaseException] | None,
+    position: int,
+) -> None:
     error = kind("coordinator interrupted")
     close_error = close_kind("release failure") if close_kind is not None else None
     child = Child()
@@ -27,7 +32,7 @@ def test_coordination_wait_interruption_retains_lifecycle_and_independent_cleanu
     release = threading.Event()
     original_close = pipe.close
 
-    def close():
+    def close() -> None:
         assert release.wait(2), "test-controlled cleanup was not released"
         original_close()
 
@@ -38,7 +43,7 @@ def test_coordination_wait_interruption_retains_lifecycle_and_independent_cleanu
     original_wait = owner._phase_done.wait
     interrupted = False
 
-    def wait(timeout=None):
+    def wait(timeout: float | None = None) -> bool:
         nonlocal interrupted
         if not interrupted:
             interrupted = True
@@ -72,21 +77,21 @@ def test_coordination_wait_interruption_retains_lifecycle_and_independent_cleanu
 
 
 class DescriptorlessPipe:
-    def __init__(self, error=None):
+    def __init__(self, error: BaseException | None = None) -> None:
         self.entered = threading.Event()
         self.release = threading.Event()
         self.close_attempts = 0
         self.error = error
 
-    def fileno(self):
+    def fileno(self) -> Never:
         raise io.UnsupportedOperation("no descriptor")
 
-    def read(self, count):
+    def read(self, count: int) -> bytes:
         self.entered.set()
         assert self.release.wait(5), "controlled descriptor-less reader leaked"
         return b""
 
-    def close(self):
+    def close(self) -> None:
         self.close_attempts += 1
         self.release.set()
         if self.error is not None:
@@ -98,14 +103,17 @@ class DescriptorlessPipe:
 @pytest.mark.parametrize("close_kind", [None, OSError, RuntimeError, KeyboardInterrupt])
 @pytest.mark.parametrize("position", [0, 1])
 def test_known_descriptorless_fileno_rejection_allows_sole_unblocking_release(
-    primary_kind, close_kind, position
-):
+    primary_kind: type[BaseException] | None,
+    close_kind: type[BaseException] | None,
+    position: int,
+) -> None:
     error = close_kind("release failure") if close_kind is not None else None
     primary = primary_kind("operation failure") if primary_kind is not None else None
     pipes = [DescriptorlessPipe(), DescriptorlessPipe()]
     pipes[position].error = error
     child = Child()
-    child.stdout, child.stderr = pipes
+    # This adapter deliberately substitutes different stream implementations.
+    child.stdout, child.stderr = pipes  # ty: ignore[invalid-assignment]
     owner = OwnedProcess.launch(
         ["child"], factory=lambda *a, **k: child, grace_seconds=0.1
     )
@@ -117,7 +125,7 @@ def test_known_descriptorless_fileno_rejection_allows_sole_unblocking_release(
         # settled result, not the earlier snapshot, for final precedence.
         result = owner.wait_cleanup(1)
         assert result.complete
-        assert child.stdout.close_attempts == child.stderr.close_attempts == 1
+        assert pipes[0].close_attempts == pipes[1].close_attempts == 1
         selected = result.failures[0].error if result.failures else None
         if primary_kind is KeyboardInterrupt:
             assert selected is primary
@@ -139,20 +147,20 @@ def test_known_descriptorless_fileno_rejection_allows_sole_unblocking_release(
         assert owner.wait_cleanup(1).complete
 
 
-def test_first_reader_failure_cannot_release_sibling_during_launch_setup():
+def test_first_reader_failure_cannot_release_sibling_during_launch_setup() -> None:
     child = Child()
     error = OSError("first reader failed")
     entered = threading.Event()
     original_start = OwnedProcess._start_reader
     original_read = OwnedProcess._read_chunk
 
-    def read(owner, index):
+    def read(owner: OwnedProcess, index: int) -> bytes | None:
         if index == 0:
             entered.set()
             raise error
         return original_read(owner, index)
 
-    def start(owner, index):
+    def start(owner: OwnedProcess, index: int) -> None:
         original_start(owner, index)
         if index == 0:
             assert entered.wait(1)
@@ -182,9 +190,10 @@ def test_first_reader_failure_cannot_release_sibling_during_launch_setup():
         assert child.stdout.attempts == child.stderr.attempts == 1
 
 
-def test_descriptorless_text_factory_seam_is_normalized_to_bounded_bytes():
+def test_descriptorless_text_factory_seam_is_normalized_to_bounded_bytes() -> None:
     child = Child()
-    child.stdout, child.stderr = io.StringIO("stdout"), io.StringIO("stderr")
+    # Exercise text streams at the deliberately flexible factory boundary.
+    child.stdout, child.stderr = io.StringIO("stdout"), io.StringIO("stderr")  # ty: ignore[invalid-assignment]
     owner = OwnedProcess.launch(
         ["child"],
         factory=lambda *a, **k: child,
@@ -201,7 +210,7 @@ def test_descriptorless_text_factory_seam_is_normalized_to_bounded_bytes():
         assert owner.wait_cleanup(1).complete
 
 
-def test_wait_and_release_errors_expose_distinct_typed_diagnostic_context():
+def test_wait_and_release_errors_expose_distinct_typed_diagnostic_context() -> None:
     """Equal error text must not collapse WAIT and RELEASE provenance."""
     observations = []
     for source in ("wait", "release"):
@@ -210,7 +219,12 @@ def test_wait_and_release_errors_expose_distinct_typed_diagnostic_context():
         original_wait = child.wait
         failed = False
 
-        def wait(timeout=None, error=error, original_wait=original_wait, source=source):
+        def wait(
+            timeout: float | None = None,
+            error: OSError = error,
+            original_wait: Callable[[float | None], int] = original_wait,
+            source: str = source,
+        ) -> int:
             nonlocal failed
             if source == "wait" and not failed:
                 failed = True
@@ -253,14 +267,17 @@ def test_wait_and_release_errors_expose_distinct_typed_diagnostic_context():
 
 
 @pytest.mark.parametrize("kind", [None, OSError, RuntimeError, KeyboardInterrupt])
-def test_wait_only_factory_observation_preserves_failure_and_independent_cleanup(kind):
+def test_wait_only_factory_observation_preserves_failure_and_independent_cleanup(
+    kind: type[BaseException] | None,
+) -> None:
     child = Child()
-    child.poll = None
+    # Model a wait-only adapter without a callable poll method.
+    child.poll = None  # ty: ignore[invalid-assignment]
     error = kind("observation failure") if kind is not None else None
     original = child.wait
     raised = False
 
-    def wait(timeout=None):
+    def wait(timeout: float | None = None) -> int:
         nonlocal raised
         if error is not None and timeout == 0 and not raised:
             raised = True

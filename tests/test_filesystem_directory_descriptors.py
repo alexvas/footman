@@ -15,6 +15,7 @@ import inspect
 import os
 import stat
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -56,14 +57,20 @@ def _file_stat(uid: int | None = None) -> os.stat_result:
     return os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, owner, 0, 0, 0, 0, 0))
 
 
-def _params(func: object) -> list[tuple[str, object, object]]:
+def _params[FuncT](
+    func: FuncT,
+) -> list[
+    tuple[str, inspect._ParameterKind, type[inspect.Parameter.empty] | int | None]
+]:
+    assert callable(func)
     return [
         (parameter.name, parameter.kind, parameter.default)
         for parameter in inspect.signature(func).parameters.values()
     ]
 
 
-def _return_name(func: object) -> str:
+def _return_name[FuncT](func: FuncT) -> str:
+    assert callable(func)
     annotation = inspect.signature(func).return_annotation
     if annotation is inspect.Signature.empty:
         return "<empty>"
@@ -233,7 +240,7 @@ def _override_child_stat(ops: _FakeOps, stat_result: os.stat_result) -> None:
     """Make every later ``openat`` report *stat_result* for its descriptor."""
     original_open = ops.openat
 
-    def openat(directory_fd, name, flags, mode=0):
+    def openat(directory_fd: int | None, name: str, flags: int, mode: int = 0) -> int:
         fd = original_open(directory_fd, name, flags, mode)
         ops._stats[fd] = stat_result
         return fd
@@ -314,7 +321,9 @@ class SecureWalkTests(unittest.TestCase):
         ops.fstat_errors.clear()
         original_open = ops.openat
 
-        def openat(directory_fd, name, flags, mode=0):
+        def openat(
+            directory_fd: int | None, name: str, flags: int, mode: int = 0
+        ) -> int:
             fd = original_open(directory_fd, name, flags, mode)
             if name == "b":
                 ops._stats[fd] = _file_stat()
@@ -333,7 +342,9 @@ class SecureWalkTests(unittest.TestCase):
         ops2 = _FakeOps()
         original_open = ops2.openat
 
-        def openat(directory_fd, name, flags, mode=0):
+        def openat(
+            directory_fd: int | None, name: str, flags: int, mode: int = 0
+        ) -> int:
             fd = original_open(directory_fd, name, flags, mode)
             if name == "b":
                 ops2._stats[fd] = _dir_stat(uid=foreign)
@@ -348,7 +359,9 @@ class SecureWalkTests(unittest.TestCase):
         ops3 = _FakeOps()
         original_open3 = ops3.openat
 
-        def openat3(directory_fd, name, flags, mode=0):
+        def openat3(
+            directory_fd: int | None, name: str, flags: int, mode: int = 0
+        ) -> int:
             fd = original_open3(directory_fd, name, flags, mode)
             if name == "b":
                 ops3._stats[fd] = _dir_stat(uid=foreign)
@@ -390,8 +403,14 @@ class DirectoryOwnerDiagnosticsTests(unittest.TestCase):
                 real_validate = DirectoryDescriptor._validate
 
                 def validate(
-                    owner, *, require_owner, captured=captured, check=real_validate
-                ):
+                    owner: DirectoryDescriptor,
+                    *,
+                    require_owner: bool,
+                    captured: dict[
+                        str, DirectoryDescriptor | UnsafeDescriptorError
+                    ] = captured,
+                    check: Callable[..., None] = real_validate,
+                ) -> None:
                     captured["owner"] = owner
                     try:
                         check(owner, require_owner=require_owner)
@@ -553,7 +572,9 @@ class ChildDirectoryTests(unittest.TestCase):
         parent = _adopt_parent(ops)
         original_open = ops.openat
 
-        def openat(directory_fd, name, flags, mode=0):
+        def openat(
+            directory_fd: int | None, name: str, flags: int, mode: int = 0
+        ) -> int:
             fd = original_open(directory_fd, name, flags, mode)
             ops._stats[fd] = _file_stat()
             return fd
@@ -603,7 +624,9 @@ class ChildDirectoryTests(unittest.TestCase):
         parent = _adopt_parent(ops)
         original_open = ops.openat
 
-        def openat(directory_fd, name, flags, mode=0):
+        def openat(
+            directory_fd: int | None, name: str, flags: int, mode: int = 0
+        ) -> int:
             fd = original_open(directory_fd, name, flags, mode)
             ops._stats[fd] = _dir_stat(uid=os.geteuid() + 1)
             return fd
@@ -641,7 +664,7 @@ class LabelValidationTests(unittest.TestCase):
                         DirectoryDescriptor.open_secure_path(
                             ops,
                             path,
-                            label=label,  # type: ignore[arg-type]
+                            label=label,  # ty: ignore[invalid-argument-type]
                         )
                     self.assertEqual(ops.calls, [])
                     self.assertEqual(ops.open_fds, set())
@@ -692,7 +715,7 @@ class LabelValidationTests(unittest.TestCase):
                     DirectoryDescriptor.adopt(
                         ops,
                         fd,
-                        label=label,  # type: ignore[arg-type]
+                        label=label,  # ty: ignore[invalid-argument-type]
                     )
                 self.assertIn(fd, ops.open_fds)
                 self.assertEqual(_close_calls(ops), [])

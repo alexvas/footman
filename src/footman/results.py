@@ -54,7 +54,7 @@ def _error(error: BaseException | None) -> dict[str, Any] | None:
     formatting_failure: str | None = None
     try:
         raw = str(error).encode("utf-8", errors="backslashreplace")
-    except Exception as formatting:
+    except Exception as formatting:  # noqa: BLE001 - broken exception formatting must not prevent diagnostics
         formatting_failure = type(formatting).__name__
         raw = b"diagnostic message unavailable"
     return {
@@ -325,7 +325,7 @@ class Manifest:
             try:
                 _write_all(owner.fd, encoded)
                 os.fsync(owner.fd)
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - close the temporary owner even after interruption
                 primary = error
             failures = CleanupFailures(primary)
             failures.run(owner.close, ordinary=(OSError,))
@@ -593,7 +593,7 @@ class RetainedRun:
             )
             self.failure = self.supervisor.failure
             primary = self.failure
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - retain failures and interruptions until run cleanup completes
             primary = error
             self.failure = error
             self._interrupted = not isinstance(error, Exception)
@@ -621,7 +621,7 @@ class RetainedRun:
             selected = failures.complete() or primary
             if selected is not None:
                 self.failure = selected
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - retain cleanup interruption through final publication
             self.failure = error
             self._interrupted = not isinstance(error, Exception)
         command_result = (
@@ -661,7 +661,7 @@ class RetainedRun:
         publication.run(self.output.close, ordinary=(OSError,))
         try:
             self.failure = publication.complete() or self.failure
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - construct response before propagating interruption
             self.failure = error
             self._interrupted = not isinstance(error, Exception)
         self.response = {

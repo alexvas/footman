@@ -934,11 +934,11 @@ def test_pool_uses_available_capacity(tmp_path, case):
                             assert released_child
                             assert len(set(third_ops.slot_names)) <= capacity
                             third_entered.append(True)
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - retain callback failure before closing child stdin
                 failures.append(error)
                 try:
                     child.close_stdin(timeout_seconds=1)
-                except BaseException as cleanup:
+                except BaseException as cleanup:  # noqa: BLE001 - report independent cleanup failures
                     failures.append(cleanup)
 
     argv = [sys.executable, "-u", "-c", POOL_CHILD, str(directory), str(capacity)]
@@ -1125,7 +1125,7 @@ def test_pool_checks_deadline_before_entry(tmp_path, case):
             assert value is None
             if case == "interruption-close":
                 raise interruption
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - assert exact operation or interruption identity
         caught = error
     assert ("acquired", "slot") in ops.events
     if late:
@@ -2473,7 +2473,7 @@ def test_session_workers_share_admission(tmp_path, case, monkeypatch):
                                 )
                                 == b"entered"
                             )
-                    except Exception as error:
+                    except Exception as error:  # noqa: BLE001 - preserve callback failures for the test
                         failures.append(error)
 
             with OwnedProcess.launch(
@@ -2938,7 +2938,7 @@ def test_worker_installation_uses_session_admission(
                                     / ("progress-" + event["worker"]),
                                     b"go",
                                 )
-                        except Exception as error:
+                        except Exception as error:  # noqa: BLE001 - retain callback failures for the test
                             errors.append(error)
 
                 with OwnedProcess.launch(
@@ -3306,7 +3306,7 @@ def test_host_preparation_uses_session_admission(
                                         / ("released-" + event["worker"]),
                                         b"go",
                                     )
-                        except Exception as error:
+                        except Exception as error:  # noqa: BLE001 - retain callback failures for the test
                             errors.append(error)
 
                 with OwnedProcess.launch(
@@ -3717,7 +3717,7 @@ def test_host_wrapper_uses_session_admission(
                                     / ("released-" + event["worker"]),
                                     b"go",
                                 )
-                        except Exception as error:
+                        except Exception as error:  # noqa: BLE001 - retain callback failures for the test
                             errors.append(error)
 
                 with OwnedProcess.launch(

@@ -980,7 +980,7 @@ def _execute_prepared_host_leg(leg):
             not any(counts[name] for name in ("skipped", "xfailed", "xpassed")),
             "host skip policy failed",
         )
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - retain leg failure while reconciling and publishing evidence
         primary = error
     failures = CleanupFailures(primary)
 
@@ -1059,7 +1059,7 @@ def _execute_prepared_host_leg(leg):
         )
     try:
         selected = failures.complete()
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - publish the leg report before propagating interruption
         selected = error
     if selected is None:
         selected = primary

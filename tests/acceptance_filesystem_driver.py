@@ -285,7 +285,7 @@ def _child(request, root, observation):
     primary = None
     try:
         status = _invoke(request, root, ops)
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - publish observed cleanup before propagating child failure
         primary = error
     failure = (
         None

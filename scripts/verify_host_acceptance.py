@@ -237,7 +237,7 @@ class _Core:
     def load(self, path):
         return self.read(path, lambda data: json.loads(data, object_pairs_hook=_unique))
 
-    def write_child(self, parent, name, data):
+    def write_child(self, parent, name, data, *, public=False):
         name = parent.child_basename(name)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         label = "host orchestration evidence"
@@ -248,12 +248,15 @@ class _Core:
                 count = self.ops.write(owner.fd, remaining)
                 _require(count > 0, "evidence write made no progress")
                 remaining = remaining[count:]
+            if public:
+                # Set the final mode on the owned inode, independent of umask.
+                self.ops.fchmod(owner.fd, 0o644)
             self.ops.fsync(owner.fd)
         self.ops.fsync(parent.fd)
 
-    def write(self, path, data):
+    def write(self, path, data, *, public=False):
         with self.Directory.open_secure_path(self.ops, path.parent) as parent:
-            self.write_child(parent, path.name, data)
+            self.write_child(parent, path.name, data, public=public)
 
     def retain_streams(self, directory, prefix, stdout, stderr):
         from footman.filesystem.cleanup import CleanupFailures
@@ -263,7 +266,9 @@ class _Core:
         for name, payload in (("stdout", stdout), ("stderr", stderr)):
             path = directory / (prefix + name + ".txt")
             failures.run(
-                lambda path=path, payload=payload: self.write(path, payload),
+                lambda path=path, payload=payload: self.write(
+                    path, payload, public=True
+                ),
                 ordinary=(Exception,),
             )
             paths[name + "_path"] = str(path)
@@ -272,13 +277,15 @@ class _Core:
             raise selected
         return paths
 
-    def mkdir(self, path):
+    def mkdir(self, path, *, searchable=False):
         # Only the fixed base is shared; the new child capability is still
         # validated by create_directory with its owner-required default.
         with self.Directory.open_secure_path(
             self.ops, path.parent, require_owner=path.parent != Path(_RESULTS_BASE)
         ) as parent:
-            with parent.create_directory(path.name, mode=0o700):
+            with parent.create_directory(
+                path.name, mode=0o755 if searchable else 0o700
+            ):
                 pass
 
     def publish(self, run, report):
@@ -287,7 +294,7 @@ class _Core:
         replaced = False
         try:
             with self.Directory.open_secure_path(self.ops, run) as directory:
-                self.write_child(directory, temporary, data)
+                self.write_child(directory, temporary, data, public=True)
                 self.ops.replaceat(directory.fd, temporary, directory.fd, "report.json")
                 replaced = True
                 self.ops.fsync(directory.fd)
@@ -573,7 +580,7 @@ class _Core:
                 and all(ends.get(s) is self.Outcome.EOF for s in self.Stream),
                 "incomplete helper output/cleanup",
             )
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - preserve command failure through evidence retention
             primary = error
         # The owner alone performs shutdown/reaping. Observing its status after
         # a failed stream/exit neither retries cleanup nor invents a child code.
@@ -634,7 +641,7 @@ class _Core:
                     "stdout": out,
                     "stderr": err,
                 }
-            except Exception as attachment_error:
+            except Exception as attachment_error:  # noqa: BLE001 - attachment failure must not replace the primary
                 attach_secondary(error, [attachment_error])
             raise
         return status, out, err
@@ -825,7 +832,7 @@ def _execute_prepared_leg(leg):
     primary = None
     try:
         result = runner._execute_prepared_host_leg(leg)
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - verify runner identity before propagating leg failure
         primary = error
     failures = CleanupFailures(primary)
     failures.run(
@@ -1046,7 +1053,7 @@ def main(argv=None):
         ),
         "evidence must be outside identity roots",
     )
-    core.mkdir(run)
+    core.mkdir(run, searchable=True)
     print(str(run), flush=True)
     report = {
         "schema_version": 1,
@@ -1154,13 +1161,13 @@ def main(argv=None):
                     report["preparation_outcomes"].append(preparation)
                     stage = "leg-directory"
                     try:
-                        core.mkdir(directory)
+                        core.mkdir(directory, searchable=True)
                         stage = "workspace-directory"
                         core.mkdir(workspace)
                         stage = "host-directory"
                         core.mkdir(host)
                         stage = "evidence-directory"
-                        core.mkdir(evidence)
+                        core.mkdir(evidence, searchable=True)
                         if case:
                             stage = "expectation-input"
                             override = {
@@ -1287,7 +1294,7 @@ def main(argv=None):
             "inputs changed during orchestration",
         )
         report["state"] = "final"
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - reconcile and publish final report before propagating interruption
         primary = error
         if first is None:
             first = next(

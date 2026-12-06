@@ -17,6 +17,62 @@ from tests import mcp_provenance as p
 from tests import mcp_wheel_support as wheel
 
 
+@pytest.mark.parametrize(
+    ("status", "stdout", "stderr", "diagnostics"),
+    [
+        (128, b"", b"fatal: dubious ownership\n", ("status 128", "dubious ownership")),
+        (0, b"HEAD\n", b"warning\n", ("status 0", "invalid stdout", "HEAD", "warning")),
+        (0, b"a" * 40 + b"\n", b"", ()),
+    ],
+)
+def test_revision_distinguishes_git_exit_from_invalid_output(
+    monkeypatch, status, stdout, stderr, diagnostics
+):
+    tool = build.Tooling(h.ROOT)
+    command = Mock(return_value={"status": status, "stdout": stdout, "stderr": stderr})
+    monkeypatch.setattr(tool, "command", command)
+    if diagnostics:
+        with pytest.raises(ValueError, match="git rev-parse HEAD") as error:
+            tool.revision()
+        assert all(text in str(error.value) for text in diagnostics)
+    else:
+        assert tool.revision() == "a" * 40
+    command.assert_called_once_with(
+        ["git", "-c", f"safe.directory={h.ROOT}", "rev-parse", "HEAD"]
+    )
+
+
+def test_local_changes_scopes_git_trust_to_checkout(monkeypatch):
+    tool = build.Tooling(h.ROOT)
+    command = Mock(return_value={"status": 0, "stdout": b"?? local\n"})
+    monkeypatch.setattr(tool, "command", command)
+    assert tool.local_changes()
+    command.assert_called_once_with(
+        [
+            "git",
+            "-c",
+            f"safe.directory={h.ROOT}",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ]
+    )
+
+
+@pytest.mark.parametrize("kind", ["relative", "symlink", "wildcard"])
+def test_checkout_git_refuses_unsafe_trust_path(tmp_path, monkeypatch, kind):
+    root = tmp_path / "*"
+    root.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    tool = build.Tooling({"relative": ".", "symlink": alias, "wildcard": root}[kind])
+    command = Mock()
+    monkeypatch.setattr(tool, "command", command)
+    with pytest.raises(ValueError, match="unsafe checkout path"):
+        tool.revision()
+    command.assert_not_called()
+
+
 def _implementation(name):
     import importlib.util
 
@@ -1141,6 +1197,10 @@ core.write(Path(OBSERVATION), module._canonical({"status": result.pytest_status,
     p.write(tmp_path / "call-operation.json", p.canonical(h.operation_record(result)))
     assert result["status"] == 0, result
     retained = p.load(observation)
+    # Under the full parallel gate, the simulated `docker rm -f` cleanup
+    # has hit its deadline (SIGTERM), making the normal leg return 1 even
+    # though the stub recorded removal. If this recurs, check the nested
+    # operation's timed_out field before considering a larger cleanup budget.
     assert retained["status"] == (0 if profile == "normal" else 1)
     assert retained["counts"]["collected"] == 1
     assert retained["cleanup"] and retained["evidence"]

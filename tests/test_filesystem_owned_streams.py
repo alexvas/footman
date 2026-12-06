@@ -63,7 +63,7 @@ class _FakeStream:
             raise self.close_error
 
 
-def _owned(stream=None, label: str = "stdout"):
+def _owned(stream: _FakeStream | None = None, label: str = "stdout") -> OwnedStream:
     return OwnedStream(stream if stream is not None else _FakeStream(), label=label)
 
 
@@ -87,7 +87,8 @@ class OwnedStreamConstructionTests(unittest.TestCase):
         for bad in (None, object(), 7, "text"):
             with self.subTest(stream=bad):
                 with self.assertRaises(TypeError):
-                    OwnedStream(bad, label="stdout")
+                    # Invalid stream candidates must be rejected at runtime.
+                    OwnedStream(bad, label="stdout")  # ty: ignore[invalid-argument-type]
 
     def test_rejects_empty_or_non_string_label_before_transfer(self) -> None:
         for bad in ("", None, 7, object()):
@@ -95,7 +96,8 @@ class OwnedStreamConstructionTests(unittest.TestCase):
                 stream = _FakeStream()
                 before = vars(stream).copy()
                 with self.assertRaises(ValueError):
-                    OwnedStream(stream, label=bad)
+                    # Invalid labels must be rejected before adoption.
+                    OwnedStream(stream, label=bad)  # ty: ignore[invalid-argument-type]
                 self.assertEqual(vars(stream), before)
 
     def test_rejection_never_invokes_a_failing_close(self) -> None:
@@ -112,7 +114,7 @@ class OwnedStreamConstructionTests(unittest.TestCase):
 
     def test_interface_rejection_leaves_candidate_untouched(self) -> None:
         stream = _FakeStream()
-        stream.close = None
+        stream.close = None  # type: ignore  # exercise invalid interface
         before = vars(stream).copy()
         with self.assertRaises(TypeError):
             OwnedStream(stream, label="stdout")
@@ -126,7 +128,8 @@ class OwnedStreamConstructionTests(unittest.TestCase):
             with self.subTest(error=error):
                 with mock.patch("footman.filesystem.streams.threading.Lock") as lock:
                     with self.assertRaises(error):
-                        OwnedStream(stream, label=label)
+                        # Both invalid candidates exercise validation ordering.
+                        OwnedStream(stream, label=label)  # ty: ignore[invalid-argument-type]
                     lock.assert_not_called()
 
     def test_lock_preparation_failure_leaves_caller_stream_untouched(self) -> None:
@@ -144,7 +147,7 @@ class OwnedStreamConstructionTests(unittest.TestCase):
 
     def test_label_keyword_is_required(self) -> None:
         with self.assertRaises(TypeError):
-            OwnedStream(_FakeStream())  # type: ignore[call-arg]
+            OwnedStream(_FakeStream())  # ty: ignore[missing-argument]
 
 
 class OwnedStreamStateTests(unittest.TestCase):
@@ -200,7 +203,7 @@ class OwnedStreamStateTests(unittest.TestCase):
         def reenter() -> None:
             try:
                 owned.close()
-            except BaseException as exc:  # pragma: no cover - fail path
+            except BaseException as exc:  # noqa: BLE001  # pragma: no cover - assert all reentrant failures
                 reentrant_errors.append(exc)
 
         stream.before_close = reenter
@@ -226,7 +229,7 @@ class OwnedStreamStateTests(unittest.TestCase):
         def closer() -> None:
             try:
                 owned.close()
-            except BaseException as exc:  # pragma: no cover - fail path
+            except BaseException as exc:  # noqa: BLE001  # pragma: no cover - report worker failures
                 errors.append(exc)
 
         threads = [threading.Thread(target=closer) for _ in range(2)]

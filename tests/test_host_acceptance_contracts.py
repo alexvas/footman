@@ -6040,7 +6040,7 @@ def test_retained_results_sentinel_has_independent_once_only_cleanup(
                 )
                 assert set(ledger.claims) == {"prior-run-sentinel"}
             ledger.finish()
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - assert exact retained failure including interruption
             assert expected is not None and error is expected
         else:
             assert expected is None
@@ -9187,7 +9187,7 @@ def test_results_quiescence_barrier_latches_before_preservation_and_keeps_indepe
     failures.run(sibling.finish, ordinary=(Exception,))
     try:
         result = failures.complete()
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - assert exact selected interruption or failure
         result = error
     assert result is selected
     with pytest.raises(BaseException) as repeated:

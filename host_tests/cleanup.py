@@ -613,7 +613,7 @@ class CleanupFlow:
         )
         try:
             self.failure = failures.complete() or primary
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - retain interruption in the cleanup result before rethrowing
             self.failure = error
         if self.failure is not None:
             raise self.failure

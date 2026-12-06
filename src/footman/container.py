@@ -76,7 +76,7 @@ class InfrastructureCollector:
         if self.failure is None:
             try:
                 self._retain(summary, data)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - retain collector defects outside diagnostic-only callbacks
                 # Ordinary process callbacks are diagnostic-only. This explicit
                 # domain failure remains authoritative even after a zero exit.
                 self.failure = error
@@ -215,7 +215,7 @@ class ContainerExecution:
             try:
                 if parser is not None and stream is ProcessStream.STDOUT:
                     parser.feed(data)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - retain parser failures while continuing stream collection
                 if sink_failure is None:
                     sink_failure = error
             if sink_failure is not None:
@@ -223,7 +223,7 @@ class ContainerExecution:
             try:
                 if sink is not None:
                     sink(stream, data)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - retain arbitrary sink failure outside the callback
                 sink_failure = error
 
         def end(stream: ProcessStream, outcome: StreamOutcome) -> None:
@@ -232,7 +232,7 @@ class ContainerExecution:
             try:
                 if on_stream_end is not None:
                     on_stream_end(stream, outcome)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - retain terminal callback failure for the operation
                 if sink_failure is None:
                     sink_failure = error
 

@@ -16,34 +16,44 @@ import threading
 import time
 import traceback
 import weakref
+from collections.abc import Callable
+from types import MethodType
 
 import footman.process as process
 
 
 class Stream:
-    def __init__(self, name, descriptor, counts, *, close_error=None, probe_error=None):
+    def __init__(
+        self,
+        name: str,
+        descriptor: int | str | None,
+        counts: dict[str, int],
+        *,
+        close_error: BaseException | None = None,
+        probe_error: BaseException | None = None,
+    ) -> None:
         self.name = name
         self.descriptor = descriptor
         self.counts = counts
         self.close_error = close_error
         self.probe_error = probe_error
 
-    def fileno(self):
+    def fileno(self) -> int | str:
         if self.probe_error:
             raise self.probe_error
         if self.descriptor is None:
             raise io.UnsupportedOperation("synthetic descriptorless stream")
         return self.descriptor
 
-    def read(self, size):
+    def read(self, size: int) -> bytes:
         return b""
 
-    def close(self):
+    def close(self) -> None:
         self.counts[self.name] += 1
         if self.close_error:
             raise self.close_error
 
-    def __del__(self):
+    def __del__(self) -> None:
         # Model a wrapper whose finalizer could close an old descriptor number.
         # Already-released synthetic streams have nothing left to finalize.
         if self.counts[self.name] == 0:
@@ -51,30 +61,31 @@ class Stream:
 
 
 class Child:
-    def __init__(self, stdout, stderr, stdin):
+    def __init__(self, stdout: Stream, stderr: Stream, stdin: Stream) -> None:
         self.stdout, self.stderr, self.stdin = stdout, stderr, stdin
         self.returncode = None
         self.actions = []
 
-    def poll(self):
+    def poll(self) -> int | None:
         return self.returncode
 
-    def terminate(self):
+    def terminate(self) -> None:
         self.actions.append("terminate")
         self.returncode = -15
 
-    def kill(self):
+    def kill(self) -> None:
         self.actions.append("kill")
         self.returncode = -9
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: float | None = None) -> int:
         self.actions.append("wait")
         if self.returncode is None:
-            raise process.subprocess.TimeoutExpired("synthetic", timeout)
+            # Preserve the supplied synthetic timeout, including None.
+            raise process.subprocess.TimeoutExpired("synthetic", timeout)  # ty: ignore[invalid-argument-type]
         return self.returncode
 
 
-def main():
+def main() -> None:
     scenario, failure_name = sys.argv[1:]
     counts = dict(stdout=0, stderr=0, stdin=0)
     failure = {
@@ -127,11 +138,11 @@ def main():
     }
     # Real OS I/O never uses the synthetic numbers. These seams affect this
     # fixture alone; the outer pytest child still uses its real process owner.
-    process.os.set_blocking = lambda fd, blocking: None
+    process.os.set_blocking = lambda fd, blocking: None  # ty: ignore[invalid-assignment]
     if scenario in ("distinct", "opposite"):
         # Distinct descriptors may identify the same inode/open description
         # (dup or opposite pipe ends). Only integer-fd equality is an alias.
-        process.os.fstat = lambda fd: os.stat_result(
+        process.os.fstat = lambda fd: os.stat_result(  # ty: ignore[invalid-assignment]
             (0, 42, 1, 1, 1000, 1000, 0, 0, 0, 0)
         )
     process.OwnedProcess._read_chunk = lambda self, index: b""
@@ -140,12 +151,14 @@ def main():
     if scenario == "park-interrupt":
         original_make = process._make_continuation
 
-        def make(action):
+        def make(action: Callable[[], None]) -> threading.Thread:
+            assert isinstance(action, MethodType)
             prepared_owner = action.__self__
+            assert isinstance(prepared_owner, process.OwnedProcess)
             original_wait = prepared_owner._finished.wait
             interrupted = False
 
-            def wait(timeout=None):
+            def wait(timeout: float | None = None) -> bool:
                 nonlocal interrupted
                 if (
                     threading.current_thread() is prepared_owner._continuation
@@ -158,7 +171,8 @@ def main():
             prepared_owner._finished.wait = wait
             return original_make(action)
 
-        process._make_continuation = make
+        # Replace the factory for this isolated fault-injection scenario.
+        process._make_continuation = make  # ty: ignore[invalid-assignment]
     owner = None
     try:
         owner = process.OwnedProcess.launch(
@@ -205,7 +219,8 @@ def main():
             else:
                 input_calls_rejected.append(False)
     retained = {name: reference() for name, reference in refs.items()}
-    child.stdin = child.stdout = child.stderr = None
+    # Drop precisely these strong references to test fail-closed retention.
+    child.stdin = child.stdout = child.stderr = None  # ty: ignore[invalid-assignment]
     del stdin, stdout, stderr, retained
     # Do not let exception-frame locals accidentally supply the strong
     # references whose deliberate retention this control is meant to prove.
@@ -216,9 +231,12 @@ def main():
         scenario=scenario,
         input_calls_rejected=input_calls_rejected,
         candidate_retained=owner._stdin_candidate is refs["stdin"](),
-        stdin_ever_bound=owner._stdin_owner._stream is not None,
+        # Retention scenarios intentionally inspect potentially absent owners and
+        # weak references without introducing new long-lived strong references.
+        stdin_ever_bound=owner._stdin_owner._stream is not None,  # ty: ignore[missing-union-attribute]
         descriptor_numbers=[
-            refs[name]().descriptor for name in ("stdout", "stderr", "stdin")
+            refs[name]().descriptor  # ty: ignore[missing-union-attribute]
+            for name in ("stdout", "stderr", "stdin")
         ],
         counts=counts,
         initial_complete=initial.complete,

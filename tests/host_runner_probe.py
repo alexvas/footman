@@ -363,7 +363,7 @@ def run():
 
     try:
         anyio.run(scenario)
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - reconcile probe evidence and cleanup before propagating
         primary = error
     failures = CleanupFailures(primary)
 

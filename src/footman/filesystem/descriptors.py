@@ -24,6 +24,7 @@ import errno
 import os
 import stat
 from collections.abc import Callable
+from types import TracebackType
 from typing import TYPE_CHECKING, Self
 
 from footman.filesystem.cleanup import CleanupFailures
@@ -43,11 +44,18 @@ _LIVE = "live"
 _TRANSFERRED = "transferred"
 _RELEASED = "released"
 
+
+class _AuthorityToken:
+    """Identity-only marker for the private directory construction gate."""
+
+    __slots__ = ()
+
+
 # The unexported authority token gates directory construction.  Only the
 # module-internal seams hold it, so a direct ``DirectoryDescriptor(...)`` call
 # is rejected before ownership transfers.
-_AUTHORITY = object()
-_DENIED = object()
+_AUTHORITY = _AuthorityToken()
+_DENIED = _AuthorityToken()
 
 _DIR_FLAGS = (
     os.O_RDONLY
@@ -78,7 +86,7 @@ class UnsafeDescriptorError(DescriptorError):
     """A descriptor is a symlink, non-directory, foreign-owned, or otherwise unsafe."""
 
 
-def _validate_label(label: object) -> str:
+def _validate_label[LabelT](label: LabelT) -> str:
     """Return *label* when it is a non-empty string, else raise.
 
     Factories resolve their effective label before touching the filesystem and
@@ -158,7 +166,12 @@ class OwnedDescriptor:
         _ = self.fd
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         if exc is not None:
             # Preserve the active failure: an ordinary close failure is
             # attached as secondary diagnostic context and returning normally
@@ -176,7 +189,9 @@ class OwnedDescriptor:
         self.close()
 
 
-def _attempt_release(action: Callable[[], object], primary: BaseException) -> None:
+def _attempt_release[ResultT](
+    action: Callable[[], ResultT], primary: BaseException
+) -> None:
     """Attempt *action* once, preserving *primary* under shared precedence.
 
     Returns normally when *primary* stays authoritative.  Raises when a
@@ -225,7 +240,7 @@ class DirectoryDescriptor(OwnedDescriptor):
         fd: int,
         *,
         label: str,
-        _authority: object = _DENIED,
+        _authority: _AuthorityToken = _DENIED,
     ) -> None:
         if _authority is not _AUTHORITY:
             raise TypeError(

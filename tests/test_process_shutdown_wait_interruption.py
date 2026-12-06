@@ -16,15 +16,15 @@ pytestmark = pytest.mark.process_time
 @pytest.mark.parametrize("operation", ["shutdown", "context"])
 @pytest.mark.real_process_time
 def test_incomplete_collection_wait_interruption_without_continuation_publication(
-    method, operation
-):
+    method: str, operation: str
+) -> None:
     child = Child()
     owner, pipe = stalled(process, child)
     paused, resume = threading.Event(), threading.Event()
     original_publish = owner._publish
     interruption = KeyboardInterrupt("new phase wait interruption")
 
-    def publish(complete):
+    def publish(complete: bool) -> None:
         original_publish(complete)
         paused.set()
         assert resume.wait(5), "test-controlled continuation was not released"
@@ -54,7 +54,7 @@ def test_incomplete_collection_wait_interruption_without_continuation_publicatio
                             pass
                 assert caught.value is interruption
                 assert wait.call_count == 1
-            assert interruption.cleanup is owner
+            assert interruption.cleanup is owner  # type: ignore  # dynamically attached cleanup
             assert not hasattr(interruption, "process_result")
             assert not owner.cleanup_status.complete
             failure = next(

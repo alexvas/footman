@@ -355,17 +355,35 @@ class Tooling(AcceptanceInputs):
         require(record["cleanup_complete"], "incomplete tooling cleanup")
         return record
 
-    def revision(self):
-        record = self.command(["git", "rev-parse", "HEAD"])
+    def _checkout_git(self, *args):
+        root = str(self.root)
         require(
-            record["status"] == 0
-            and re.fullmatch(rb"[0-9a-f]{40,64}\n?", record["stdout"]),
-            "unresolved repository revision",
+            self.root.is_absolute()
+            and self.root.resolve(strict=True) == self.root
+            and not root.endswith("/*"),
+            "unsafe checkout path for Git ownership exception",
         )
-        return record["stdout"].decode().strip()
+        # Command-line config is protected Git configuration. Trust only the
+        # checked checkout for this invocation, not caller-supplied Git config.
+        return self.command(["git", "-c", f"safe.directory={root}", *args])
+
+    def revision(self):
+        record = self._checkout_git("rev-parse", "HEAD")
+        status, stdout, stderr = record["status"], record["stdout"], record["stderr"]
+        if status != 0:
+            raise ValueError(
+                f"unresolved repository revision: git rev-parse HEAD exited with "
+                f"status {status}; stderr={stderr!r}"
+            )
+        require(
+            re.fullmatch(rb"[0-9a-f]{40,64}\n?", stdout),
+            f"unresolved repository revision: git rev-parse HEAD exited with status 0 "
+            f"but returned invalid stdout={stdout!r}; stderr={stderr!r}",
+        )
+        return stdout.decode().strip()
 
     def local_changes(self):
-        record = self.command(["git", "status", "--porcelain", "--untracked-files=all"])
+        record = self._checkout_git("status", "--porcelain", "--untracked-files=all")
         require(record["status"] == 0, "Git local-change observation failed")
         return bool(record["stdout"])
 

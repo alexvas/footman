@@ -8,7 +8,9 @@ from tests.test_process_failure_snapshot import Child, Pipe
 pytestmark = pytest.mark.process_time
 
 
-def test_cross_owner_delivery_keeps_separate_values_without_exception_snapshots():
+def test_cross_owner_delivery_keeps_separate_values_without_exception_snapshots() -> (
+    None
+):
     error = OSError("helper release failed")
     helper = Child(error)
     parent = Child()

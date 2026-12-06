@@ -25,7 +25,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     try:
         return serve(application)
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - CLI boundary reports ordinary failures without corrupting stdout
         print(
             diagnostic("".join(traceback.format_exception(error)).rstrip("\n")),
             file=sys.stderr,

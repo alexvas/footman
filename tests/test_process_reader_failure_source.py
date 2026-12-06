@@ -2,11 +2,18 @@
 
 import threading
 from dataclasses import FrozenInstanceError
+from typing import Never
 from unittest import mock
 
 import pytest
 
-from footman.process import OwnedProcess, ProcessStream, StreamOutcome
+from footman.process import (
+    LifecycleResult,
+    OwnedProcess,
+    ProcessResult,
+    ProcessStream,
+    StreamOutcome,
+)
 from tests.test_process_stream_outcomes import Child, Pipe
 
 pytestmark = pytest.mark.process_time
@@ -16,8 +23,8 @@ pytestmark = pytest.mark.process_time
 @pytest.mark.parametrize("position", [0, 1])
 @pytest.mark.parametrize("kind", [OSError, RuntimeError, KeyboardInterrupt])
 def test_winning_read_error_preserves_identity_and_records_stream(
-    method, position, kind
-):
+    method: str, position: int, kind: type[BaseException]
+) -> None:
     error = kind("read failure")
     ready = threading.Event()
     pipes = [Pipe([b"stdout"], gate=ready), Pipe([b"stderr"], gate=ready)]
@@ -31,7 +38,7 @@ def test_winning_read_error_preserves_identity_and_records_stream(
     )
     try:
 
-        def collect():
+        def collect() -> ProcessResult:
             return (
                 owner.capture()
                 if method == "capture"
@@ -57,23 +64,25 @@ def test_winning_read_error_preserves_identity_and_records_stream(
             selected.phase.name == "READ"
             and selected.stream is tuple(ProcessStream)[position]
         )
-        assert (
-            selected.kind.name
-            == {
-                OSError: "ORDINARY",
-                RuntimeError: "UNEXPECTED",
-                KeyboardInterrupt: "INTERRUPTION",
-            }[kind]
-        )
+        expected_kinds: dict[type[BaseException], str] = {
+            OSError: "ORDINARY",
+            RuntimeError: "UNEXPECTED",
+            KeyboardInterrupt: "INTERRUPTION",
+        }
+        assert selected.kind.name == expected_kinds[kind]
         with pytest.raises(FrozenInstanceError):
-            selected.stream = None
+            selected.stream = None  # type: ignore  # frozen result must reject writes
+
+        def no_replay(stream: ProcessStream, data: bytes) -> Never:
+            raise AssertionError("no byte replay")
+
         with pytest.raises(RuntimeError):
-            owner.stream(lambda *args: pytest.fail("no byte replay"))
+            owner.stream(no_replay)
         assert owner.cleanup_status.failures[0] == selected
         calls = []
         interruption = KeyboardInterrupt("rejected subscriber")
 
-        def interrupt(*args):
+        def interrupt(*args: ProcessStream | StreamOutcome) -> Never:
             calls.append(True)
             raise interruption
 
@@ -90,8 +99,8 @@ def test_winning_read_error_preserves_identity_and_records_stream(
 @pytest.mark.parametrize("same_object", [False, True])
 @pytest.mark.parametrize("position", [0, 1])
 def test_join_defect_has_join_context_even_if_exception_object_is_reused(
-    position, same_object
-):
+    position: int, same_object: bool
+) -> None:
     reader_error = OSError("read failure")
     join_error = reader_error if same_object else OSError("join defect")
     ready = threading.Event()
@@ -102,7 +111,7 @@ def test_join_defect_has_join_context_even_if_exception_object_is_reused(
     original = OwnedProcess._join_reader
     injected = False
 
-    def join(owner, index, timeout):
+    def join(owner: OwnedProcess, index: int, timeout: float) -> None:
         nonlocal injected
         if index == position and not injected:
             injected = True
@@ -136,8 +145,8 @@ def test_join_defect_has_join_context_even_if_exception_object_is_reused(
 
 @pytest.mark.parametrize("winner_position", [0, 1])
 def test_competing_read_errors_identify_selected_reader_not_stream_order(
-    winner_position,
-):
+    winner_position: int,
+) -> None:
     ready, recorded = threading.Event(), threading.Barrier(2)
     errors = [OSError("ordinary read"), OSError("ordinary read")]
     errors[winner_position] = RuntimeError("unexpected read defect")
@@ -145,13 +154,16 @@ def test_competing_read_errors_identify_selected_reader_not_stream_order(
     child = Child(stdout=pipes[0], stderr=pipes[1])
     original = OwnedProcess._shutdown
 
-    def shutdown(owner, *args, **kwargs):
-        if (
-            threading.current_thread() in owner._readers
-            and kwargs.get("reason") == "reader"
-        ):
+    def shutdown(
+        owner: OwnedProcess,
+        *,
+        primary: BaseException | None = None,
+        reason: str,
+        deliver: bool = True,
+    ) -> LifecycleResult:
+        if threading.current_thread() in owner._readers and reason == "reader":
             recorded.wait(1)
-        return original(owner, *args, **kwargs)
+        return original(owner, primary=primary, reason=reason, deliver=deliver)
 
     owner = None
     try:
@@ -181,7 +193,7 @@ def test_competing_read_errors_identify_selected_reader_not_stream_order(
         assert all(pipe.close_attempts == 1 for pipe in pipes)
 
 
-def test_successful_result_has_no_selected_failure_or_parallel_reader_source():
+def test_successful_result_has_no_selected_failure_or_parallel_reader_source() -> None:
     child = Child(stdout=Pipe([b"stdout"]), stderr=Pipe([b"stderr"]))
     owner = OwnedProcess.launch(
         ["child"], factory=lambda *a, **k: child, grace_seconds=0.1

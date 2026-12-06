@@ -2,7 +2,9 @@
 
 import inspect
 import threading
+from collections.abc import Callable, Iterable
 from dataclasses import FrozenInstanceError
+from typing import Never
 from unittest import mock
 
 import pytest
@@ -14,7 +16,13 @@ pytestmark = pytest.mark.process_time
 
 
 class Pipe:
-    def __init__(self, chunks=(), *, gate=None, error=None):
+    def __init__(
+        self,
+        chunks: Iterable[bytes] = (),
+        *,
+        gate: threading.Event | None = None,
+        error: BaseException | None = None,
+    ) -> None:
         self.chunks = list(chunks)
         self.gate = gate
         self.error = error
@@ -23,7 +31,7 @@ class Pipe:
         self.close_attempts = 0
         self.read_attempts = 0
 
-    def read(self, size):
+    def read(self, size: int) -> bytes:
         self.read_attempts += 1
         if self.chunks:
             return self.chunks.pop(0)
@@ -35,48 +43,50 @@ class Pipe:
             raise self.error
         return b""
 
-    def close(self):
+    def close(self) -> None:
         self.close_attempts += 1
 
 
 class Child:
-    def __init__(self, stdout=None, stderr=None):
+    def __init__(self, stdout: Pipe | None = None, stderr: Pipe | None = None) -> None:
         self.stdout = stdout if stdout is not None else Pipe([b"out"])
         self.stderr = stderr if stderr is not None else Pipe([b"err"])
         self.returncode = 7
         self.wait_attempts = 0
 
-    def poll(self):
+    def poll(self) -> int:
         return self.returncode
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: float | None = None) -> int:
         self.wait_attempts += 1
         return self.returncode
 
-    def terminate(self):
+    def terminate(self) -> None:
         self.returncode = -15
 
-    def kill(self):
+    def kill(self) -> None:
         self.returncode = -9
 
 
-def enums():
+def enums() -> tuple[type[process.ProcessStream], type[process.StreamOutcome]]:
     assert hasattr(process, "ProcessStream"), "missing typed stream identities"
     assert hasattr(process, "StreamOutcome"), "missing retained stream outcomes"
     return process.ProcessStream, process.StreamOutcome
 
 
-def launch(child, **kwargs):
+def launch(
+    child: Child, *, reporter: Callable[..., None] | None = None
+) -> OwnedProcess:
     return OwnedProcess.launch(
         ["child"],
         factory=lambda *a, **k: child,
         grace_seconds=0.1,
         capture_limit=8,
-        **kwargs,
+        reporter=reporter,
     )
 
 
-def test_exact_enum_members_and_keyword_only_end_callback():
+def test_exact_enum_members_and_keyword_only_end_callback() -> None:
     stream, outcome = enums()
     assert tuple(stream.__members__) == ("STDOUT", "STDERR")
     assert tuple(outcome.__members__) == ("PENDING", "EOF", "READ_FAILED", "ABORTED")
@@ -88,7 +98,7 @@ def test_exact_enum_members_and_keyword_only_end_callback():
 
 
 @pytest.mark.parametrize("method", ["capture", "stream"])
-def test_success_has_immutable_ordered_terminal_outcomes(method):
+def test_success_has_immutable_ordered_terminal_outcomes(method: str) -> None:
     stream, outcome = enums()
     child = Child()
     owner = launch(child)
@@ -108,7 +118,7 @@ def test_success_has_immutable_ordered_terminal_outcomes(method):
             result.stream_outcomes == expected and type(result.stream_outcomes) is tuple
         )
         with pytest.raises(FrozenInstanceError):
-            result.stream_outcomes = ()
+            result.stream_outcomes = ()  # type: ignore  # frozen result must reject writes
         assert (result.stdout, result.stderr, result.returncode) == (b"out", b"err", 7)
         if method == "stream":
             assert sorted(chunks, key=lambda item: item[0].name) == [
@@ -124,7 +134,9 @@ def test_success_has_immutable_ordered_terminal_outcomes(method):
 
 @pytest.mark.parametrize("completion_first", [False, True])
 @pytest.mark.parametrize("fail_end", [False, True])
-def test_registration_completion_race_and_chunk_before_end(completion_first, fail_end):
+def test_registration_completion_race_and_chunk_before_end(
+    completion_first: bool, fail_end: bool
+) -> None:
     stream, outcome = enums()
     gate = threading.Event()
     child = Child(stdout=Pipe([b"out"], gate=gate))
@@ -135,7 +147,7 @@ def test_registration_completion_race_and_chunk_before_end(completion_first, fai
     events, errors = [], []
     callback_error = ValueError("racing end callback")
 
-    def end(identity, terminal):
+    def end(identity: process.ProcessStream, terminal: process.StreamOutcome) -> None:
         events.append(("end", identity, terminal))
         if fail_end:
             raise callback_error
@@ -144,13 +156,13 @@ def test_registration_completion_race_and_chunk_before_end(completion_first, fai
         gate.set()
         assert child.stdout.read_finished.wait(1)
 
-    def collect():
+    def collect() -> None:
         try:
             owner.stream(
                 lambda identity, data: events.append(("chunk", identity, data)),
                 on_stream_end=end,
             )
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - report all worker failures to the test
             errors.append(exc)
 
     worker = threading.Thread(target=collect, name="test-outcome-registration")
@@ -179,7 +191,7 @@ def test_registration_completion_race_and_chunk_before_end(completion_first, fai
         assert owner.wait_cleanup(1).complete
 
 
-def test_clean_eof_is_prompt_and_survives_later_sibling_read_failure():
+def test_clean_eof_is_prompt_and_survives_later_sibling_read_failure() -> None:
     stream, outcome = enums()
     gate = threading.Event()
     error = OSError("stderr read")
@@ -188,12 +200,12 @@ def test_clean_eof_is_prompt_and_survives_later_sibling_read_failure():
     stdout_end = threading.Event()
     events, errors, results = [], [], []
 
-    def end(identity, terminal):
+    def end(identity: process.ProcessStream, terminal: process.StreamOutcome) -> None:
         events.append(("end", identity, terminal))
         if identity is stream.STDOUT:
             stdout_end.set()
 
-    def collect():
+    def collect() -> None:
         try:
             results.append(
                 owner.stream(
@@ -201,7 +213,7 @@ def test_clean_eof_is_prompt_and_survives_later_sibling_read_failure():
                     on_stream_end=end,
                 )
             )
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - report all worker failures to the test
             errors.append(exc)
 
     worker = threading.Thread(target=collect, name="test-independent-eof")
@@ -233,8 +245,8 @@ def test_clean_eof_is_prompt_and_survives_later_sibling_read_failure():
 
 @pytest.mark.parametrize("callback_kind", ["chunk", "end"])
 def test_ordinary_callback_error_is_isolated_without_read_failure_or_retry(
-    callback_kind,
-):
+    callback_kind: str,
+) -> None:
     stream, outcome = enums()
     error = ValueError("callback")
     child = Child()
@@ -244,7 +256,9 @@ def test_ordinary_callback_error_is_isolated_without_read_failure_or_retry(
     )
     calls = []
 
-    def callback(identity, data):
+    def callback(
+        identity: process.ProcessStream, data: bytes | process.StreamOutcome
+    ) -> Never:
         calls.append(identity)
         raise error
 
@@ -269,13 +283,15 @@ def test_ordinary_callback_error_is_isolated_without_read_failure_or_retry(
 
 
 @pytest.mark.parametrize("callback_kind", ["chunk", "end"])
-def test_isolated_callback_failure_survives_cleanup_failure_value(callback_kind):
+def test_isolated_callback_failure_survives_cleanup_failure_value(
+    callback_kind: str,
+) -> None:
     stream, outcome = enums()
     callback_error, close_error = ValueError("callback"), OSError("release")
     child = Child()
     close = child.stdout.close
 
-    def failing_close():
+    def failing_close() -> Never:
         close()
         raise close_error
 
@@ -283,7 +299,9 @@ def test_isolated_callback_failure_survives_cleanup_failure_value(callback_kind)
     reports, calls = [], []
     owner = launch(child, reporter=lambda exc, **context: reports.append(exc))
 
-    def callback(identity, data):
+    def callback(
+        identity: process.ProcessStream, data: bytes | process.StreamOutcome
+    ) -> Never:
         calls.append(identity)
         raise callback_error
 
@@ -311,7 +329,9 @@ def test_isolated_callback_failure_survives_cleanup_failure_value(callback_kind)
 
 
 @pytest.mark.parametrize("fail_end", [False, True])
-def test_concurrent_invocations_reject_loser_without_callbacks_or_replay(fail_end):
+def test_concurrent_invocations_reject_loser_without_callbacks_or_replay(
+    fail_end: bool,
+) -> None:
     stream, outcome = enums()
     reports = []
     owner = launch(
@@ -325,21 +345,21 @@ def test_concurrent_invocations_reject_loser_without_callbacks_or_replay(fail_en
     events = {"first": [], "second": []}
     errors = []
 
-    def collect(name):
-        def chunk(identity, data):
+    def collect(name: str) -> None:
+        def chunk(identity: process.ProcessStream, data: bytes) -> None:
             events[name].append(("chunk", identity, data))
             if name == "first":
                 first_entered.set()
                 assert release_first.wait(5)
 
-        def end(*args):
+        def end(*args: process.ProcessStream | process.StreamOutcome) -> None:
             events[name].append(("end", *args))
             if fail_end:
                 raise callback_error
 
         try:
             owner.stream(chunk, on_stream_end=end)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - assert each racing worker's failure
             errors.append((name, exc))
         finally:
             if name == "second":
@@ -377,8 +397,8 @@ def test_concurrent_invocations_reject_loser_without_callbacks_or_replay(fail_en
 
 @pytest.mark.parametrize("first_error_kind", [OSError, KeyboardInterrupt])
 def test_later_failure_subscription_is_rejected_without_mutation_or_replay(
-    first_error_kind,
-):
+    first_error_kind: type[BaseException],
+) -> None:
     enums()
     error = first_error_kind("read")
     child = Child(stderr=Pipe(error=error))
@@ -426,14 +446,14 @@ def test_later_failure_subscription_is_rejected_without_mutation_or_replay(
 
 @pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit])
 def test_end_interruption_preserves_identity_and_attempts_independent_notifications(
-    kind,
-):
+    kind: type[BaseException],
+) -> None:
     stream, outcome = enums()
     error = kind("end notification")
     owner = launch(Child())
     calls = []
 
-    def end(identity, terminal):
+    def end(identity: process.ProcessStream, terminal: process.StreamOutcome) -> None:
         calls.append((identity, terminal))
         if len(calls) == 1:
             raise error
@@ -457,7 +477,7 @@ def test_end_interruption_preserves_identity_and_attempts_independent_notificati
         assert owner.wait_cleanup(1).complete
 
 
-def test_later_explicit_subscription_is_rejected_without_replay_or_restart():
+def test_later_explicit_subscription_is_rejected_without_replay_or_restart() -> None:
     stream, outcome = enums()
     child = Child()
     owner = launch(child)

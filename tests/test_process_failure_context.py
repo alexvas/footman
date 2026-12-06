@@ -1,25 +1,34 @@
 """Upstream Jigbox Phase 6BC.8: authority identity, boundary context and independent cleanup."""
 
 import threading
+from types import MethodType
+from typing import Never
 
 import pytest
 
 import footman.process as process
+from tests.clock_support import ManualClock
 from tests.test_process_single_collection import Child, collect, launch, settle
 
 pytestmark = pytest.mark.process_time
 
 
-def entries(result):
-    return result.failures if hasattr(result, "complete") else result.lifecycle.failures
+def entries(
+    result: process.LifecycleResult | process.ProcessResult,
+) -> tuple[process.FailureInfo, ...]:
+    return (
+        result.failures
+        if isinstance(result, process.LifecycleResult)
+        else result.lifecycle.failures
+    )
 
 
 @pytest.mark.parametrize("position", [0, 1])
 @pytest.mark.parametrize("primary_name", [None, "ordinary", "interrupt"])
 @pytest.mark.parametrize("cleanup_name", ["ordinary", "unexpected", "interrupt"])
 def test_operation_plus_release_and_repeat_cleanup(
-    position, primary_name, cleanup_name
-):
+    position: int, primary_name: str | None, cleanup_name: str
+) -> None:
     primary = {
         None: None,
         "ordinary": ValueError("operation"),
@@ -77,8 +86,8 @@ def test_operation_plus_release_and_repeat_cleanup(
 @pytest.mark.parametrize("position", [0, 1])
 @pytest.mark.parametrize("primary_name", ["ordinary", "interrupt"])
 def test_join_oserror_is_unexpected_and_never_prevents_reaping(
-    monkeypatch, position, primary_name
-):
+    monkeypatch: pytest.MonkeyPatch, position: int, primary_name: str
+) -> None:
     primary = (
         ValueError("operation")
         if primary_name == "ordinary"
@@ -90,7 +99,7 @@ def test_join_oserror_is_unexpected_and_never_prevents_reaping(
     original = process.OwnedProcess._join_reader
     joins = []
 
-    def join(self, index, timeout):
+    def join(self: process.OwnedProcess, index: int, timeout: float) -> None:
         joins.append(index)
         original(self, index, timeout)
         if index == position:
@@ -111,12 +120,14 @@ def test_join_oserror_is_unexpected_and_never_prevents_reaping(
         settle(owner)
 
 
-def test_wait_oserror_is_ordinary_wait_context_with_independent_release(monkeypatch):
+def test_wait_oserror_is_ordinary_wait_context_with_independent_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     error = OSError("wait")
     original = process.OwnedProcess._wait_child
     calls = []
 
-    def wait(self, timeout):
+    def wait(self: process.OwnedProcess, timeout: float) -> None:
         calls.append(timeout)
         if len(calls) == 1:
             raise error
@@ -143,25 +154,31 @@ def test_wait_oserror_is_ordinary_wait_context_with_independent_release(monkeypa
 @pytest.mark.parametrize("first", [0, 1])
 @pytest.mark.parametrize("reuse", [False, True])
 def test_competing_readers_and_same_object_join_follow_winning_occurrence(
-    monkeypatch, first, reuse
-):
+    monkeypatch: pytest.MonkeyPatch, first: int, reuse: bool
+) -> None:
     recorded = threading.Event()
     errors = [OSError("stdout read"), OSError("stderr read")]
     join_error = errors[first]
     original_shutdown = process.OwnedProcess._shutdown
     original_join = process.OwnedProcess._join_reader
 
-    def read(self, index):
+    def read(self: process.OwnedProcess, index: int) -> Never:
         if index != first:
             assert recorded.wait(2)
         raise errors[index]
 
-    def shutdown(self, **kwargs):
-        if kwargs.get("reason") == "reader":
+    def shutdown(
+        self: process.OwnedProcess,
+        *,
+        primary: BaseException | None = None,
+        reason: str,
+        deliver: bool = True,
+    ) -> process.LifecycleResult:
+        if reason == "reader":
             recorded.set()  # Reader publication preceded this coordinator call.
-        return original_shutdown(self, **kwargs)
+        return original_shutdown(self, primary=primary, reason=reason, deliver=deliver)
 
-    def join(self, index, timeout):
+    def join(self: process.OwnedProcess, index: int, timeout: float) -> None:
         original_join(self, index, timeout)
         if reuse and index == first:
             raise join_error
@@ -197,15 +214,17 @@ def test_competing_readers_and_same_object_join_follow_winning_occurrence(
         BaseException("launch"),
     ],
 )
-def test_launch_control_flow_keeps_identity_without_snapshot(monkeypatch, error):
+def test_launch_control_flow_keeps_identity_without_snapshot(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
     owners = []
     original = process._make_continuation
 
-    def prepare(action):
+    def prepare(action: MethodType) -> threading.Thread:
         owners.append(action.__self__)
         return original(action)
 
-    def interrupt():
+    def interrupt() -> Never:
         raise error
 
     monkeypatch.setattr(process, "_make_continuation", prepare)
@@ -226,8 +245,8 @@ def test_launch_control_flow_keeps_identity_without_snapshot(monkeypatch, error)
     [KeyboardInterrupt("wait"), SystemExit(8), GeneratorExit(), BaseException("wait")],
 )
 def test_coordinator_wait_keeps_first_interruption_and_typed_secondaries(
-    monkeypatch, method, position, error
-):
+    monkeypatch: pytest.MonkeyPatch, method: str, position: int, error: BaseException
+) -> None:
     later = KeyboardInterrupt("later")
     close_error = RuntimeError("release defect")
     child = Child(error=close_error, position=position)
@@ -235,7 +254,7 @@ def test_coordinator_wait_keeps_first_interruption_and_typed_secondaries(
     original = owner._phase_done.wait
     waits = []
 
-    def wait(timeout=None):
+    def wait(timeout: float | None = None) -> bool:
         waits.append(timeout)
         if len(waits) == 1:
             raise error
@@ -269,8 +288,10 @@ def test_coordinator_wait_keeps_first_interruption_and_typed_secondaries(
     "operation", [ValueError("operation"), KeyboardInterrupt("operation")]
 )
 def test_publication_gap_refreshes_authority_without_mutating_old_value(
-    monkeypatch, operation, process_clock
-):
+    monkeypatch: pytest.MonkeyPatch,
+    operation: BaseException,
+    process_clock: ManualClock,
+) -> None:
     close_error = OSError("release")
     child = Child(error=close_error)
     owner = launch(child)
@@ -278,20 +299,20 @@ def test_publication_gap_refreshes_authority_without_mutating_old_value(
     real_set, real_wait = owner._phase_done.set, owner._phase_done.wait
     results, errors = [], []
 
-    def set_done():
+    def set_done() -> None:
         published.set()
         assert resume.wait(3)
         real_set()
 
-    def wait_done(timeout=None):
+    def wait_done(timeout: float | None = None) -> bool:
         if threading.current_thread().name == "orthogonal-gap":
             merged.set()
         return real_wait(timeout)
 
-    def deliver():
+    def deliver() -> None:
         try:
             results.append(owner.shutdown(primary=operation))
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - report all worker failures to the test
             errors.append(exc)
 
     monkeypatch.setattr(owner._phase_done, "set", set_done)
@@ -321,7 +342,7 @@ def test_publication_gap_refreshes_authority_without_mutating_old_value(
         assert not caller.is_alive()
 
 
-def test_interruptederror_release_is_not_control_flow():
+def test_interruptederror_release_is_not_control_flow() -> None:
     error = InterruptedError("ordinary interrupted syscall")
     child = Child(error=error)
     owner = launch(child)
@@ -335,7 +356,7 @@ def test_interruptederror_release_is_not_control_flow():
 
 
 @pytest.mark.parametrize("error", [OSError("ordinary"), RuntimeError("defect")])
-def test_context_does_not_rethrow_returned_failure(error):
+def test_context_does_not_rethrow_returned_failure(error: Exception) -> None:
     child = Child(error=error)
     owner = launch(child)
     try:

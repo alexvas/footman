@@ -13,6 +13,7 @@ import json
 import subprocess
 import sys
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 
 from footman.filesystem.cleanup import (
@@ -94,14 +95,14 @@ class _FrozenDomainError(Exception):
         }
     )
 
-    def __setattr__(self, name: str, value: object) -> None:
+    def __setattr__[ValueT](self, name: str, value: ValueT) -> None:
         if name in self._INTERNAL:
             object.__setattr__(self, name, value)
             return
         raise AttributeError(f"cannot assign to field {name!r}")
 
 
-def _raiser(exc: BaseException):
+def _raiser(exc: BaseException) -> Callable[[], None]:
     def action() -> None:
         raise exc
 
@@ -115,16 +116,16 @@ def _secondary_of(exc: BaseException) -> list[BaseException]:
 class _DiagnosticError(Exception):
     """Local stand-in for a domain exception exposing add_secondary."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__("wrapper")
         self.secondary = []
 
-    def add_secondary(self, exc):
+    def add_secondary(self, exc: BaseException) -> None:
         if exc is not self and not any(item is exc for item in self.secondary):
             self.secondary.append(exc)
 
 
-def _transaction_wrapper(*secondaries):
+def _transaction_wrapper(*secondaries: BaseException) -> _DiagnosticError:
     wrapper = _DiagnosticError()
     for exc in secondaries:
         wrapper.add_secondary(exc)
@@ -201,7 +202,7 @@ class CleanupFailuresTruthTableTests(unittest.TestCase):
         calls: list[str] = []
         failures = CleanupFailures(ValueError("primary"))
 
-        def record(tag: str, exc: BaseException | None = None):
+        def record(tag: str, exc: BaseException | None = None) -> Callable[[], None]:
             def action() -> None:
                 calls.append(tag)
                 if exc is not None:
@@ -286,7 +287,7 @@ class CarrySecondaryDiagnosticsContractTests(unittest.TestCase):
         first = OSError("first")
         second = OSError("second")
         source = ValueError("source")
-        source._transaction_secondary = [first, second]  # type: ignore[attr-defined]
+        source._transaction_secondary = [first, second]  # type: ignore  # dynamic diagnostic
         target = ValueError("target")
         carry_secondary_diagnostics(target, source)
         self.assertEqual(_secondary_of(target), [first, second])
@@ -367,7 +368,7 @@ class FoundationImportBoundaryTests(unittest.TestCase):
                 (_PACKAGE / filename).read_text(encoding="utf-8"), filename
             )
 
-    def test_injected_domain_imports_are_rejected_in_every_module(self):
+    def test_injected_domain_imports_are_rejected_in_every_module(self) -> None:
         for filename in FOUNDATION_MODULES:
             source = (_PACKAGE / filename).read_text(encoding="utf-8")
             for module in (
@@ -398,7 +399,12 @@ class FoundationImportBoundaryTests(unittest.TestCase):
 class FoundationImportIsolationTests(unittest.TestCase):
     def test_cleanup_import_does_not_load_other_subsystems(self) -> None:
         result = subprocess.run(
-            [sys.executable, "-c", _ISOLATED_PROBE],
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1])\n" + _ISOLATED_PROBE,
+                str(_REPO / "src"),
+            ],
             cwd=str(_REPO),
             capture_output=True,
             text=True,

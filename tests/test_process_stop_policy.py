@@ -6,11 +6,21 @@ import importlib
 import sys
 import threading
 import time
+from collections.abc import Callable, Hashable
 from contextlib import ExitStack
+from types import ModuleType
+from typing import Never, TypedDict, Unpack
 from unittest import mock
 
 import pytest
 
+from footman.process import (
+    ActionResult,
+    LifecycleResult,
+    OwnedProcess,
+    StopContext,
+    StopPolicy,
+)
 from tests.clock_support import ManualClock, module_clock, owner_waits, stage_pause
 from tests.test_process_lifecycle import Child, secondary, workers
 
@@ -18,14 +28,21 @@ pytestmark = pytest.mark.process_time
 
 
 @pytest.fixture
-def api():
+def api() -> ModuleType:
     return importlib.import_module("footman.process")
 
 
 class Action:
     """Nonblocking action with distinct request and owned-resource settlement."""
 
-    def __init__(self, api, *, error=None, pending=False, prepare_error=None):
+    def __init__(
+        self,
+        api: ModuleType,
+        *,
+        error: BaseException | None = None,
+        pending: bool = False,
+        prepare_error: BaseException | None = None,
+    ) -> None:
         self.api = api
         self.error = error
         self.pending = pending
@@ -35,17 +52,17 @@ class Action:
         self.started = threading.Event()
         self.release = threading.Event()
 
-    def prepare(self):
+    def prepare(self) -> None:
         self.calls.append("prepare")
         if self.prepare_error:
             raise self.prepare_error
 
-    def start(self, context):
+    def start(self, context: StopContext) -> None:
         self.calls.append("start")
         self.contexts.append(context)
         self.started.set()
 
-    def observe(self):
+    def observe(self) -> ActionResult:
         settled = not self.pending or self.release.is_set()
         failures = ()
         if self.error is not None:
@@ -62,27 +79,40 @@ class Action:
             )
         return self.api.ActionResult(settled, settled, failures)
 
-    def cancel(self, deadline):
+    def cancel(self, deadline: float) -> None:
         self.calls.append("cancel")
 
 
 def plan(
-    api,
-    action=None,
+    api: ModuleType,
+    action: Action | None = None,
     *,
-    cap=0.015,
-    reserve=0.025,
-    drain=False,
-    wait=False,
-    normal=False,
-    local=False,
-):
+    cap: float = 0.015,
+    reserve: float = 0.025,
+    drain: bool = False,
+    wait: bool = False,
+    normal: bool = False,
+    local: bool = False,
+) -> StopPolicy:
     return api.StopPolicy(
         (api.StopStage(cap, action, wait, normal, local),), reserve, drain
     )
 
 
-def launch(api, policy, child=None, **kwargs):
+class LaunchOptions(TypedDict, total=False):
+    deadline_seconds: float | None
+    on_launched: Callable[[], None] | None
+    reporter: Callable[..., None] | None
+    capture_limit: int
+    stdin_mode: str
+
+
+def launch(
+    api: ModuleType,
+    policy: StopPolicy | None,
+    child: Child | None = None,
+    **kwargs: Unpack[LaunchOptions],
+) -> OwnedProcess:
     child = child or Child()
     return api.OwnedProcess.launch(
         ["child"],
@@ -95,14 +125,17 @@ def launch(api, policy, child=None, **kwargs):
 
 @pytest.mark.parametrize("bad", [0, -1, float("inf"), float("nan")])
 @pytest.mark.parametrize("field", ["cap", "reserve"])
-def test_invalid_budgets_precede_factory(api, bad, field):
+def test_invalid_budgets_precede_factory(
+    api: ModuleType, bad: float, field: str
+) -> None:
     factory = mock.Mock()
-    options = {field: bad}
     with pytest.raises(ValueError):
         api.OwnedProcess.launch(
             ["child"],
             grace_seconds=0.08,
-            stop_policy=plan(api, **options),
+            stop_policy=plan(api, cap=bad)
+            if field == "cap"
+            else plan(api, reserve=bad),
             factory=factory,
         )
     factory.assert_not_called()
@@ -110,16 +143,18 @@ def test_invalid_budgets_precede_factory(api, bad, field):
 
 
 @pytest.mark.parametrize("policy", [object(), "policy", 1])
-def test_invalid_policy_never_acquires(api, policy):
+def test_invalid_policy_never_acquires(api: ModuleType, policy: Hashable) -> None:
     factory = mock.Mock()
     with pytest.raises(TypeError):
         api.OwnedProcess.launch(["child"], stop_policy=policy, factory=factory)
     factory.assert_not_called()
 
 
-def test_over_total_and_invalid_action_precede_preparation(api):
+def test_over_total_and_invalid_action_precede_preparation(api: ModuleType) -> None:
     action = Action(api)
-    for policy in (plan(api, action, cap=0.07, reserve=0.02), plan(api, object())):
+    # The second policy intentionally contains an invalid action.
+    invalid = plan(api, object())  # ty: ignore[invalid-argument-type]
+    for policy in (plan(api, action, cap=0.07, reserve=0.02), invalid):
         factory = mock.Mock()
         with pytest.raises((ValueError, TypeError)):
             api.OwnedProcess.launch(
@@ -130,7 +165,9 @@ def test_over_total_and_invalid_action_precede_preparation(api):
 
 
 @pytest.mark.parametrize("position", [0, 1])
-def test_prepare_failure_cleans_each_prepared_slot_and_idle_worker(api, position):
+def test_prepare_failure_cleans_each_prepared_slot_and_idle_worker(
+    api: ModuleType, position: int
+) -> None:
     failure = OSError("readiness")
     actions = [Action(api), Action(api)]
     actions[position].prepare_error = failure
@@ -147,7 +184,7 @@ def test_prepare_failure_cleans_each_prepared_slot_and_idle_worker(api, position
     assert not workers()
 
 
-def test_factory_failure_cleans_policy_preparation(api):
+def test_factory_failure_cleans_policy_preparation(api: ModuleType) -> None:
     action = Action(api)
     error = OSError("factory")
     owner = api.OwnedProcess.launch(
@@ -166,11 +203,11 @@ def test_factory_failure_cleans_policy_preparation(api):
     "trigger", ["explicit", "deadline", "context", "setup", "reader"]
 )
 def test_all_triggers_use_prepared_policy_without_main_authority(
-    api, trigger, process_clock
-):
+    api: ModuleType, trigger: str, process_clock: ManualClock
+) -> None:
     action = Action(api)
     child = Child()
-    options = {}
+    options: LaunchOptions = {}
     error = OSError("trigger")
     if trigger == "deadline":
         options["deadline_seconds"] = 0.01
@@ -213,7 +250,9 @@ def test_all_triggers_use_prepared_policy_without_main_authority(
     assert not workers()
 
 
-def test_natural_completion_skips_stop_but_runs_required_finalization(api):
+def test_natural_completion_skips_stop_but_runs_required_finalization(
+    api: ModuleType,
+) -> None:
     actions = [Action(api), Action(api)]
     policy = api.StopPolicy(
         (
@@ -231,7 +270,7 @@ def test_natural_completion_skips_stop_but_runs_required_finalization(api):
     assert all(a.calls.count("cancel") == 1 for a in actions)
 
 
-def _report_cleanup(defects):
+def _report_cleanup(defects: list[BaseException]) -> None:
     if defects:
         for error in defects[1:]:
             defects[0].add_note(f"independent cleanup also failed: {error!r}")
@@ -246,7 +285,7 @@ class StageClockScenario:
     scenario exception keeps authority, with cleanup errors reported as notes.
     """
 
-    def __init__(self, api):
+    def __init__(self, api: ModuleType) -> None:
         self.api = api
         self.clock = ManualClock(origin=100.0)
         self.actions = [Action(api), Action(api), Action(api)]
@@ -257,7 +296,9 @@ class StageClockScenario:
         for action in self.actions:
             original = action.start
 
-            def start(context, original=original):
+            def start(
+                context: StopContext, original: Callable[[StopContext], None] = original
+            ) -> None:
                 assert context.deadline == pytest.approx(self.clock.monotonic() + 0.01)
                 original(context)
                 self.clock.advance(0.006, label="action-start")
@@ -265,15 +306,15 @@ class StageClockScenario:
             action.start = start
         self.settled, self.alive, self.logical = None, ("unsettled",), None
 
-    def settle(self):
+    def settle(self) -> None:
         defects = []
         try:
             self.owner.shutdown()
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - collect failures before independent cleanup
             defects.append(error)
         try:
             self.settled = self.owner.wait_cleanup(1)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - report all settlement failures
             defects.append(error)
         self.alive = tuple(workers())
         self.logical = self.api.time.monotonic()
@@ -282,7 +323,7 @@ class StageClockScenario:
         _report_cleanup(defects)
         self.patches.close()
 
-    def run(self, fail=None):
+    def run(self, fail: Callable[[], None] | None = None) -> None:
         with module_clock(self.api, self.clock):
             self.patches = ExitStack()
             self.patches.enter_context(
@@ -307,26 +348,32 @@ class StageClockScenario:
 
 
 @pytest.mark.own_process_time
-def test_stage_clock_starts_before_initiation_and_wait_shares_cap(api):
+def test_stage_clock_starts_before_initiation_and_wait_shares_cap(
+    api: ModuleType,
+) -> None:
     scenario = StageClockScenario(api)
     scenario.run()
     assert [a.contexts[0].deadline for a in scenario.actions] == pytest.approx(
         [100.01, 100.02, 100.03]
     )
     assert scenario.child.returncode is not None
+    assert scenario.settled is not None
     assert scenario.settled.complete
     # The owner and its workers settled while the logical timeline was still
     # installed; the module's real reference returns only after they finish.
+    assert scenario.logical is not None
     assert scenario.alive == () and 100.0 <= scenario.logical < 101.0
     assert api.time is time and not workers()
 
 
 @pytest.mark.own_process_time
-def test_stage_clock_fault_after_launch_settles_on_logical_time(api):
+def test_stage_clock_fault_after_launch_settles_on_logical_time(
+    api: ModuleType,
+) -> None:
     injected = RuntimeError("injected after owner launch")
     scenario = StageClockScenario(api)
 
-    def fail():
+    def fail() -> Never:
         raise injected
 
     with pytest.raises(RuntimeError) as caught:
@@ -335,7 +382,9 @@ def test_stage_clock_fault_after_launch_settles_on_logical_time(api):
     # secondary error, and it settled the owner and its workers on the logical
     # timeline instead of leaving them to a restored real one.
     assert caught.value is injected
+    assert scenario.settled is not None
     assert scenario.settled.complete
+    assert scenario.logical is not None
     assert scenario.alive == () and 100.0 <= scenario.logical < 101.0
     assert api.time is time and not workers()
     assert [a.contexts[0].deadline for a in scenario.actions] == pytest.approx(
@@ -345,12 +394,14 @@ def test_stage_clock_fault_after_launch_settles_on_logical_time(api):
 
 
 @pytest.mark.real_process_time
-def test_failure_advances_immediately_and_local_order_is_coordinator_owned(api):
+def test_failure_advances_immediately_and_local_order_is_coordinator_owned(
+    api: ModuleType,
+) -> None:
     child = Child()
     first = Action(api, error=OSError("request"))
     second = Action(api)
 
-    def start(context):
+    def start(context: StopContext) -> None:
         assert child.actions == ["terminate"]
         second.contexts.append(context)
         second.calls.append("start")
@@ -376,8 +427,11 @@ def test_failure_advances_immediately_and_local_order_is_coordinator_owned(api):
 @pytest.mark.parametrize("position", [0, 1])
 @pytest.mark.own_process_time
 def test_action_fault_precedence_independent_cleanup_and_repeat(
-    api, primary_type, action_type, position
-):
+    api: ModuleType,
+    primary_type: type[BaseException] | None,
+    action_type: type[BaseException],
+    position: int,
+) -> None:
     primary = primary_type("operation") if primary_type else None
     error = action_type("action")
     actions = [Action(api), Action(api)]
@@ -404,7 +458,9 @@ def test_action_fault_precedence_independent_cleanup_and_repeat(
 
 
 @pytest.mark.sleepy
-def test_pending_action_retains_owner_and_late_error_is_observation_only(api):
+def test_pending_action_retains_owner_and_late_error_is_observation_only(
+    api: ModuleType,
+) -> None:
     action = Action(api, pending=True)
     owner = launch(api, plan(api, action))
     try:
@@ -436,7 +492,7 @@ class PublicationGap:
     active scenario exception.
     """
 
-    def __init__(self, api):
+    def __init__(self, api: ModuleType) -> None:
         self.api = api
         self.clock = ManualClock()
         self.action = Action(api)
@@ -445,11 +501,11 @@ class PublicationGap:
         self.results, self.join_defects, self.resumptions = [], [], []
         self.started, self.settled, self.alive, self.processes = [], None, (), ()
 
-    def prepare(self):
+    def prepare(self) -> None:
         self.owner = launch(self.api, plan(self.api, self.action))
         real_publish = self.owner._publish
 
-        def publish(complete):
+        def publish(complete: bool) -> None:
             real_publish(complete)
             self.published.set()
             resumed = self.resume.wait(1)
@@ -468,25 +524,25 @@ class PublicationGap:
         self.merger_waiting = threading.Event()
         phase_wait = self.owner._phase_done.wait
 
-        def wait(timeout=None):
+        def wait(timeout: float | None = None) -> bool:
             if threading.current_thread() is self.merger:
                 self.merger_waiting.set()
             return phase_wait(timeout)
 
         self.patch = mock.patch.object(self.owner._phase_done, "wait", wait)
 
-    def settle(self):
+    def settle(self) -> None:
         self.resume.set()
         defects = []
         for thread in self.started:
             try:
                 thread.join(1)
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - collect failures before joining other workers
                 self.join_defects.append(f"{thread.name}: {error!r}")
                 defects.append(error)
         try:
             self.settled = self.owner.wait_cleanup(1)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - report all settlement failures
             defects.append(error)
         self.alive = tuple(t.name for t in self.started if t.is_alive())
         self.processes = tuple(w.name for w in workers())
@@ -500,7 +556,7 @@ class PublicationGap:
         _report_cleanup(defects)
         self.patches.close()
 
-    def run(self, fail=None):
+    def run(self, fail: Callable[[], None] | None = None) -> None:
         """Run to the resume barrier; ``fail`` runs before the merger starts."""
         with module_clock(self.api, self.clock):
             self.prepare()
@@ -515,7 +571,7 @@ class PublicationGap:
                 self.patches.enter_context(self.patch)
                 self.exercise(fail)
 
-    def exercise(self, fail):
+    def exercise(self, fail: Callable[[], None] | None) -> None:
         try:
             self.caller.start()
             self.started.append(self.caller)
@@ -533,7 +589,7 @@ class PublicationGap:
 
 
 @pytest.mark.own_process_time
-def test_primary_merge_in_policy_publication_gap(api):
+def test_primary_merge_in_policy_publication_gap(api: ModuleType) -> None:
     scenario = PublicationGap(api)
     scenario.run()
     # Recorded inside the patched scope: no started thread and no unfinished
@@ -541,6 +597,7 @@ def test_primary_merge_in_policy_publication_gap(api):
     # scenario's own outcome.
     assert scenario.join_defects == [] and scenario.alive == ()
     assert scenario.processes == () and not workers()
+    assert scenario.settled is not None
     assert scenario.resumptions == [True] and scenario.settled.complete
     first, later, results = scenario.first, scenario.later, scenario.results
     assert len(results) == 2
@@ -551,11 +608,13 @@ def test_primary_merge_in_policy_publication_gap(api):
 
 
 @pytest.mark.own_process_time
-def test_publication_gap_fault_before_merger_start_releases_started_threads(api):
+def test_publication_gap_fault_before_merger_start_releases_started_threads(
+    api: ModuleType,
+) -> None:
     injected = RuntimeError("injected before the merger started")
     scenario = PublicationGap(api)
 
-    def fail():
+    def fail() -> Never:
         raise injected
 
     with pytest.raises(RuntimeError) as caught:
@@ -567,6 +626,7 @@ def test_publication_gap_fault_before_merger_start_releases_started_threads(api)
     assert scenario.started == [scenario.caller]
     # The publication barrier was released even though the scenario failed.
     assert scenario.resumptions == [True]
+    assert scenario.settled is not None
     assert scenario.settled.complete
     assert scenario.processes == () and not workers()
     assert [r.failures[0].error for r in scenario.results] == [scenario.first]
@@ -578,8 +638,11 @@ def test_publication_gap_fault_before_merger_start_releases_started_threads(api)
 @pytest.mark.parametrize("primary_type", [None, RuntimeError, KeyboardInterrupt])
 @pytest.mark.parametrize("defect_kind", ["raise", "incomplete", "survivor"])
 def test_scenario_retains_patches_until_explicit_recovery(
-    api, scenario_type, primary_type, defect_kind
-):
+    api: ModuleType,
+    scenario_type: type[StageClockScenario] | type[PublicationGap],
+    primary_type: type[BaseException] | None,
+    defect_kind: str,
+) -> None:
     from types import SimpleNamespace
 
     from tests.clock_support import SettlementIncomplete
@@ -593,13 +656,13 @@ def test_scenario_retains_patches_until_explicit_recovery(
     release = threading.Event()
     observed = []
 
-    def pending_worker():
+    def pending_worker() -> None:
         release.wait(5)
         observed.append(api.time.monotonic())
 
     survivor = threading.Thread(target=pending_worker)
 
-    def settle():
+    def settle() -> None:
         # Inject only at the cleanup boundary, not at scenario observations.
         if recovery:
             release.set()
@@ -610,7 +673,7 @@ def test_scenario_retains_patches_until_explicit_recovery(
         calls.append("settle")
         real_wait = scenario.owner.wait_cleanup
 
-        def wait(timeout):
+        def wait(timeout: float) -> LifecycleResult | SimpleNamespace:
             calls.append("wait")
             if defect_kind == "raise":
                 raise cleanup
@@ -629,7 +692,7 @@ def test_scenario_retains_patches_until_explicit_recovery(
     scenario.settle = settle
     original_time, original_pause = api.time, api._policy_pause
 
-    def fail():
+    def fail() -> None:
         if primary is not None:
             raise primary
 
@@ -666,7 +729,9 @@ def test_scenario_retains_patches_until_explicit_recovery(
 
 @pytest.mark.own_process_time
 @pytest.mark.parametrize("primary_type", [None, RuntimeError, KeyboardInterrupt])
-def test_stage_shutdown_failure_still_attempts_settlement(api, primary_type):
+def test_stage_shutdown_failure_still_attempts_settlement(
+    api: ModuleType, primary_type: type[BaseException] | None
+) -> None:
     from tests.clock_support import SettlementIncomplete
 
     scenario = StageClockScenario(api)
@@ -676,12 +741,12 @@ def test_stage_shutdown_failure_still_attempts_settlement(api, primary_type):
     waits = []
     recovery = False
 
-    def settle():
+    def settle() -> None:
         if recovery:
             return original_settle()
         real_wait = scenario.owner.wait_cleanup
 
-        def wait(timeout):
+        def wait(timeout: float) -> LifecycleResult:
             waits.append(timeout)
             return real_wait(timeout)
 
@@ -693,7 +758,7 @@ def test_stage_shutdown_failure_still_attempts_settlement(api, primary_type):
 
     scenario.settle = settle
 
-    def fail():
+    def fail() -> None:
         if primary is not None:
             raise primary
 
@@ -712,7 +777,9 @@ def test_stage_shutdown_failure_still_attempts_settlement(api, primary_type):
 
 @pytest.mark.own_process_time
 @pytest.mark.parametrize("primary_type", [None, RuntimeError, KeyboardInterrupt])
-def test_publication_join_failure_does_not_skip_other_cleanup(api, primary_type):
+def test_publication_join_failure_does_not_skip_other_cleanup(
+    api: ModuleType, primary_type: type[BaseException] | None
+) -> None:
     from tests.clock_support import SettlementIncomplete
 
     scenario = PublicationGap(api)
@@ -721,12 +788,12 @@ def test_publication_join_failure_does_not_skip_other_cleanup(api, primary_type)
     recovery = False
     attempted = []
 
-    def settle():
+    def settle() -> None:
         if recovery:
             return original_settle()
         real_wait = scenario.owner.wait_cleanup
 
-        def wait(timeout):
+        def wait(timeout: float) -> LifecycleResult:
             attempted.append("owner")
             return real_wait(timeout)
 
@@ -747,7 +814,7 @@ def test_publication_join_failure_does_not_skip_other_cleanup(api, primary_type)
 
     scenario.settle = settle
 
-    def fail():
+    def fail() -> None:
         if primary is not None:
             raise primary
 
@@ -767,12 +834,12 @@ def test_publication_join_failure_does_not_skip_other_cleanup(api, primary_type)
 class Helper(Action):
     """A separately owned, default-policy auxiliary process."""
 
-    def __init__(self, api, code):
+    def __init__(self, api: ModuleType, code: str) -> None:
         super().__init__(api)
         self.code = code
         self.owner = None
 
-    def start(self, context):
+    def start(self, context: StopContext) -> None:
         super().start(context)
         remaining = context.deadline - time.monotonic()
         self.owner = self.api.OwnedProcess.launch(
@@ -781,7 +848,7 @@ class Helper(Action):
             deadline_seconds=max(0.001, remaining / 3),
         )
 
-    def observe(self):
+    def observe(self) -> ActionResult:
         if self.owner is None:
             return self.api.ActionResult(True, True)
         result = self.owner.cleanup_status
@@ -791,7 +858,7 @@ class Helper(Action):
         )
         return self.api.ActionResult(result.complete, result.complete, failures)
 
-    def cancel(self, deadline):
+    def cancel(self, deadline: float) -> None:
         super().cancel(deadline)
         # Nonblocking: the helper's own configured deadline drives cleanup.
 
@@ -799,7 +866,7 @@ class Helper(Action):
 @pytest.mark.sleepy
 @pytest.mark.parametrize("code", ["import time; time.sleep(10)", "raise SystemExit(7)"])
 @pytest.mark.real_process_time
-def test_real_pipe_helper_drain_and_fallback(api, code):
+def test_real_pipe_helper_drain_and_fallback(api: ModuleType, code: str) -> None:
     helper = Helper(api, code)
     policy = plan(api, helper, cap=0.15, reserve=0.15, drain=True, wait=True)
     owner = api.OwnedProcess.launch(
@@ -819,6 +886,7 @@ def test_real_pipe_helper_drain_and_fallback(api, code):
         assert bytes(owner._tails[0]) == b"x" * 128
         assert bytes(owner._tails[1]) == b"y" * 128
         assert result.complete
+        assert helper.owner is not None
         assert helper.owner.wait_cleanup(1).complete
         assert not workers()
     finally:
@@ -831,7 +899,7 @@ def test_real_pipe_helper_drain_and_fallback(api, code):
 
 @pytest.mark.sleepy
 @pytest.mark.real_process_time
-def test_drain_without_consumer_does_not_stall_full_spool(api):
+def test_drain_without_consumer_does_not_stall_full_spool(api: ModuleType) -> None:
     action = Action(api)
     owner = api.OwnedProcess.launch(
         [
@@ -853,13 +921,15 @@ def test_drain_without_consumer_does_not_stall_full_spool(api):
 @pytest.mark.sleepy
 @pytest.mark.parametrize("fault", ["startup", "reader"])
 @pytest.mark.real_process_time
-def test_real_pipe_faults_keep_reader_barrier_and_independent_action(api, fault):
+def test_real_pipe_faults_keep_reader_barrier_and_independent_action(
+    api: ModuleType, fault: str
+) -> None:
     action = Action(api)
     error = OSError("reader setup")
     seam = "_start_reader" if fault == "startup" else "_read_chunk"
     original = getattr(api.OwnedProcess, seam)
 
-    def fail(self, index):
+    def fail(self: OwnedProcess, index: int) -> bytes | None:
         if index == 1:
             raise error
         return original(self, index)

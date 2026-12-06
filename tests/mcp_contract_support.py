@@ -377,7 +377,7 @@ def exercise_peer(root, tmp, scenario):
     expected_failure = scenario in {"malformed", "partial", "eof", "blocked", "cancel"}
     try:
         anyio.run(run)
-    except Exception:
+    except Exception:  # noqa: BLE001 - peer scenarios intentionally exercise diverse ordinary failures
         check(expected_failure, "ordinary peer communication unexpectedly failed")
     else:
         check(not expected_failure, "invalid/blocked peer was accepted")
@@ -769,7 +769,7 @@ def exercise_supervision(root, tmp, scenario):
 
         try:
             anyio.run(expired)
-        except Exception:
+        except Exception:  # noqa: BLE001 - timeout may surface through different transport failure types
             check(
                 observed.owner.cleanup_status.complete,
                 "expired transport lost child owner",
@@ -1260,7 +1260,7 @@ def exercise_evidence_fault(tmp, fault):
 
         try:
             anyio.run(run)
-        except Exception:
+        except Exception:  # noqa: BLE001 - child failures can surface through several transport boundaries
             pass
         else:
             raise AssertionError("deliberately failing child treated as successful")
@@ -1389,7 +1389,7 @@ def exercise_resource_fault(tmp, branch, fault):
         try:
             _ = self.fd
             live = True
-        except Exception:
+        except Exception:  # noqa: BLE001 - probe whether the descriptor is accessible before close
             live = False
         original_close(self)
         if live:
@@ -1455,12 +1455,12 @@ def exercise_resource_fault(tmp, branch, fault):
                 journal.finish()
             else:
                 p.retain_evidence(destination, manifest, parser, argv)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - assert exact injected failure after independent cleanup
             caught = error
         if journal is not None:
             try:
                 journal.finish()
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - assert repeat cleanup retains the same interruption
                 check(
                     error is caught, "repeat journal cleanup changed retained failure"
                 )
@@ -1478,7 +1478,7 @@ def exercise_resource_fault(tmp, branch, fault):
     def live(owner):
         try:
             _ = owner.fd
-        except Exception:
+        except Exception:  # noqa: BLE001 - probe descriptor accessibility after cleanup
             return False
         return True
 
@@ -1604,7 +1604,7 @@ def exercise_transport_fault(tmp, fault):
             try:
                 owner.close_stdin(timeout_seconds=1)
                 owner.stream(lambda *_: None)
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - verify cleanup propagates the exact write interruption
                 check(error is write_error, "cleanup replaced write interruption")
         finally:
             status = owner.shutdown()
@@ -1652,7 +1652,7 @@ def exercise_transport_fault(tmp, fault):
 
     try:
         anyio.run(run)
-    except Exception:
+    except Exception:  # noqa: BLE001 - injected transport failures may surface through multiple boundaries
         check(expected_failure, "normal/repeat/concurrent transport failed")
     else:
         check(
@@ -1771,7 +1771,7 @@ def exercise_build_process_fault(tmp, fault, action=None, after_successes=0):
                 )
             else:
                 action()
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - inspect interruption identity and settle all owners
             caught = error
         for owner in acquired:
             check(

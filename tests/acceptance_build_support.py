@@ -409,7 +409,7 @@ def build_and_bind_wheel(repository_root, *, evidence_directory, timeout_seconds
             env=env,
             timeout_seconds=deadline - time.monotonic(),
         )
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - verify build inputs before propagating the failure
         primary = error
     else:
         observation.update(attempted=True, pre_identity=before, post_identity=None)

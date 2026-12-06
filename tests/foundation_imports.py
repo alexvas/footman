@@ -7,7 +7,7 @@ FOUNDATION_MODULES = ("cleanup.py", "streams.py", "operations.py", "descriptors.
 FORBIDDEN_DOMAIN_MODULES = ("footman.process", "footman.startup", "footman.__main__")
 
 
-def assert_foundation_imports(source, filename):
+def assert_foundation_imports(source: str, filename: str) -> None:
     for node in ast.walk(ast.parse(source, filename=filename)):
         if isinstance(node, ast.Import):
             names = [alias.name for alias in node.names]

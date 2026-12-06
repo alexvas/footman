@@ -2,17 +2,24 @@
 
 import sys
 import threading
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
+from typing import Never
 
 import pytest
 
 import footman.process as process
+from tests.clock_support import ManualClock
 from tests.test_process_single_collection import Child, collect, launch, settle
 
 pytestmark = pytest.mark.process_time
 
 
-def info(error, kind="ORDINARY", phase="ACTION", stream=None):
+def info(
+    error: BaseException,
+    kind: str = "ORDINARY",
+    phase: str = "ACTION",
+    stream: process.ProcessStream | None = None,
+) -> process.FailureInfo:
     assert hasattr(process, "FailureInfo"), "missing explicit failure transport"
     return process.FailureInfo(
         error,
@@ -23,18 +30,18 @@ def info(error, kind="ORDINARY", phase="ACTION", stream=None):
 
 
 class Action:
-    def __init__(self, observations):
+    def __init__(self, observations: list[process.ActionResult]) -> None:
         self.observations = list(observations)
         self.prepares = self.starts = self.cancels = self.observes = 0
         self.finish = False
 
-    def prepare(self):
+    def prepare(self) -> None:
         self.prepares += 1
 
-    def start(self, context):
+    def start(self, context: process.StopContext) -> None:
         self.starts += 1
 
-    def observe(self):
+    def observe(self) -> process.ActionResult:
         self.observes += 1
         if self.finish:
             return process.ActionResult(True, True)
@@ -42,11 +49,11 @@ class Action:
             return self.observations.pop(0)
         return self.observations[0]
 
-    def cancel(self, deadline):
+    def cancel(self, deadline: float) -> None:
         self.cancels += 1
 
 
-def action_owner(action):
+def action_owner(action: Action) -> process.OwnedProcess:
     policy = process.StopPolicy(
         (process.StopStage(0.05, action, run_on_normal=True),), 0.1
     )
@@ -57,7 +64,9 @@ def action_owner(action):
 @pytest.mark.parametrize(
     "error", [OSError("helper"), ValueError("helper"), RuntimeError("helper")]
 )
-def test_action_kind_is_explicit_not_inferred_from_error_type(kind, error):
+def test_action_kind_is_explicit_not_inferred_from_error_type(
+    kind: str, error: Exception
+) -> None:
     failure = info(error, kind)
     action = Action([process.ActionResult(True, True, (failure,))])
     owner = action_owner(action)
@@ -80,11 +89,13 @@ def test_action_kind_is_explicit_not_inferred_from_error_type(kind, error):
     "error",
     [None, OSError("method"), RuntimeError("method"), KeyboardInterrupt("method")],
 )
-def test_direct_action_boundary_and_void_return_validation(method, error):
+def test_direct_action_boundary_and_void_return_validation(
+    method: str, error: BaseException | None
+) -> None:
     action = Action([process.ActionResult(True, True)])
     original = getattr(action, method)
 
-    def invoke(*args):
+    def invoke(*args: process.StopContext | float) -> int:
         original(*args)
         if error is not None:
             raise error
@@ -123,7 +134,7 @@ def test_direct_action_boundary_and_void_return_validation(method, error):
 
 
 @pytest.mark.sleepy
-def test_cumulative_action_failures_are_not_duplicated_or_erased():
+def test_cumulative_action_failures_are_not_duplicated_or_erased() -> None:
     error = OSError("known before done")
     failure = info(error)
     action = Action(
@@ -171,7 +182,7 @@ def test_cumulative_action_failures_are_not_duplicated_or_erased():
         settle(owner)
 
 
-def test_helper_snapshot_and_parent_context_are_orthogonal():
+def test_helper_snapshot_and_parent_context_are_orthogonal() -> None:
     error = OSError("helper read")
     helper_failure = info(error, "UNEXPECTED", "JOIN", process.ProcessStream.STDERR)
     helper = process.ProcessResult(
@@ -208,8 +219,8 @@ def test_helper_snapshot_and_parent_context_are_orthogonal():
     ],
 )
 def test_malformed_observation_cannot_discard_supplied_control_flow(
-    malformed, interrupt
-):
+    malformed: str, interrupt: BaseException
+) -> None:
     # Deliberately bypass record validation to exercise the consumer boundary,
     # as opposed to constructor rejection tested separately (upstream Jigbox 6BC.6).
     bad = (
@@ -265,28 +276,31 @@ def test_malformed_observation_cannot_discard_supplied_control_flow(
     ],
 )
 def test_callback_reporter_fallback_control_flow_has_exact_boundary(
-    monkeypatch, source, position, interrupt
-):
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    position: int,
+    interrupt: BaseException,
+) -> None:
     identity = tuple(process.ProcessStream)[position]
     diagnostic_error = OSError("callback diagnostic")
     reports, endings = [], []
     raised = []
 
-    def callback(stream, chunk):
+    def callback(stream: process.ProcessStream, chunk: bytes) -> None:
         if stream is identity:
             if source == "callback":
                 raised.append(interrupt)
                 raise interrupt
             raise diagnostic_error
 
-    def reporter(error, **context):
+    def reporter(error: Exception, **context: process.ProcessStream | str) -> None:
         reports.append((error, context))
         if source == "reporter":
             raise interrupt
         if source == "fallback":
             raise RuntimeError("reporter defect")
 
-    def fallback():
+    def fallback() -> Never:
         raise interrupt
 
     monkeypatch.setattr(process, "_fallback_callback_diagnostic", fallback)
@@ -312,30 +326,30 @@ def test_callback_reporter_fallback_control_flow_has_exact_boundary(
 @pytest.mark.parametrize("later_site", ["callback", "reporter", "fallback"])
 @pytest.mark.parametrize("position", [0, 1])
 def test_later_notification_interruption_does_not_replace_first(
-    monkeypatch, later_site, position
-):
+    monkeypatch: pytest.MonkeyPatch, later_site: str, position: int
+) -> None:
     first, later = KeyboardInterrupt("first chunk"), SystemExit("later end")
     identity = tuple(process.ProcessStream)[position]
     seen, endings = [], []
 
-    def chunk(stream, data):
+    def chunk(stream: process.ProcessStream, data: bytes) -> None:
         if stream is identity:
             seen.append(first)
             raise first
 
-    def end(stream, terminal):
+    def end(stream: process.ProcessStream, terminal: process.StreamOutcome) -> None:
         endings.append((stream, terminal))
         if seen:
             if later_site == "callback":
                 raise later
             raise OSError("ordinary end diagnostic")
 
-    def reporter(*args, **kwargs):
+    def reporter(*args: Exception, **kwargs: process.ProcessStream | str) -> Never:
         if later_site == "reporter":
             raise later
         raise ValueError("reporter diagnostic")
 
-    def fallback():
+    def fallback() -> Never:
         raise later
 
     monkeypatch.setattr(process, "_fallback_callback_diagnostic", fallback)
@@ -356,22 +370,24 @@ def test_later_notification_interruption_does_not_replace_first(
 
 
 @pytest.mark.parametrize("failure_site", ["chunk", "end"])
-def test_ordinary_callback_reporting_is_outside_locks_without_error_store(failure_site):
+def test_ordinary_callback_reporting_is_outside_locks_without_error_store(
+    failure_site: str,
+) -> None:
     error = ValueError("diagnostic only")
     reports, endings = [], []
     owner_ref = []
 
-    def reporter(actual, **context):
+    def reporter(actual: Exception, **context: process.ProcessStream | str) -> None:
         owner = owner_ref[0]
         assert owner._lock.acquire(blocking=False), "reporting held lifecycle lock"
         owner._lock.release()
         reports.append((actual, context))
 
-    def chunk(*args):
+    def chunk(*args: process.ProcessStream | bytes) -> None:
         if failure_site == "chunk":
             raise error
 
-    def end(*args):
+    def end(*args: process.ProcessStream | process.StreamOutcome) -> None:
         endings.append(args)
         if failure_site == "end":
             raise error
@@ -395,21 +411,23 @@ def test_ordinary_callback_reporting_is_outside_locks_without_error_store(failur
 
 
 @pytest.mark.parametrize("site", ["default", "fallback", "broken_fallback"])
-def test_reporting_defaults_are_fixed_safe_and_nonrecursive(monkeypatch, caplog, site):
+def test_reporting_defaults_are_fixed_safe_and_nonrecursive(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, site: str
+) -> None:
     secret = "https://user:credential@example.test/private"
     error = ValueError(secret)
     reports, fallbacks = [], []
 
-    def chunk(*args):
+    def chunk(*args: process.ProcessStream | bytes) -> Never:
         raise error
 
-    def reporter(actual, **context):
+    def reporter(actual: Exception, **context: process.ProcessStream | str) -> Never:
         reports.append(actual)
         raise RuntimeError(secret)
 
     if site == "broken_fallback":
 
-        def fallback():
+        def fallback() -> Never:
             fallbacks.append(True)
             raise OSError(secret)
 
@@ -437,19 +455,21 @@ def test_reporting_defaults_are_fixed_safe_and_nonrecursive(monkeypatch, caplog,
         settle(owner)
 
 
-def test_clean_eof_is_not_deferred_or_revised_by_sibling_failure(monkeypatch):
+def test_clean_eof_is_not_deferred_or_revised_by_sibling_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ended = threading.Event()
     failure = OSError("stderr read")
     original = process.OwnedProcess._read_chunk
     events = []
 
-    def read(self, index):
+    def read(self: process.OwnedProcess, index: int) -> bytes | None:
         if index == 1:
             assert ended.wait(2), "stdout EOF waited for its sibling"
             raise failure
         return original(self, index)
 
-    def end(identity, outcome):
+    def end(identity: process.ProcessStream, outcome: process.StreamOutcome) -> None:
         events.append((identity, outcome))
         if identity is process.ProcessStream.STDOUT:
             ended.set()
@@ -472,12 +492,14 @@ def test_clean_eof_is_not_deferred_or_revised_by_sibling_failure(monkeypatch):
 
 @pytest.mark.sleepy
 @pytest.mark.real_process_time
-def test_aborted_live_descriptor_reader_retains_owner_until_barrier(monkeypatch):
+def test_aborted_live_descriptor_reader_retains_owner_until_barrier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     entered, resume = threading.Event(), threading.Event()
     original = process.OwnedProcess._read_chunk
     events = []
 
-    def read(self, index):
+    def read(self: process.OwnedProcess, index: int) -> bytes | None:
         if index == 0:
             entered.set()
             assert resume.wait(3)
@@ -516,13 +538,15 @@ def test_aborted_live_descriptor_reader_retains_owner_until_barrier(monkeypatch)
 
 @pytest.mark.parametrize("publish_first", [False, True])
 def test_completion_racing_dispatch_has_once_only_end_attempt(
-    monkeypatch, publish_first
-):
+    monkeypatch: pytest.MonkeyPatch, publish_first: bool
+) -> None:
     ready, publish = threading.Event(), threading.Event()
     original = process.OwnedProcess._set_outcome
     events = []
 
-    def outcome(self, index, terminal):
+    def outcome(
+        self: process.OwnedProcess, index: int, terminal: process.StreamOutcome
+    ) -> None:
         if index == 1 and terminal is process.StreamOutcome.EOF:
             ready.set()
             assert publish.wait(3)
@@ -533,7 +557,7 @@ def test_completion_racing_dispatch_has_once_only_end_attempt(
     child.stderr.seek(0, 2)
     owner = launch(child)
 
-    def chunk(identity, data):
+    def chunk(identity: process.ProcessStream, data: bytes) -> None:
         events.append(("chunk", identity, data))
         assert ready.wait(1)
         publish.set()
@@ -565,14 +589,16 @@ def test_completion_racing_dispatch_has_once_only_end_attempt(
         BaseException("field"),
     ],
 )
-def test_malformed_field_access_cannot_escape_independent_cleanup(site, interrupt):
+def test_malformed_field_access_cannot_escape_independent_cleanup(
+    site: str, interrupt: BaseException
+) -> None:
     class Field:
         @property
-        def failures(self):
+        def failures(self) -> Never:
             raise interrupt
 
         @property
-        def error(self):
+        def error(self) -> Never:
             raise interrupt
 
     observation = Field()
@@ -582,7 +608,8 @@ def test_malformed_field_access_cannot_escape_independent_cleanup(site, interrup
             done=True, cleanup_complete=True, failures=(Field(),)
         ).items():
             object.__setattr__(observation, name, value)
-    action = Action([observation])
+    # The malformed observation deliberately violates the action contract.
+    action = Action([observation])  # ty: ignore[invalid-argument-type]
     child = Child()
     policy = process.StopPolicy(
         (process.StopStage(0.05, action, run_on_normal=True),), 0.1
@@ -620,9 +647,9 @@ def test_malformed_field_access_cannot_escape_independent_cleanup(site, interrup
     [OSError("release"), RuntimeError("release"), KeyboardInterrupt("release")],
 )
 def test_policy_coordination_failure_never_skips_reap_or_independent_release(
-    monkeypatch, fault, close_error
-):
-    def policy(self, deadline):
+    monkeypatch: pytest.MonkeyPatch, fault: BaseException, close_error: BaseException
+) -> None:
+    def policy(self: process.OwnedProcess, deadline: float) -> Never:
         raise fault
 
     monkeypatch.setattr(process.OwnedProcess, "_run_policy", policy)
@@ -668,12 +695,16 @@ def test_policy_coordination_failure_never_skips_reap_or_independent_release(
     [RuntimeError("observation setter"), SystemExit("observation setter")],
 )
 def test_refused_cleanup_attribute_cannot_replace_first_interruption(
-    monkeypatch, source, close_error, setter_error, process_stage_pause
-):
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    close_error: BaseException | None,
+    setter_error: BaseException,
+    process_stage_pause: ManualClock,
+) -> None:
     attempts = []
 
     class RefusingInterrupt(KeyboardInterrupt):
-        def __setattr__(self, name, value):
+        def __setattr__(self, name: str, value: process.OwnedProcess) -> None:
             if name == "cleanup":
                 attempts.append(name)
                 raise setter_error
@@ -688,11 +719,11 @@ def test_refused_cleanup_attribute_cannot_replace_first_interruption(
     prepared = []
     original = process._make_continuation
 
-    def continuation(callback):
+    def continuation(callback: MethodType) -> threading.Thread:
         prepared.append(callback.__self__)
         return original(callback)
 
-    def interrupt(*args):
+    def interrupt(*args: process.ProcessStream | bytes) -> Never:
         raise first
 
     monkeypatch.setattr(process, "_make_continuation", continuation)
@@ -725,7 +756,7 @@ def test_refused_cleanup_attribute_cannot_replace_first_interruption(
             settle(prepared[0])
 
 
-def test_completion_before_registration_preserves_chunk_then_end_once():
+def test_completion_before_registration_preserves_chunk_then_end_once() -> None:
     owner = launch(Child())
     events = []
     try:

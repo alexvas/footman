@@ -35,7 +35,7 @@ _MAX_SECONDARY_NOTES = 32
 def _note_text(exc: BaseException) -> str:
     try:
         rendered = f"secondary cleanup failure: {type(exc).__name__}: {exc}"
-    except Exception:  # pragma: no cover - defensive: broken __str__
+    except Exception:  # noqa: BLE001  # pragma: no cover - broken exception formatting must not replace the primary
         rendered = f"secondary cleanup failure: {type(exc).__name__}"
     if len(rendered) > _MAX_NOTE_CHARS:
         rendered = rendered[: _MAX_NOTE_CHARS - 3] + "..."
@@ -62,7 +62,7 @@ def _add_secondary_notes(
     for exc in secondary[:remaining]:
         try:
             add_note(_note_text(exc))
-        except Exception:  # pragma: no cover - exotic exception type
+        except Exception:  # noqa: BLE001  # pragma: no cover - custom add_note must not replace the primary
             return
 
 
@@ -228,7 +228,7 @@ class CleanupFailures:
             raise TypeError("cleanup action must be callable")
         try:
             action()
-        except BaseException as exc:  # classification is the point
+        except BaseException as exc:  # noqa: BLE001 - classify interruptions and defects before continuing cleanup
             if not isinstance(exc, Exception):
                 self._interruptions.append(exc)
             elif isinstance(exc, policy):

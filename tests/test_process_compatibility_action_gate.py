@@ -6,18 +6,27 @@ observation; the original upstream Jigbox 6BB expectations are revised according
 """
 
 import functools
+from collections.abc import Callable
 from contextlib import ExitStack
+from types import ModuleType
+from typing import Concatenate, Never, ParamSpec, TypeVar
 from unittest import mock
 
 import pytest
 
+from footman.process import OwnedProcess, StopContext, StopPolicy
 from tests.clock_support import ManualClock, module_clock, real_watchdog
 from tests.test_process_lifecycle import Child, secondary, workers
 from tests.test_process_stop_policy import Action, launch  # pytest fixture re-export
 from tests.test_process_stop_policy import api as api
 
+P = ParamSpec("P")
+R = TypeVar("R")
 
-def _policy_time(test):
+
+def _policy_time(
+    test: Callable[Concatenate[ModuleType, P], R],
+) -> Callable[Concatenate[ModuleType, P], R]:
     """Authority tests use logical time; real-budget tests live elsewhere.
 
     A scheduler pause must not select which injected errors these pure fake-
@@ -26,14 +35,16 @@ def _policy_time(test):
     """
 
     @functools.wraps(test)
-    def run(api, *args, **kwargs):
+    def run(api: ModuleType, *args: P.args, **kwargs: P.kwargs) -> R:
         original_launch = launch
         clock = ManualClock()
 
         with ExitStack() as stack:
 
-            def prepared_launch(*args, **kwargs):
-                owner = original_launch(*args, **kwargs)
+            def prepared_launch(
+                api: ModuleType, policy: StopPolicy, child: Child | None = None
+            ) -> OwnedProcess:
+                owner = original_launch(api, policy, child)
                 stack.enter_context(
                     real_watchdog(owner._phase_done, 5.0, name="phase-done")
                 )
@@ -47,7 +58,9 @@ def _policy_time(test):
 
 
 @_policy_time
-def test_required_compatibility_action_is_independent_of_local_poll_failure(api):
+def test_required_compatibility_action_is_independent_of_local_poll_failure(
+    api: ModuleType,
+) -> None:
     child = Child()
     primary = OSError("domain operation")
     poll_error = OSError("local child observation")
@@ -77,11 +90,11 @@ def test_required_compatibility_action_is_independent_of_local_poll_failure(api)
 @pytest.mark.parametrize("primary_kind", [None, ValueError, KeyboardInterrupt])
 @_policy_time
 def test_poll_and_action_failure_preserve_authority_and_independent_cleanup(
-    api,
-    poll_kind,
-    start_kind,
-    primary_kind,
-):
+    api: ModuleType,
+    poll_kind: type[BaseException],
+    start_kind: type[BaseException],
+    primary_kind: type[BaseException] | None,
+) -> None:
     child = Child()
     poll_error = poll_kind("context poll")
     start_error = start_kind("independent action start")
@@ -90,7 +103,7 @@ def test_poll_and_action_failure_preserve_authority_and_independent_cleanup(
     first, following = Action(api), Action(api)
     original_start = first.start
 
-    def start(context):
+    def start(context: StopContext) -> Never:
         original_start(context)
         raise start_error
 

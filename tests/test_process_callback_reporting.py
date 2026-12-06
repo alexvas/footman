@@ -3,6 +3,7 @@
 import inspect
 import logging
 import threading
+from typing import Never
 from unittest import mock
 
 import pytest
@@ -15,14 +16,18 @@ pytestmark = pytest.mark.process_time
 
 
 class Unrenderable(ValueError):
-    def __str__(self):
+    def __str__(self) -> str:
         raise AssertionError("generic layer rendered exception text")
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         raise AssertionError("generic layer rendered exception repr")
 
 
-def test_reporter_validation_precedes_all_acquisition():
+def no_replay(stream: process.ProcessStream, data: bytes) -> Never:
+    raise AssertionError("output replay")
+
+
+def test_reporter_validation_precedes_all_acquisition() -> None:
     signature = inspect.signature(OwnedProcess.launch)
     assert "reporter" in signature.parameters
     assert signature.parameters["reporter"].kind is inspect.Parameter.KEYWORD_ONLY
@@ -33,13 +38,16 @@ def test_reporter_validation_precedes_all_acquisition():
         process, "_prepare_stream", side_effect=AssertionError("prepared too early")
     ):
         with pytest.raises(TypeError):
-            OwnedProcess.launch(["child"], reporter=object(), factory=factory)
+            # Exercise runtime validation of a non-callable reporter.
+            OwnedProcess.launch(["child"], reporter=object(), factory=factory)  # ty: ignore[invalid-argument-type]
     factory.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["chunk", "end"])
 @pytest.mark.parametrize("mode", ["success", "cleanup_failure"])
-def test_structured_reporting_outside_locks_without_rendering_or_retention(kind, mode):
+def test_structured_reporting_outside_locks_without_rendering_or_retention(
+    kind: str, mode: str
+) -> None:
     stream, outcome = enums()
     error, close_error = Unrenderable(), OSError("release")
     child = Child()
@@ -47,13 +55,13 @@ def test_structured_reporting_outside_locks_without_rendering_or_retention(kind,
     if mode == "cleanup_failure":
         close = child.stdout.close
 
-        def fail_close():
+        def fail_close() -> Never:
             close()
             raise close_error
 
         child.stdout.close = fail_close
 
-    def report(exc, **context):
+    def report(exc: Exception, **context: process.ProcessStream | str) -> None:
         owner = owners[0]
         assert owner._lock.acquire(blocking=False), "reporter called under state lock"
         owner._lock.release()
@@ -62,7 +70,9 @@ def test_structured_reporting_outside_locks_without_rendering_or_retention(kind,
         assert context["stream"] in stream and context["callback_kind"] == kind
         reports.append((exc, context))
 
-    def fail(identity, value):
+    def fail(
+        identity: process.ProcessStream, value: bytes | process.StreamOutcome
+    ) -> Never:
         callbacks.append(identity)
         raise error
 
@@ -93,7 +103,9 @@ def test_structured_reporting_outside_locks_without_rendering_or_retention(kind,
 
 
 @pytest.mark.parametrize("reporter_mode", ["default", "raw", "masked", "broken"])
-def test_diagnostic_policy_and_fixed_safe_fallback(caplog, reporter_mode):
+def test_diagnostic_policy_and_fixed_safe_fallback(
+    caplog: pytest.LogCaptureFixture, reporter_mode: str
+) -> None:
     enums()
     text = "token https://private.invalid/token"
     error = ValueError(text)
@@ -101,7 +113,7 @@ def test_diagnostic_policy_and_fixed_safe_fallback(caplog, reporter_mode):
     reports = []
     logger = logging.getLogger("test.explicit.callback.policy")
 
-    def report(exc, **context):
+    def report(exc: Exception, **context: process.ProcessStream | str) -> None:
         reports.append(exc)
         if reporter_mode == "broken":
             raise reporter_error
@@ -110,7 +122,7 @@ def test_diagnostic_policy_and_fixed_safe_fallback(caplog, reporter_mode):
     owner = launch(Child(), reporter=None if reporter_mode == "default" else report)
     calls = []
 
-    def end(*args):
+    def end(*args: process.ProcessStream | process.StreamOutcome) -> Never:
         calls.append(args)
         raise error
 
@@ -141,8 +153,8 @@ def test_diagnostic_policy_and_fixed_safe_fallback(caplog, reporter_mode):
 @pytest.mark.parametrize("fallback_error", [None, OSError("sink failed")])
 @pytest.mark.parametrize("operation_failure", [False, True])
 def test_reporter_failure_uses_independent_once_only_nonrecursive_fallback(
-    fallback_error, operation_failure
-):
+    fallback_error: OSError | None, operation_failure: bool
+) -> None:
     enums()
     original, report_error = (
         ValueError("callback secret"),
@@ -153,14 +165,14 @@ def test_reporter_failure_uses_independent_once_only_nonrecursive_fallback(
     operation_error = OSError("wait operation")
     if operation_failure:
 
-        def fail_wait(timeout=None):
+        def fail_wait(timeout: float | None = None) -> Never:
             child.wait_attempts += 1
             raise operation_error
 
         child.wait = fail_wait
     owner = launch(child, reporter=reporter)
 
-    def end(*args):
+    def end(*args: process.ProcessStream | process.StreamOutcome) -> Never:
         raise original
 
     try:
@@ -190,8 +202,8 @@ def test_reporter_failure_uses_independent_once_only_nonrecursive_fallback(
 @pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit, GeneratorExit])
 @pytest.mark.parametrize("prior_kind", [OSError, KeyboardInterrupt])
 def test_rejected_late_interruption_callbacks_cannot_change_prior_delivery(
-    source, kind, prior_kind
-):
+    source: str, kind: type[BaseException], prior_kind: type[BaseException]
+) -> None:
     enums()
     prior = prior_kind("earlier operation")
     first, second = (
@@ -202,7 +214,7 @@ def test_rejected_late_interruption_callbacks_cannot_change_prior_delivery(
     reports, calls = [], []
     armed = False
 
-    def reporter(exc, **context):
+    def reporter(exc: Exception, **context: process.ProcessStream | str) -> None:
         reports.append(exc)
         if armed and source == "reporter":
             raise first
@@ -230,7 +242,9 @@ def test_rejected_late_interruption_callbacks_cannot_change_prior_delivery(
         )
         armed = True
 
-        def end(identity, terminal):
+        def end(
+            identity: process.ProcessStream, terminal: process.StreamOutcome
+        ) -> Never:
             calls.append((identity, terminal))
             if source == "callback":
                 raise first
@@ -251,9 +265,7 @@ def test_rejected_late_interruption_callbacks_cannot_change_prior_delivery(
             ) as fallback,
         ):
             with pytest.raises(RuntimeError):
-                owner.stream(
-                    lambda *a: pytest.fail("replayed output"), on_stream_end=end
-                )
+                owner.stream(no_replay, on_stream_end=end)
         assert calls == reports == [] and fallback.call_count == 0
         assert not hasattr(first, "process_result") and not hasattr(
             prior, "process_result"
@@ -275,8 +287,8 @@ def test_rejected_late_interruption_callbacks_cannot_change_prior_delivery(
 
 @pytest.mark.parametrize("prior_kind", [OSError, KeyboardInterrupt])
 def test_rejected_late_ordinary_callbacks_do_not_report_or_return_fresh_output(
-    prior_kind,
-):
+    prior_kind: type[BaseException],
+) -> None:
     enums()
     prior = prior_kind("earlier read")
     child = Child(stderr=Pipe(error=prior))
@@ -292,14 +304,14 @@ def test_rejected_late_ordinary_callbacks_do_not_report_or_return_fresh_output(
         notes = tuple(getattr(prior, "__notes__", ()))
         error = ValueError("late callback")
 
-        def end(*args):
+        def end(*args: process.ProcessStream | process.StreamOutcome) -> Never:
             raise error
 
         with mock.patch.object(
             owner, "_shutdown", side_effect=AssertionError("cleanup restarted")
         ):
             with pytest.raises(RuntimeError):
-                owner.stream(lambda *a: pytest.fail("output replay"), on_stream_end=end)
+                owner.stream(no_replay, on_stream_end=end)
         reporter.assert_not_called()
         assert owner.cleanup_status == status and not hasattr(prior, "process_result")
         assert tuple(getattr(prior, "__notes__", ())) == notes

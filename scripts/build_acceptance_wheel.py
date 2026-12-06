@@ -153,7 +153,7 @@ def build(tool, manifest, wrapper):
             "predicted_destinations": [str(sdist), str(wheel)],
             "produced_dist": post["produced_dist"],
         }
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - retain interruption through build evidence publication
         primary = error
     failures = CleanupFailures(primary)
     operation.update(post)

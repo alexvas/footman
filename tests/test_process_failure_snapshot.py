@@ -12,12 +12,12 @@ pytestmark = pytest.mark.process_time
 
 
 class Pipe(io.BytesIO):
-    def __init__(self, data, error=None):
+    def __init__(self, data: bytes, error: BaseException | None = None) -> None:
         super().__init__(data)
         self.error = error
         self.attempts = 0
 
-    def close(self):
+    def close(self) -> None:
         self.attempts += 1
         super().close()
         if self.error is not None:
@@ -25,27 +25,29 @@ class Pipe(io.BytesIO):
 
 
 class Child:
-    def __init__(self, error=None):
+    def __init__(self, error: BaseException | None = None) -> None:
         self.stdout = Pipe(b"retained stdout", error)
         self.stderr = Pipe(b"retained stderr")
         self.returncode = 7
 
-    def poll(self):
+    def poll(self) -> int:
         return self.returncode
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: float | None = None) -> int:
         return self.returncode
 
-    def terminate(self):
+    def terminate(self) -> None:
         self.returncode = -15
 
-    def kill(self):
+    def kill(self) -> None:
         self.returncode = -9
 
 
 @pytest.mark.parametrize("method", ["capture", "stream"])
 @pytest.mark.parametrize("kind", [OSError, RuntimeError, KeyboardInterrupt])
-def test_release_failure_returns_value_or_propagates_control_flow(method, kind):
+def test_release_failure_returns_value_or_propagates_control_flow(
+    method: str, kind: type[BaseException]
+) -> None:
     error = kind("release")
     child = Child(error)
     owner = OwnedProcess.launch(
@@ -53,7 +55,7 @@ def test_release_failure_returns_value_or_propagates_control_flow(method, kind):
     )
     calls = []
 
-    def collect():
+    def collect() -> ProcessResult:
         return (
             owner.stream(lambda name, chunk: calls.append((name, chunk)))
             if method == "stream"
@@ -75,7 +77,7 @@ def test_release_failure_returns_value_or_propagates_control_flow(method, kind):
         )
         assert not result.timed_out
         with pytest.raises(FrozenInstanceError):
-            result.stdout = b"changed"
+            result.stdout = b"changed"  # type: ignore  # frozen result must reject writes
         lifecycle = result.lifecycle
     assert lifecycle.complete and lifecycle.failures[0].error is error
     assert lifecycle.failures[0].phase.name == "RELEASE"
@@ -91,7 +93,7 @@ def test_release_failure_returns_value_or_propagates_control_flow(method, kind):
     assert child.stdout.attempts == child.stderr.attempts == 1
 
 
-def test_prepared_factory_failure_returns_owner_without_exception_snapshot():
+def test_prepared_factory_failure_returns_owner_without_exception_snapshot() -> None:
     error = OSError("launch")
     owner = OwnedProcess.launch(["child"], factory=mock.Mock(side_effect=error))
     result = owner.capture()

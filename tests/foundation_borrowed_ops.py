@@ -19,7 +19,9 @@ def replaceat(
 }
 
 
-def borrowed_policy_nodes(filename, tree):
+def borrowed_policy_nodes(
+    filename: str, tree: ast.Module
+) -> tuple[set[ast.FunctionDef | ast.AsyncFunctionDef], set[ast.Attribute]]:
     """Recognize only exact methods directly in the two designated classes."""
     if filename != "operations.py":
         return set(), set()
@@ -33,6 +35,7 @@ def borrowed_policy_nodes(filename, tree):
         if len(classes) != 1:
             continue
         for expected in ast.parse(approved).body:
+            assert isinstance(expected, (ast.FunctionDef, ast.AsyncFunctionDef))
             methods = [
                 node
                 for node in classes[0].body
@@ -49,7 +52,7 @@ def borrowed_policy_nodes(filename, tree):
     return definitions, attributes
 
 
-def source_without_borrowed_fsync(filename, source):
+def source_without_borrowed_fsync(filename: str, source: str) -> str:
     """Mask only the verified OS attribute in the text-based authority guard."""
     _, attributes = borrowed_policy_nodes(filename, ast.parse(source))
     lines = source.encode().splitlines(keepends=True)

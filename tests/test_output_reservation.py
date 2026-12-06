@@ -450,7 +450,7 @@ def test_inflight_cleanup_invalidates_views_and_waits_for_release(
         # or letting a worker's KeyboardInterrupt interrupt the test runner.
         try:
             reserved.close(primary)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - deliver worker interruption identity to the test
             return error
         return None
 

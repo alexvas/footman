@@ -118,7 +118,7 @@ class Commands:
                 owner.cleanup_status.complete and not owner.cleanup_status.failures,
                 "host helper cleanup incomplete",
             )
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - retain failure while recording command and cleanup evidence
             primary = error
         if owner is not None:
             record["status"] = owner.returncode
@@ -333,7 +333,7 @@ class HostFlow:
         result = None
         try:
             result = anyio.run(call)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - retain interruption while writing service stderr evidence
             primary = error
         failures = CleanupFailures(primary)
         failures.run(

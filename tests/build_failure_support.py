@@ -55,7 +55,7 @@ def exercise(root, tmp, surface, invoke, fault):
     ):
         try:
             invoke(prepared, evidence)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - assert the exact injected failure or interruption
             caught = error
     if not (len(operations) == 1 and operations[0]["status"] == scenario.build_status):
         raise AssertionError(

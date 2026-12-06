@@ -32,16 +32,16 @@ publication_control = KeyboardInterrupt("injected real leg publication interrupt
 def record(kind):
     fault_events.append(kind)
 
-def core_write(self, path, data):
+def core_write(self, path, data, **options):
     if FAULT_MODE == "combined" and str(path).endswith("/staged_bytes/workspace/host_tests/expectation_input.json"):
         value = json.loads(data)
         value["expected_override"] = True
         data = json.dumps(value).encode()
         record("invalid-input")
-    return original_core_write(self, path, data)
+    return original_core_write(self, path, data, **options)
 
-def mkdir(self, path):
-    result = original_core_mkdir(self, path)
+def mkdir(self, path, **options):
+    result = original_core_mkdir(self, path, **options)
     if str(path).endswith("/normal/workspace/host_tests"):
         if FAULT_MODE == "normal-input":
             original_core_write(self, Path(path) / "expectation_input.json", b'{"schema_version":1,"case_id":"cleanup","expected_override":false}')

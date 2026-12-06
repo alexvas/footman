@@ -580,7 +580,7 @@ def _build_and_install_contract_wheel(
         observation = command(
             ["uv", "build"], cwd=root, env=environment, timeout_seconds=remaining()
         )
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - verify build inputs before propagating the failure
         primary = error
     else:
         observation.update(attempted=True, pre_identity=before, post_identity=None)

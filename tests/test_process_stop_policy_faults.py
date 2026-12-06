@@ -6,13 +6,16 @@ import os
 import sys
 import threading
 import time
+from types import MethodType, ModuleType
+from typing import Never
 from unittest import mock
 
 import pytest
 
 from footman.filesystem.descriptors import OwnedDescriptor
 from footman.filesystem.operations import PosixDescriptorOps
-from tests.clock_support import real_watchdog
+from footman.process import LifecycleResult, OwnedProcess, StopContext
+from tests.clock_support import ManualClock, real_watchdog
 from tests.test_process_lifecycle import Child, secondary, workers
 from tests.test_process_stop_policy import (  # pytest fixture re-export
     Action,
@@ -24,11 +27,11 @@ from tests.test_process_stop_policy import api as api
 pytestmark = pytest.mark.process_time
 
 
-def errors(result):
+def errors(result: LifecycleResult) -> tuple[BaseException, ...]:
     return tuple(f.error for f in result.failures)
 
 
-def authority(result):
+def authority(result: LifecycleResult) -> BaseException | None:
     return result.failures[0].error if result.failures else None
 
 
@@ -36,13 +39,13 @@ def authority(result):
 @pytest.mark.parametrize("boundary", ["start", "observe", "cancel"])
 @pytest.mark.parametrize("kind", [OSError, RuntimeError, KeyboardInterrupt])
 def test_each_action_boundary_preserves_primary_and_independent_release(
-    api, boundary, kind
-):
+    api: ModuleType, boundary: str, kind: type[BaseException]
+) -> None:
     error = kind("action boundary")
     action = Action(api)
     original = getattr(action, boundary)
 
-    def fail(*args):
+    def fail(*args: StopContext | float) -> Never:
         original(*args)
         raise error
 
@@ -87,8 +90,12 @@ def test_each_action_boundary_preserves_primary_and_independent_release(
 @pytest.mark.parametrize("kind", [OSError, RuntimeError, KeyboardInterrupt])
 @pytest.mark.parametrize("primary_kind", [None, ValueError, KeyboardInterrupt])
 def test_stage_child_poll_failure_advances_and_preserves_cleanup(
-    api, boundary, kind, primary_kind, next_stage
-):
+    api: ModuleType,
+    boundary: str,
+    kind: type[BaseException],
+    primary_kind: type[BaseException] | None,
+    next_stage: bool,
+) -> None:
     error = kind("stage poll")
     primary = primary_kind("operation") if primary_kind else None
     release_error = OSError("independent release")
@@ -103,7 +110,7 @@ def test_stage_child_poll_failure_advances_and_preserves_cleanup(
     calls = []
     failure_at = 2 if boundary == "wait" else 1
 
-    def poll():
+    def poll() -> int | None:
         calls.append(True)
         if len(calls) == failure_at:
             raise error
@@ -149,7 +156,9 @@ def test_stage_child_poll_failure_advances_and_preserves_cleanup(
 
 
 @pytest.mark.parametrize("kind", [OSError, RuntimeError, KeyboardInterrupt])
-def test_persistent_stage_poll_failure_still_reaps_and_releases(api, kind):
+def test_persistent_stage_poll_failure_still_reaps_and_releases(
+    api: ModuleType, kind: type[BaseException]
+) -> None:
     error = kind("persistent poll")
     child = Child()
     child.poll = mock.Mock(side_effect=error)
@@ -176,14 +185,16 @@ def test_persistent_stage_poll_failure_still_reaps_and_releases(api, kind):
 
 @pytest.mark.parametrize("poll_kind", [OSError, RuntimeError, KeyboardInterrupt])
 @pytest.mark.parametrize("release_kind", [OSError, RuntimeError, KeyboardInterrupt])
-def test_context_exit_poll_failure_always_cleans_up(api, poll_kind, release_kind):
+def test_context_exit_poll_failure_always_cleans_up(
+    api: ModuleType, poll_kind: type[BaseException], release_kind: type[BaseException]
+) -> None:
     poll_error, release_error = poll_kind("exit poll"), release_kind("release")
     sibling_error = OSError("sibling release")
     child = Child((release_error, sibling_error))
     original = child.poll
     owner = launch(api, None, child)
 
-    def poll_once():
+    def poll_once() -> Never:
         child.poll = original
         raise poll_error
 
@@ -218,7 +229,9 @@ def test_context_exit_poll_failure_always_cleans_up(api, poll_kind, release_kind
 
 
 @pytest.mark.parametrize("primary_kind", [ValueError, KeyboardInterrupt])
-def test_context_exit_active_primary_skips_poll_and_keeps_identity(api, primary_kind):
+def test_context_exit_active_primary_skips_poll_and_keeps_identity(
+    api: ModuleType, primary_kind: type[BaseException]
+) -> None:
     primary = primary_kind("body")
     child = Child((OSError("release"), None))
     owner = launch(api, None, child)
@@ -236,8 +249,11 @@ def test_context_exit_active_primary_skips_poll_and_keeps_identity(api, primary_
 @pytest.mark.parametrize("after_delivery", [False, True])
 @pytest.mark.parametrize("with_defect", [False, True])
 def test_raised_observer_errors_escalate_by_class_without_delivery_mutation(
-    api, after_delivery, with_defect, process_stage_pause
-):
+    api: ModuleType,
+    after_delivery: bool,
+    with_defect: bool,
+    process_stage_pause: ManualClock,
+) -> None:
     ordinary, defect, interruption = (
         OSError("observe"),
         RuntimeError("observe"),
@@ -245,15 +261,15 @@ def test_raised_observer_errors_escalate_by_class_without_delivery_mutation(
     )
     action = Action(api)
     original_observe = action.observe
-    current = [ordinary]
+    current: list[BaseException] = [ordinary]
 
-    def observe():
+    def observe() -> Never:
         raise current[0]
 
     action.observe = observe
     owner = launch(api, plan(api, action))
 
-    def escalate():
+    def escalate() -> None:
         for error in [defect, interruption] if with_defect else [interruption]:
             current[0] = error
             owner._observe_actions()
@@ -264,7 +280,7 @@ def test_raised_observer_errors_escalate_by_class_without_delivery_mutation(
 
     publish = owner._publish
 
-    def publish_escalated(complete):
+    def publish_escalated(complete: bool) -> None:
         escalate()
         publish(complete)
 
@@ -309,14 +325,18 @@ def test_raised_observer_errors_escalate_by_class_without_delivery_mutation(
 @pytest.mark.parametrize("kind", [OSError, RuntimeError, KeyboardInterrupt])
 @pytest.mark.parametrize("pending", [False, True])
 def test_action_boundary_failure_survives_successful_and_late_observation(
-    api, boundary, kind, pending, process_stage_pause
-):
+    api: ModuleType,
+    boundary: str,
+    kind: type[BaseException],
+    pending: bool,
+    process_stage_pause: ManualClock,
+) -> None:
     error = kind("boundary")
     primary = ValueError("domain primary")
     action = Action(api, pending=pending)
     original = getattr(action, boundary)
 
-    def fail(*args):
+    def fail(*args: StopContext | float) -> Never:
         original(*args)
         raise error
 
@@ -357,16 +377,16 @@ def test_action_boundary_failure_survives_successful_and_late_observation(
 @pytest.mark.parametrize("start_kind", [OSError, RuntimeError, KeyboardInterrupt])
 @pytest.mark.parametrize("cancel_kind", [OSError, RuntimeError, KeyboardInterrupt])
 def test_start_and_cancel_action_errors_use_shared_precedence(
-    api, start_kind, cancel_kind
-):
+    api: ModuleType, start_kind: type[BaseException], cancel_kind: type[BaseException]
+) -> None:
     start_error, cancel_error = start_kind("start"), cancel_kind("cancel")
     action = Action(api)
 
-    def start(context):
+    def start(context: StopContext) -> Never:
         action.calls.append("start")
         raise start_error
 
-    def cancel(deadline):
+    def cancel(deadline: float) -> Never:
         action.calls.append("cancel")
         raise cancel_error
 
@@ -392,7 +412,7 @@ def test_start_and_cancel_action_errors_use_shared_precedence(
     assert not workers()
 
 
-def test_prepare_interruption_and_independent_cleanup_defect(api):
+def test_prepare_interruption_and_independent_cleanup_defect(api: ModuleType) -> None:
     first = Action(api)
     interrupt = KeyboardInterrupt("readiness")
     second = Action(api, prepare_error=interrupt)
@@ -405,7 +425,7 @@ def test_prepare_interruption_and_independent_cleanup_defect(api):
     prepared = []
     original = api._make_continuation
 
-    def continuation(callback):
+    def continuation(callback: MethodType) -> threading.Thread:
         prepared.append(callback.__self__)
         return original(callback)
 
@@ -425,7 +445,7 @@ def test_prepare_interruption_and_independent_cleanup_defect(api):
 
 
 @pytest.mark.sleepy
-def test_failed_readiness_retains_pending_prepared_resources(api):
+def test_failed_readiness_retains_pending_prepared_resources(api: ModuleType) -> None:
     error = OSError("readiness")
     action = Action(api, pending=True, prepare_error=error)
     factory = mock.Mock()
@@ -438,7 +458,8 @@ def test_failed_readiness_retains_pending_prepared_resources(api):
                 factory=factory,
             )
         assert caught.value is error
-        owner = caught.value.cleanup
+        owner = caught.value.cleanup  # type: ignore  # dynamically attached cleanup
+        assert isinstance(owner, OwnedProcess)
         assert not owner.wait_cleanup(0.01).complete
         assert "start" not in action.calls
         factory.assert_not_called()
@@ -449,7 +470,7 @@ def test_failed_readiness_retains_pending_prepared_resources(api):
     assert not workers()
 
 
-def test_invalid_readiness_acknowledgement_is_not_success(api):
+def test_invalid_readiness_acknowledgement_is_not_success(api: ModuleType) -> None:
     action = Action(api)
     action.prepare = mock.Mock(return_value=False)
     factory = mock.Mock()
@@ -465,18 +486,19 @@ def test_invalid_readiness_acknowledgement_is_not_success(api):
     assert not workers()
 
 
-def test_live_reader_and_pending_action_keep_exact_owners(api, process_stage_pause):
+def test_live_reader_and_pending_action_keep_exact_owners(
+    api: ModuleType, process_stage_pause: ManualClock
+) -> None:
     action = Action(api, pending=True)
     blocked, release = threading.Event(), threading.Event()
     child = Child()
-    child.stdout.fileno = lambda: (
-        -1
-    )  # Unknown descriptor, never the descriptor-less seam.
+    # Unknown descriptor, never the descriptor-less seam.
+    child.stdout.fileno = lambda: -1  # type: ignore  # inject invalid descriptor
 
-    def configure(self, index):
+    def configure(self: OwnedProcess, index: int) -> None:
         pass
 
-    def read(self, index):
+    def read(self: OwnedProcess, index: int) -> None:
         if index == 0:
             blocked.set()
             release.wait()
@@ -505,7 +527,7 @@ def test_live_reader_and_pending_action_keep_exact_owners(api, process_stage_pau
 
 
 @pytest.mark.sleepy
-def test_action_done_and_resource_completion_are_both_required(api):
+def test_action_done_and_resource_completion_are_both_required(api: ModuleType) -> None:
     action = Action(api)
     settled = threading.Event()
     action.observe = lambda: api.ActionResult(settled.is_set(), True)
@@ -527,7 +549,9 @@ def test_action_done_and_resource_completion_are_both_required(api):
 
 
 @pytest.mark.sleepy
-def test_late_action_interruption_preserves_delivered_error_and_diagnostics(api):
+def test_late_action_interruption_preserves_delivered_error_and_diagnostics(
+    api: ModuleType,
+) -> None:
     ordinary = OSError("control failure")
     action = Action(api, pending=True, error=ordinary)
     owner = launch(api, plan(api, action))
@@ -553,7 +577,9 @@ def test_late_action_interruption_preserves_delivered_error_and_diagnostics(api)
 
 @pytest.mark.sleepy
 @pytest.mark.real_process_time
-def test_real_descendant_pipe_deadline_race_and_unrelated_descriptor(api):
+def test_real_descendant_pipe_deadline_race_and_unrelated_descriptor(
+    api: ModuleType,
+) -> None:
     ops, label = PosixDescriptorOps(), "unrelated descriptor"
     fd = ops.openat(None, os.devnull, os.O_RDONLY)
     unrelated = OwnedDescriptor(ops, fd, label=label)

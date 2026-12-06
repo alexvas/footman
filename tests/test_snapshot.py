@@ -851,7 +851,7 @@ def test_snapshot_independent_release_and_concurrent_repeat(
         try:
             with snapshot:
                 raise primary
-        except BaseException as caught:
+        except BaseException as caught:  # noqa: BLE001 - assert exact primary including process interruption
             assert caught is primary
             assert failure in getattr(primary, "_transaction_secondary", [])
     count = len(seen)

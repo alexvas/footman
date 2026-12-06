@@ -66,7 +66,7 @@ def test_loss_collector_failure_authority_and_independent_cleanup(
         with scope:
             if boundary == "body":
                 raise primary
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - assert exact operation or cleanup interruption
         caught = error
     joined = boundary in {"start-after", "body", "success"}
     expected = (
@@ -225,7 +225,7 @@ def test_loss_collector_start_failure_settles_real_owner(
         entered.set()
         try:
             owner.stream(lambda *_: None)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - report all collector thread failures to the test
             collected_errors.append(error)
 
     monkeypatch.setattr(support, "threading", SimpleNamespace(Thread=Collector))
@@ -602,7 +602,7 @@ def test_observation_writer_publishes_only_complete_bytes(tmp_path, monkeypatch,
     def write():
         try:
             provenance.write_observation(target, provenance.canonical({"ok": True}))
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - report all writer thread failures to the test
             failures.append(error)
 
     monkeypatch.setattr(os, "write", pause_before_write)
@@ -1364,7 +1364,7 @@ def test_worker_scope_once_only_cleanup_and_failure_authority(
             assert obtain() is obtain() is value
             if fault in {"operation-close", "interruption"}:
                 raise operation
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - assert exact operation or cleanup interruption
         caught = error
     assert caught is (
         None
@@ -1409,7 +1409,7 @@ def test_worker_scope_without_obtain_acquires_and_finishes_nothing(
         with scope as obtain:
             if boundary != "normal":
                 raise marker
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - assert exact interruption or operation failure
         caught = error
     assert caught is (None if boundary == "normal" else marker)
     for _ in range(3):

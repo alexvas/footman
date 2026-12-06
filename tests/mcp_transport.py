@@ -39,7 +39,7 @@ def write_frame(owner, data, remaining, *, handoff=None):
         count = owner.write_stdin(data, timeout_seconds=remaining)
         if count != len(data):
             raise OSError("managed stdin did not accept the entire frame")
-    except BaseException as caught:
+    except BaseException as caught:  # noqa: BLE001 - capture write progress before handing off interruption
         error = caught
     observation = owner.stdin_write_observation()
     if error is not None and observation is previous:
@@ -132,7 +132,7 @@ async def stdio_transport(
                 return
             except queue.Full:
                 continue
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - publish queue failure and stop collecting frames
                 observed.failure = observed.failure or error
                 discard.set()
                 return
@@ -150,7 +150,7 @@ async def stdio_transport(
     def collect():
         try:
             observed.result = owner.stream(chunk, on_stream_end=terminal)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - report collector thread failure and signal settlement
             observed.failure = observed.failure or error
         finally:
             collected.set()
@@ -185,7 +185,7 @@ async def stdio_transport(
                             message = SessionMessage(
                                 types.JSONRPCMessage.model_validate_json(line)
                             )
-                        except Exception as error:
+                        except Exception as error:  # noqa: BLE001 - deliver arbitrary frame validation failure to peer
                             observed.failure = observed.failure or error
                             message = error
                         await incoming_send.send(message)
@@ -197,7 +197,7 @@ async def stdio_transport(
                     )
         except anyio.BrokenResourceError, anyio.ClosedResourceError:
             discard.set()
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - retain reader failure and stop accepting frames
             observed.failure = observed.failure or error
             discard.set()
 
@@ -276,7 +276,7 @@ async def stdio_transport(
                     observed.failure = observed.failure or RuntimeError(
                         f"transport cleanup incomplete or failed: {status}"
                     )
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - close memory streams before propagating shutdown failure
                 release_error = error
             _close_memory(memory, primary=primary, release_error=release_error)
     if observed.failure is not None:

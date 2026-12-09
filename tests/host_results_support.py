@@ -13,7 +13,11 @@ import stat
 from pathlib import Path
 
 from footman.filesystem.cleanup import CleanupFailures
-from footman.filesystem.descriptors import DirectoryDescriptor, OwnedDescriptor
+from footman.filesystem.descriptors import (
+    DescriptorError,
+    DirectoryDescriptor,
+    OwnedDescriptor,
+)
 from footman.filesystem.operations import DescriptorOps, PosixDescriptorOps
 from tests import host_acceptance_contract_support as h
 from tests import mcp_provenance as p
@@ -31,25 +35,31 @@ def read_accepted_report(path, *, ops: DescriptorOps | None = None):
     """
     path = Path(path)
 
-    def accept(data):
-        value = json.loads(data.decode("utf-8"), object_pairs_hook=p.unique)
-        h.check(isinstance(value, dict), "report must be an object")
-        h.check(
-            type(value.get("schema_version")) is int and value["schema_version"] == 1,
-            "unsupported report schema",
-        )
-        h.check(value.get("state") == "final", "report is not final")
-        h.check(value.get("success") is True, "report is not successful")
-        h.check(value.get("run_id") == path.parent.name, "report run identity mismatch")
-        root = value.get("repository_root")
-        h.check(
-            isinstance(root, str) and Path(root).is_absolute(),
-            "report repository root must be absolute",
-        )
-        return value
-
     selected = PosixDescriptorOps() if ops is None else ops
-    return _read_path(path, selected, transform=accept, shared=_shared_path(path))
+    return _read_path(
+        path,
+        selected,
+        transform=lambda data: _accept_report(data, path.parent.name),
+        shared=_shared_path(path),
+    )
+
+
+def _accept_report(data, run_name):
+    value = json.loads(data.decode("utf-8"), object_pairs_hook=p.unique)
+    h.check(isinstance(value, dict), "report must be an object")
+    h.check(
+        type(value.get("schema_version")) is int and value["schema_version"] == 1,
+        "unsupported report schema",
+    )
+    h.check(value.get("state") == "final", "report is not final")
+    h.check(value.get("success") is True, "report is not successful")
+    h.check(value.get("run_id") == run_name, "report run identity mismatch")
+    root = value.get("repository_root")
+    h.check(
+        isinstance(root, str) and Path(root).is_absolute(),
+        "report repository root must be absolute",
+    )
+    return value
 
 
 def _shared_path(path):
@@ -120,13 +130,35 @@ def _write_evidence(path, data, ops):
         ops.fsync(parent.fd)
 
 
-def _inventory(owner, ops, *, shared=False):
+def _opaque_entry(name, info):
+    return {
+        "path": name,
+        "kind": stat.S_IFMT(info.st_mode),
+        "device": info.st_dev,
+        "inode": info.st_ino,
+    }
+
+
+def _matches_run(info, identity):
+    return stat.S_ISDIR(info.st_mode) and _identity(info) == identity
+
+
+def _inventory(owner, ops, *, shared=False, claims=None, skip_top_level=None):
     entries = []
 
     def visit(directory, relative):
         for name in sorted(directory.list_names()):
+            if not relative.parts and name == skip_top_level:
+                continue  # The sentinel is inspected and settled independently.
             info = directory.stat_child(name)
             path = relative / name
+            if claims is not None and not relative.parts:
+                if name not in claims:
+                    entries.append(_opaque_entry(name, info))
+                    continue
+                h.check(
+                    _matches_run(info, claims[name]), "reserved run identity changed"
+                )
             record = {
                 "path": path.as_posix(),
                 "mode": stat.S_IMODE(info.st_mode),
@@ -136,6 +168,12 @@ def _inventory(owner, ops, *, shared=False):
             if stat.S_ISDIR(info.st_mode):
                 record["kind"] = "directory"
                 with directory.open_directory(name, require_owner=not shared) as child:
+                    if claims is not None and not relative.parts:
+                        opened = ops.fstat(child.fd)
+                        h.check(
+                            _matches_run(opened, claims[name]),
+                            "reserved run identity changed",
+                        )
                     visit(child, path)
             elif stat.S_ISREG(info.st_mode):
                 record.update(
@@ -154,7 +192,34 @@ def _inventory(owner, ops, *, shared=False):
     return sorted(entries, key=lambda entry: entry["path"])
 
 
-def _snapshot(base, expected_identity, ops):
+def _inspect_sentinel(owner, name, identity, baseline, ops):
+    try:
+        info = owner.stat_child(name)
+        h.check(_matches_run(info, identity), "sentinel identity changed")
+        with owner.open_directory(name) as child:
+            opened = ops.fstat(child.fd)
+            h.check(_matches_run(opened, identity), "sentinel identity changed")
+            observed = [
+                {
+                    "path": ".",
+                    "kind": "directory",
+                    "mode": stat.S_IMODE(opened.st_mode),
+                    "device": opened.st_dev,
+                    "inode": opened.st_ino,
+                },
+                *_inventory(child, ops),
+            ]
+        current = owner.stat_child(name)
+        h.check(_matches_run(current, identity), "sentinel identity changed")
+        h.check(observed == baseline, "claimed tree changed")
+    except (OSError, DescriptorError, ValueError, AssertionError) as error:
+        raise AssertionError(f"sentinel preservation: {error}") from error
+    return [
+        {**entry, "path": (Path(name) / entry["path"]).as_posix()} for entry in observed
+    ]
+
+
+def _snapshot(base, expected_identity, ops, *, claims=None, sentinel_check=None):
     shared = _shared_path(base)
     with DirectoryDescriptor.open_secure_path(
         ops, base, require_owner=not shared
@@ -162,9 +227,35 @@ def _snapshot(base, expected_identity, ops):
         identity = _identity(ops.fstat(owner.fd))
         expected = identity if expected_identity is None else expected_identity
         _check_base(owner, base, expected, ops)
-        entries = _inventory(owner, ops, shared=shared)
+        if claims is None:
+            entries = _inventory(owner, ops, shared=shared)
+        else:
+            if sentinel_check is None:
+                entries = _inventory(owner, ops, shared=shared, claims=claims)
+            else:
+                entries = _inventory(
+                    owner,
+                    ops,
+                    shared=shared,
+                    claims=claims,
+                    skip_top_level=sentinel_check[0],
+                )
+            for name, claimed_identity in claims.items():
+                h.check(
+                    _matches_run(owner.stat_child(name), claimed_identity),
+                    "reserved run identity changed",
+                )
+            if sentinel_check is not None:
+                sentinel, expected_run, baseline, failures = sentinel_check
+
+                def inspect():
+                    entries.extend(
+                        _inspect_sentinel(owner, sentinel, expected_run, baseline, ops)
+                    )
+
+                failures.run(inspect, ordinary=(Exception,))
         _check_base(owner, base, expected, ops)
-        return identity, entries
+        return identity, sorted(entries, key=lambda entry: entry["path"])
 
 
 def inventory(base, *, expected_identity=None, ops: DescriptorOps | None = None):
@@ -180,6 +271,14 @@ def _preserved_subtree(entries, name):
         for entry in entries
         if Path(entry["path"]).is_relative_to(prefix)
     ]
+
+
+def read_relative_file(directory, parts, expected, ops):
+    """Read a file beneath a held directory through no-follow child opens."""
+    if len(parts) == 1:
+        return _read_file(directory, parts[0], expected, ops)
+    with directory.open_directory(parts[0]) as child:
+        return read_relative_file(child, parts[1:], expected, ops)
 
 
 def _verify_preserved_leaf(directory, name, entry, ops):
@@ -264,7 +363,12 @@ class ResultsLedger:
         disposable_venv_profiles=(),
         quiescence=None,
         ops: DescriptorOps | None = None,
+        opaque_unclaimed=False,
     ):
+        h.check(type(opaque_unclaimed) is bool, "opaque_unclaimed must be boolean")
+        self._opaque_unclaimed = opaque_unclaimed
+        self._sentinel_baseline = None
+        self.claims = {}
         self.ops = PosixDescriptorOps() if ops is None else ops
         # Opt-in only for the fixed prepared integration layout, never a broad
         # basename exclusion. All omitted payload bytes remain in the inventory
@@ -299,7 +403,12 @@ class ResultsLedger:
             h.check(
                 all(type(value) is int for value in expected), "invalid base receipt"
             )
-        self.base_identity, observed = _snapshot(self.base, expected, self.ops)
+        self.base_identity, observed = _snapshot(
+            self.base,
+            expected,
+            self.ops,
+            claims=self.claims if self.opaque_unclaimed else None,
+        )
         # A successful exclusive mkdir receipt proves an initially empty base.
         # Descendants observed later still need independent reservation claims;
         # unknown entries remain unowned and prevent cleanup. Never rebind an
@@ -314,12 +423,36 @@ class ResultsLedger:
             self.evidence / "base-identity.json",
             p.canonical({"path": str(self.base), "identity": self.base_identity}),
         )
-        self.claims = {}
         self.attempted = False
         self.failure = None
         self.reconciliation_failure = None
         self.after = None
         self._write(self.evidence / "before.json", p.canonical(self.before))
+
+    @property
+    def opaque_unclaimed(self):
+        return self._opaque_unclaimed
+
+    def observe(self):
+        return self._observe(self.claims)
+
+    def observe_residue(self):
+        return self._observe({})
+
+    def _observe(self, claims, *, sentinel_check=None):
+        if self.opaque_unclaimed:
+            return _snapshot(
+                self.base,
+                self.base_identity,
+                self.ops,
+                claims=claims,
+                sentinel_check=sentinel_check,
+            )[1]
+        return inventory(self.base, expected_identity=self.base_identity, ops=self.ops)
+
+    def capture_sentinel(self, name):
+        h.check(name in self.claims, "sentinel has no reservation receipt")
+        self._sentinel_baseline = (name, _preserved_subtree(self.observe(), name))
 
     def _write(self, path, data):
         _write_evidence(path, data, self.ops)
@@ -346,6 +479,13 @@ class ResultsLedger:
     def claim(self, path, *, reservation_succeeded, reservation_identity=None):
         path = Path(path)
         h.check(reservation_succeeded is True, "failed reservation grants no ownership")
+        if self.opaque_unclaimed:
+            h.check(
+                isinstance(reservation_identity, tuple)
+                and len(reservation_identity) == 2
+                and all(type(value) is int for value in reservation_identity),
+                "opaque run claim requires an acquisition-time device/inode",
+            )
         h.check(path.parent == self.base, "run is not an immediate base child")
         h.check(not self.attempted, "cleanup already attempted")
         h.check(path.name not in self.claims, "duplicate run claim")
@@ -371,6 +511,40 @@ class ResultsLedger:
             p.canonical({"path": str(path), "identity": self.claims[path.name]}),
         )
 
+    def select_reports(self, names, *, count):
+        before = {entry["path"].split("/")[0] for entry in self.before}
+        created = set(names) - before
+        h.check(
+            created == self.claims.keys() and len(self.claims) == count,
+            "new directory/report is not a reservation receipt",
+        )
+        for name, expected in sorted(self.claims.items()):
+            run = self.base / name
+            with DirectoryDescriptor.open_secure_path(
+                self.ops, self.base, require_owner=not _shared_path(self.base)
+            ) as parent:
+                _check_base(parent, self.base, self.base_identity, self.ops)
+                info = parent.stat_child(name)
+                h.check(
+                    stat.S_ISDIR(info.st_mode) and _identity(info) == expected,
+                    "reserved run identity changed",
+                )
+                with parent.open_directory(name) as child:
+                    h.check(
+                        _identity(self.ops.fstat(child.fd)) == expected,
+                        "reserved run identity changed",
+                    )
+                    report = _read_file(
+                        child,
+                        "report.json",
+                        None,
+                        self.ops,
+                        transform=lambda data, run_name=name: _accept_report(
+                            data, run_name
+                        ),
+                    )
+            yield run, report
+
     def finish(self, primary=None):
         if self.attempted:
             if self.failure is not None:
@@ -394,12 +568,29 @@ class ResultsLedger:
                         selected = primary
                     if selected is not None:
                         raise selected
-            self.after = inventory(
-                self.base, expected_identity=self.base_identity, ops=self.ops
-            )
+            failures = CleanupFailures(primary)
+            retained_sentinel = None
+            if self._sentinel_baseline is None:
+                self.after = self.observe()
+            else:
+                name, baseline = self._sentinel_baseline
+                siblings = {
+                    key: value for key, value in self.claims.items() if key != name
+                }
+                self.after = self._observe(
+                    siblings,
+                    sentinel_check=(name, self.claims[name], baseline, failures),
+                )
+                if _preserved_subtree(self.after, name) != baseline:
+                    retained_sentinel = name
+            cleanable = {
+                name: identity
+                for name, identity in self.claims.items()
+                if name != retained_sentinel
+            }
             omitted = {
                 f"{name}/{profile}/workspace/venv"
-                for name in self.claims
+                for name in cleanable
                 for profile in self.disposable_venv_profiles
             }
             entries = {entry["path"]: entry for entry in self.after}
@@ -419,10 +610,20 @@ class ResultsLedger:
                     }
                 ),
             )
+            # A rename of the already-reported sentinel may leave its inode at
+            # a new name. Keep that alias opaque and unowned, without excusing
+            # any change to a pre-existing entry or any other unclaimed node.
+            prior_names = {entry["path"].split("/")[0] for entry in self.before}
+            lost_identity = self.claims.get(retained_sentinel)
             untouched = [
                 entry
                 for entry in self.after
                 if entry["path"].split("/")[0] not in self.claims
+                and not (
+                    entry["path"] not in prior_names
+                    and entry["kind"] == stat.S_IFDIR
+                    and (entry["device"], entry["inode"]) == lost_identity
+                )
             ]
             h.check(untouched == self.before, "unknown or changed pre-existing results")
             # Preserve every evidence file, including partial/binary output,
@@ -431,23 +632,47 @@ class ResultsLedger:
             # are unchanged. Symlinks remain records, never read targets.
             retained = self.evidence / "retained"
             retained.mkdir()
-            for entry in self.after:
-                if (
-                    entry["path"].split("/")[0] in self.claims
-                    and entry["kind"] == "file"
-                    and not any(
-                        Path(entry["path"]).is_relative_to(path) for path in omitted
-                    )
-                ):
-                    destination = retained / entry["path"]
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    data = _read_path(self.base / entry["path"], self.ops)
+            with DirectoryDescriptor.open_secure_path(
+                self.ops, self.base, require_owner=not _shared_path(self.base)
+            ) as parent:
+                _check_base(parent, self.base, self.base_identity, self.ops)
+                for name, identity in cleanable.items():
+                    files = [
+                        entry
+                        for entry in self.after
+                        if entry["path"].split("/")[0] == name
+                        and entry["kind"] == "file"
+                        and not any(
+                            Path(entry["path"]).is_relative_to(path) for path in omitted
+                        )
+                    ]
+                    if not files:
+                        continue
+                    info = parent.stat_child(name, follow_symlinks=False)
                     h.check(
-                        hashlib.sha256(data).hexdigest() == entry["sha256"],
-                        "results changed during preservation",
+                        _matches_run(info, identity),
+                        "reserved run identity changed during preservation",
                     )
-                    self._write(destination, data)
-            failures = CleanupFailures(primary)
+                    with parent.open_directory(name) as run:
+                        h.check(
+                            _matches_run(self.ops.fstat(run.fd), identity),
+                            "reserved run identity changed during preservation",
+                        )
+                        for entry in files:
+                            relative = Path(entry["path"])
+                            data = read_relative_file(
+                                run,
+                                relative.parts[1:],
+                                (entry["device"], entry["inode"]),
+                                self.ops,
+                            )
+                            h.check(
+                                hashlib.sha256(data).hexdigest() == entry["sha256"],
+                                "results changed during preservation",
+                            )
+                            destination = retained / relative
+                            destination.parent.mkdir(parents=True, exist_ok=True)
+                            self._write(destination, data)
             with DirectoryDescriptor.open_secure_path(
                 self.ops, self.base, require_owner=not _shared_path(self.base)
             ) as parent:
@@ -464,7 +689,7 @@ class ResultsLedger:
                     )
                     _check_base(parent, self.base, self.base_identity, self.ops)
 
-                for name, identity in self.claims.items():
+                for name, identity in cleanable.items():
                     failures.run(
                         lambda n=name, i=identity: remove_claim(n, i),
                         ordinary=(Exception,),
@@ -472,10 +697,13 @@ class ResultsLedger:
                 selected = failures.complete()
                 if selected is not None:
                     raise selected
+                if retained_sentinel is not None:
+                    # complete() leaves an active ordinary primary authoritative.
+                    assert primary is not None
+                    raise primary
                 _check_base(parent, self.base, self.base_identity, self.ops)
             h.check(
-                inventory(self.base, expected_identity=self.base_identity, ops=self.ops)
-                == self.before,
+                self.observe_residue() == self.before,
                 "undeclared residue after cleanup",
             )
             self._write(

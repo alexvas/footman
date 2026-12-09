@@ -5634,7 +5634,7 @@ def test_orchestrator_rerun_removes_only_predicted_outputs(tmp_path, admission):
             prepared["base"],
             retained,
             disposable_venv_profiles=(*core.CASES, "normal"),
-            quiescence=lambda: integration.require_quiescence(prepared),
+            quiescence=lambda: integration.require_quiescence(prepared, ledger),
         )
         prepared["_results_ledger"] = ledger
         try:
@@ -5810,6 +5810,7 @@ def _orchestrator_results_accounting(tmp_path, monkeypatch):
                 prepared["base"],
                 prepared["_missing_base_evidence"],
                 created_base_receipt=creations[0],
+                opaque_unclaimed=prepared["base"] == results.DEFAULT_BASE,
             )
             entry["ledger"] = ledger
             prepared["_results_ledger"] = ledger
@@ -5827,7 +5828,9 @@ def _orchestrator_results_accounting(tmp_path, monkeypatch):
             if ledger is None:
                 evidence = tmp_path / ("results-accounting-" + str(len(ledgers)))
                 evidence.mkdir()
-                ledger = results.ResultsLedger(base, evidence)
+                ledger = results.ResultsLedger(
+                    base, evidence, opaque_unclaimed=base == results.DEFAULT_BASE
+                )
                 ledgers[base] = ledger
             prepared["_results_ledger"] = ledger
             entry = register(prepared, ledger)
@@ -6056,7 +6059,8 @@ def test_retained_results_sentinel_has_independent_once_only_cleanup(
     assert p.load(evidence / "reconciled.json")["complete"] is True
 
 
-def test_fresh_sentinel_preserves_prior_sentinel_without_adopting_it(tmp_path):
+@pytest.mark.parametrize("opaque", [False, True])
+def test_fresh_sentinel_preserves_prior_sentinel_without_adopting_it(tmp_path, opaque):
     from tests import host_orchestration_support as core
     from tests import host_results_support as results
 
@@ -6068,7 +6072,7 @@ def test_fresh_sentinel_preserves_prior_sentinel_without_adopting_it(tmp_path):
     evidence.mkdir()
     before = results.inventory(base)
     with core.retained_results_sentinel(
-        base, evidence, name="case-owned-sentinel"
+        base, evidence, name="case-owned-sentinel", _opaque_control=opaque
     ) as ledger:
         assert set(ledger.claims) == {"case-owned-sentinel"}
         assert p.read(old / "report.json") == b"prior unclaimed evidence"
@@ -6539,7 +6543,7 @@ def test_orchestrator_unpatched_default_direct_and_loaded_legs_reconcile_exact_r
             for mode in ("loaded", "direct", "unknown-option"):
                 evidence = tmp_path / ("default-" + mode)
                 evidence.mkdir()
-                ledger = results.ResultsLedger(base, evidence)
+                ledger = results.ResultsLedger(base, evidence, opaque_unclaimed=True)
                 prepared["_results_ledger"] = ledger
                 prepared["base"] = (
                     base  # Driver attribution, NOT a production override.
@@ -6637,20 +6641,12 @@ def _execute_prepared_host_leg(leg):
                     p.write(evidence / "control-calls.json", p.canonical(calls))
                     names = h.root_names(base)
                 try:
-                    before_names = {
-                        entry["path"].split("/")[0] for entry in ledger.before
-                    }
-                    created = set(names) - before_names
-                    assert len(created) == (0 if mode == "unknown-option" else 1)
-                    for name in created:
-                        run = base / name
-                        report = results.read_accepted_report(run / "report.json")
+                    for run, report in ledger.select_reports(
+                        names, count=0 if mode == "unknown-option" else 1
+                    ):
                         assert report["repository_root"] == str(prepared["root"])
-                        assert report["run_id"] == name
+                        assert report["run_id"] == run.name
                         assert str(run).encode() in value["stdout"]
-                        assert run.name in ledger.claims, (
-                            "new directory/report is not a reservation receipt"
-                        )
                         core.check_synthetic_leg_report(report)
                         if mode == "direct":
                             preparation = report["dist_preparation"]
@@ -7207,7 +7203,9 @@ def test_results_ledger_rejects_replaced_base_even_when_descendant_inventory_mat
     assert not (evidence / "reconciled.json").exists()
 
 
-@pytest.mark.parametrize("boundary", ["claim", "cleanup-open", "final-snapshot"])
+@pytest.mark.parametrize(
+    "boundary", ["claim", "preservation-open", "cleanup-open", "final-snapshot"]
+)
 def test_results_ledger_checks_base_identity_on_subsequent_reopenings(
     tmp_path, monkeypatch, boundary
 ):
@@ -7229,8 +7227,13 @@ def test_results_ledger_checks_base_identity_on_subsequent_reopenings(
     def acquire(ops, path, **kwargs):
         if Path(path) == base:
             acquisitions.append(Path(path))
-            # finish: initial snapshot, then cleanup open, then final snapshot.
-            trigger = {"claim": 1, "cleanup-open": 2, "final-snapshot": 3}[boundary]
+            # finish: initial snapshot, preservation, cleanup, final snapshot.
+            trigger = {
+                "claim": 1,
+                "preservation-open": 2,
+                "cleanup-open": 3,
+                "final-snapshot": 4,
+            }[boundary]
             if len(acquisitions) == trigger:
                 base.rename(parked)
                 base.mkdir()
@@ -7249,6 +7252,9 @@ def test_results_ledger_checks_base_identity_on_subsequent_reopenings(
     if boundary == "claim":
         assert ledger.claims == {}
         assert p.read(base / "owned/output") == b"retained"
+    elif boundary == "preservation-open":
+        assert p.read(base / "owned/output") == b"retained"
+        assert not (evidence / "retained/owned/output").exists()
     elif boundary == "cleanup-open":
         assert p.read(base / "owned/output") == b"retained"
         assert p.read(evidence / "retained/owned/output") == b"retained"
@@ -8439,22 +8445,22 @@ def test_results_evidence_copy_change_cannot_authorize_cleanup(
     p.write(output, b"snapshot bytes")
     ledger.claim(run, reservation_succeeded=True)
     reading = p.read
-    ledger_read = results._read_path
+    ledger_read = results._read_file
     changed = False
 
-    def read(path, ops, **kwargs):
+    def read(directory, name, expected, ops, **kwargs):
         nonlocal changed
-        if Path(path) == output and ledger.after is not None and not changed:
+        if name == output.name and ledger.after is not None and not changed:
             changed = True
             if timing == "before-read":
                 h.replace(output, b"concurrent bytes")
-            data = ledger_read(path, ops, **kwargs)
+            data = ledger_read(directory, name, expected, ops, **kwargs)
             if timing == "after-read":
                 h.replace(output, b"concurrent bytes")
             return data
-        return ledger_read(path, ops, **kwargs)
+        return ledger_read(directory, name, expected, ops, **kwargs)
 
-    monkeypatch.setattr(results, "_read_path", read)
+    monkeypatch.setattr(results, "_read_file", read)
     with pytest.raises(AssertionError, match="results changed.*preservation") as caught:
         ledger.finish()
     assert changed and reading(output) == b"concurrent bytes"
@@ -8466,6 +8472,58 @@ def test_results_evidence_copy_change_cannot_authorize_cleanup(
         ledger.finish()
     assert repeated.value is caught.value
     assert reading(output) == b"concurrent bytes"
+    assert not (evidence / "reconciled.json").exists()
+
+
+@pytest.mark.parametrize("opaque", [False, True])
+def test_results_evidence_copy_refuses_replaced_run_after_observation(
+    tmp_path, monkeypatch, opaque
+):
+    if opaque:
+        base, evidence = _p9_base(tmp_path)
+        ledger = _p9_ledger(base, evidence)
+    else:
+        base, evidence, ledger = _results_fixture(tmp_path)
+    run = base / "owned"
+    run.mkdir()
+    report = run / "report.json"
+    report.write_bytes(b"identical report bytes")
+    receipt = _p9_receipt(run)
+    ledger.claim_receipt(receipt)
+    observe = ledger.observe
+    original_open = os.open
+    attempts = []
+    replaced = False
+
+    def replace_after_observation():
+        nonlocal replaced
+        observed = observe()
+        run.rename(tmp_path / "displaced")
+        run.mkdir()
+        report.write_bytes(b"identical report bytes")
+        replaced = True
+        return observed
+
+    def guard(path, *args, **kwargs):
+        if replaced and os.fsdecode(path) in {report.name, str(report)}:
+            attempts.append(path)
+            raise AssertionError("attempted to open replacement report")
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "observe", replace_after_observation)
+        patch.setattr(os, "open", guard)
+        with pytest.raises(
+            AssertionError, match="run identity changed during preservation"
+        ) as caught:
+            ledger.finish()
+        with pytest.raises(AssertionError) as repeated:
+            ledger.finish()
+        assert repeated.value is caught.value
+    assert replaced and attempts == []
+    assert _p9_receipt(run) != receipt
+    assert report.read_bytes() == b"identical report bytes"
+    assert not (evidence / "retained/owned/report.json").exists()
     assert not (evidence / "reconciled.json").exists()
 
 
@@ -8996,16 +9054,15 @@ def _delivered_orchestrator_integration(tmp_path, admission, real_base):
     with admission.shared_pool.acquire(deadline=time.monotonic() + 120):
         prepared = integration.prepare(tmp_path)
         if real_base:
-            prepared["base"] = Path(
-                "/tmp/gorshochek/ephemeral/footman.git/host-acceptance"
-            )
+            prepared["base"] = results.DEFAULT_BASE
         retained = tmp_path / "retained-results"
         retained.mkdir()
         ledger = results.ResultsLedger(
             prepared["base"],
             retained,
             disposable_venv_profiles=(*core.CASES, "normal"),
-            quiescence=lambda: integration.require_quiescence(prepared),
+            quiescence=lambda: integration.require_quiescence(prepared, ledger),
+            opaque_unclaimed=real_base,
         )
         prepared["_results_ledger"] = ledger
         try:
@@ -9036,14 +9093,15 @@ def _delivered_orchestrator_integration(tmp_path, admission, real_base):
             assert ledger.claims == {run.name: identity}
             before_names = {item["path"].split("/")[0] for item in ledger.before}
             assert set(names) == before_names | {run.name}
-            after = results.inventory(prepared["base"])
+            after = ledger.observe()
             assert [
                 item for item in after if item["path"].split("/")[0] != run.name
             ] == ledger.before
             root = next(item for item in after if item["path"] == run.name)
             assert root["kind"] == "directory"
             assert (root["device"], root["inode"]) == identity
-            report = results.read_accepted_report(run / "report.json")
+            [(selected_run, report)] = ledger.select_reports(names, count=1)
+            assert selected_run == run
             assert report["repository_root"] == str(prepared["root"])
             assert report["state"] == "final" and report["success"] is True
             assert report["first_unexpected_status"] is None
@@ -9087,7 +9145,7 @@ def _delivered_orchestrator_integration(tmp_path, admission, real_base):
             failure = failures.complete()
             if failure is not None:
                 raise failure
-        assert results.inventory(prepared["base"]) == ledger.before
+        assert ledger.observe_residue() == ledger.before
         preservation = p.load(retained / "after.json")
         assert len(preservation["omitted_venv_payloads"]) == 5
         for relative in preservation["omitted_venv_payloads"]:
@@ -9215,6 +9273,10 @@ def test_results_quiescence_barrier_latches_before_preservation_and_keeps_indepe
         "operation-close",
         "close",
         "interrupt-close",
+        "nested",
+        "outside",
+        "dotdot",
+        "symlink",
     ],
 )
 def test_integration_quiescence_requires_actual_complete_teardown_and_sole_reads(
@@ -9222,19 +9284,25 @@ def test_integration_quiescence_requires_actual_complete_teardown_and_sole_reads
 ):
     from footman.filesystem.operations import PosixDescriptorOps
     from tests import host_integration_support as integration
-    from tests import host_orchestration_support as core
+    from tests import host_results_support as results
 
-    # Synthetic controller records test the rejection barrier only: no child or
+    # Synthetic controller records test the observation barrier only: no child or
     # service acquired, no claim that this establishes real fixture execution.
     base, state = tmp_path / "results", tmp_path / "state"
     base.mkdir()
     state.mkdir()
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    ledger = results.ResultsLedger(base, retained)
     run = base / "owned"
     workspace, evidence = run / "normal/workspace", run / "normal/evidence"
     workspace.mkdir(parents=True)
     evidence.mkdir()
     (workspace / ("host-runs-" + "a" * 32)).mkdir()
     output = evidence / "pytest-stdout.txt"
+    if fault in {"nested", "operation-close", "close", "interrupt-close"}:
+        output = evidence / "logs" / "nested" / output.name
+        output.parent.mkdir(parents=True)
     value = {
         "schema_version": 1,
         "collected": 1,
@@ -9258,6 +9326,18 @@ def test_integration_quiescence_requires_actual_complete_teardown_and_sole_reads
         if fault == "missing"
         else raw * (2 if fault == "duplicate" else 1),
     )
+    reported = output
+    if fault in {"outside", "symlink"}:
+        outside = tmp_path / "external-evidence"
+        outside.mkdir()
+        p.write(outside / output.name, raw)
+        reported = outside / output.name
+        if fault == "symlink":
+            (evidence / "logs").symlink_to(outside, target_is_directory=True)
+            reported = evidence / "logs" / output.name
+    elif fault == "dotdot":
+        (evidence / "logs").mkdir()
+        reported = evidence / "logs" / ".." / output.name
     p.write(
         evidence / "report.json",
         p.canonical(
@@ -9266,7 +9346,7 @@ def test_integration_quiescence_requires_actual_complete_teardown_and_sole_reads
                     {
                         "argv": ["python", "-m", "pytest"],
                         "status": 0,
-                        "stdout_path": str(output),
+                        "stdout_path": str(reported),
                     }
                 ]
             }
@@ -9278,7 +9358,7 @@ def test_integration_quiescence_requires_actual_complete_teardown_and_sole_reads
         "state": state,
         "integration_observed": None if fault == "outer" else {},
     }
-    monkeypatch.setattr(core, "reservation_receipts", lambda _: [{"path": str(run)}])
+    ledger.claim_receipt(_p9_receipt(run))
     primary = (
         KeyboardInterrupt("read interrupted")
         if fault == "interrupt-close"
@@ -9306,11 +9386,19 @@ def test_integration_quiescence_requires_actual_complete_teardown_and_sole_reads
 
     monkeypatch.setattr(p, "OPS", Ops())
     monkeypatch.setattr(os, "read", read)
-    if fault == "none":
-        integration.require_quiescence(prepared)
+    if fault in {"none", "nested"}:
+        integration.require_quiescence(prepared, ledger)
+    elif fault in {"outside", "dotdot"}:
+        with pytest.raises(AssertionError, match="unbound pytest output"):
+            integration.require_quiescence(prepared, ledger)
+    elif fault == "symlink":
+        from footman.filesystem.descriptors import DescriptorError
+
+        with pytest.raises(DescriptorError, match="logs"):
+            integration.require_quiescence(prepared, ledger)
     else:
         with pytest.raises(BaseException) as caught:
-            integration.require_quiescence(prepared)
+            integration.require_quiescence(prepared, ledger)
         if fault in {"operation-close", "interrupt-close", "close"}:
             assert caught.value is (release if fault == "close" else primary)
             assert len(closed) == 1
@@ -9422,7 +9510,7 @@ def test_delivered_integration_rejects_faults_without_execution_or_loader_double
             prepared["base"],
             retained,
             disposable_venv_profiles=(*core.CASES, "normal"),
-            quiescence=lambda: integration.require_quiescence(prepared),
+            quiescence=lambda: integration.require_quiescence(prepared, ledger),
         )
         prepared["_results_ledger"] = ledger
         try:
@@ -9867,3 +9955,479 @@ def test_host_producer_success_pipeline_retains_separate_sessions(
     assert calls == [("run_privileged_command", {})] * 3
     assert p.load(flow.root / "summary.json")["cases"] == flow.cases
     flow.finish()  # no summary rewrite, new session, acquisition or renewed budget
+
+
+def _p9_base(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    return base, evidence
+
+
+def _p9_ledger(base, evidence, **kwargs):
+    from tests.host_results_support import ResultsLedger
+
+    return ResultsLedger(base, evidence, opaque_unclaimed=True, **kwargs)
+
+
+def _p9_receipt(path):
+    info = path.lstat()
+    return dict(
+        operation="exclusive-mkdir-success",
+        path=str(path),
+        device=info.st_dev,
+        inode=info.st_ino,
+    )
+
+
+@pytest.mark.parametrize("case", ["missing", "replaced", "historical"])
+def test_fixed_base_report_selection_requires_validated_receipt(
+    tmp_path, monkeypatch, case
+):
+    from tests import host_integration_support as integration
+    from tests import host_orchestration_support as core
+
+    base, evidence = _p9_base(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    prepared = {"base": base, "state": state, "integration_observed": {}}
+    journal = core.new_reservation_journal(prepared, tmp_path / "receipts")
+    run = base / ("prior" if case == "historical" else "fresh")
+    if case == "historical":
+        (run / "normal/workspace" / ("host-runs-" + "a" * 32)).mkdir(parents=True)
+    barrier_calls = []
+
+    def quiesce():
+        barrier_calls.append(dict(ledger.claims))
+        integration.require_quiescence(prepared, ledger)
+
+    ledger = _p9_ledger(base, evidence, quiescence=quiesce)
+    if case == "historical":
+        p.write(journal / "run.json", p.canonical(_p9_receipt(run)))
+    else:
+        run.mkdir()
+    if case == "replaced":
+        receipt = _p9_receipt(run)
+        p.write(journal / "run.json", p.canonical(receipt))
+        core.account_reservations(prepared, ledger)
+        run.rename(tmp_path / "displaced")
+        run.mkdir()
+        assert _p9_receipt(run) != receipt
+        (run / "normal/workspace" / ("host-runs-" + "a" * 32)).mkdir(parents=True)
+    report = run / "report.json"
+    report.write_bytes(b"{}")
+    identity = _p9_receipt(run)
+    attempts = []
+    original_open, original_stat, original_lstat = os.open, os.stat, os.lstat
+
+    def guard(path, *args, **kwargs):
+        name = os.fsdecode(path)
+        if name in {run.name, str(run)} or name.startswith(str(run) + "/"):
+            attempts.append(path)
+            raise AssertionError("attempted acquisition before receipt validation")
+        return original_open(path, *args, **kwargs)
+
+    def stat_guard(operation):
+        def guarded(path, *args, **kwargs):
+            if not isinstance(path, int) and os.fsdecode(path).startswith(
+                str(run) + "/"
+            ):
+                attempts.append(path)
+                raise AssertionError(
+                    "attempted descendant stat before receipt validation"
+                )
+            return operation(path, *args, **kwargs)
+
+        return guarded
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", guard)
+        patch.setattr(os, "stat", stat_guard(original_stat))
+        patch.setattr(os, "lstat", stat_guard(original_lstat))
+        with pytest.raises(
+            AssertionError, match="reservation receipt|identity changed"
+        ):
+            list(ledger.select_reports([run.name], count=1))
+        diagnostic = {
+            "missing": "unknown or changed",
+            "replaced": "identity changed before quiescence",
+            "historical": "pre-existing run is unowned",
+        }[case]
+        with pytest.raises(AssertionError, match=diagnostic) as caught:
+            core.reconcile_reservations(prepared, ledger)
+        with pytest.raises(AssertionError) as repeated:
+            core.reconcile_reservations(prepared, ledger)
+        assert repeated.value is caught.value
+    assert attempts == []
+    if case == "historical":
+        assert barrier_calls == [{}] and ledger.claims == {}
+        assert ledger.attempted and ledger.failure is None
+        assert p.load(evidence / "reconciled.json")["owned_paths"] == []
+    assert _p9_receipt(run) == identity and report.read_bytes() == b"{}"
+
+
+def test_live_ledger_identity_free_claim_grants_no_authority(tmp_path, monkeypatch):
+    base, evidence = _p9_base(tmp_path)
+    ledger = _p9_ledger(base, evidence)
+    run = base / "fresh"
+    run.mkdir()
+    receipt = _p9_receipt(run)
+    run.rename(tmp_path / "displaced")
+    run.mkdir()
+    report = run / "report.json"
+    report.write_bytes(b"replacement report")
+    replacement = _p9_receipt(run)
+    assert replacement != receipt
+    opened = []
+    original_open = os.open
+
+    def guard(path, *args, **kwargs):
+        if os.fsdecode(path) in {run.name, report.name, str(run), str(report)}:
+            opened.append(path)
+            raise AssertionError("unclaimed replacement acquisition")
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", guard)
+        with pytest.raises(AssertionError, match="acquisition-time device/inode"):
+            ledger.claim(run, reservation_succeeded=True)
+        with pytest.raises(AssertionError, match="reserved run identity changed"):
+            ledger.claim_receipt(receipt)
+        with pytest.raises(AssertionError, match="not a reservation receipt"):
+            list(ledger.select_reports([run.name], count=1))
+        with pytest.raises(AssertionError, match="unknown or changed"):
+            ledger.finish()
+    assert ledger.claims == {} and opened == []
+    assert _p9_receipt(run) == replacement
+    assert report.read_bytes() == b"replacement report"
+    assert not (evidence / "reconciled.json").exists()
+
+
+@pytest.mark.parametrize("with_primary", [False, True])
+@pytest.mark.parametrize("mutation", ["bytes", "rename", "replace", "fifo"])
+def test_live_ledger_sentinel_owner_detects_in_place_report_mutation(
+    tmp_path, monkeypatch, with_primary, mutation
+):
+    from tests import host_orchestration_support as core
+    from tests import host_results_support as results
+
+    base, evidence = _p9_base(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    path = base / "prior-run-sentinel" / "report.json"
+    sibling = base / "independent"
+    primary = OSError("primary operation failed")
+    removals = []
+    original_remove = results._remove
+
+    def remove(parent, name, *args):
+        removals.append(name)
+        return original_remove(parent, name, *args)
+
+    monkeypatch.setattr(results, "_remove", remove)
+    fifo_opens = []
+    original_open = os.open
+
+    def guard_fifo(filename, *args, **kwargs):
+        if os.fsdecode(filename) in {path.name, str(path)}:
+            fifo_opens.append(filename)
+            raise AssertionError("attempted to open the sentinel FIFO")
+        return original_open(filename, *args, **kwargs)
+
+    with pytest.raises(OSError if with_primary else AssertionError) as caught:
+        with core.retained_results_sentinel(
+            base, evidence, _opaque_control=True
+        ) as sentinel:
+            ledger = _p9_ledger(base, other)
+            info = path.stat()
+            if mutation == "bytes":
+                path.write_bytes(b"x" * info.st_size)
+                after = path.stat()
+                assert (after.st_dev, after.st_ino, after.st_size) == (
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_size,
+                )
+                ledger.finish()
+                retained_path = path
+                retained_bytes = b"x" * info.st_size
+            elif mutation == "fifo":
+                path.unlink()
+                os.mkfifo(path)
+                fifo_identity = _p9_receipt(path)
+                monkeypatch.setattr(os, "open", guard_fifo)
+                ledger.finish()
+            else:
+                ledger.finish()
+                displaced = base / "sentinel-renamed"
+                path.parent.rename(displaced)
+                retained_path = displaced / path.name
+                retained_bytes = retained_path.read_bytes()
+                if mutation == "replace":
+                    path.parent.mkdir()
+                    path.write_bytes(retained_bytes)
+                    replacement = _p9_receipt(path.parent)
+            sibling.mkdir()
+            sentinel.claim_receipt(_p9_receipt(sibling))
+            (sibling / "output").write_bytes(b"preserve independently")
+            if with_primary:
+                raise primary
+    if with_primary:
+        assert caught.value is primary
+        failures = getattr(primary, "_transaction_secondary", ())
+    else:
+        failures = (caught.value,)
+    [mismatch] = [error for error in failures if "sentinel preservation" in str(error)]
+    with pytest.raises(AssertionError) as repeated:
+        sentinel.finish()
+    assert repeated.value is mismatch
+    assert removals == [sibling.name] and not sibling.exists()
+    assert (
+        evidence / "retained/independent/output"
+    ).read_bytes() == b"preserve independently"
+    if mutation == "fifo":
+        assert "unsupported results entry" in str(mismatch)
+        assert fifo_opens == []
+        assert (
+            stat.S_ISFIFO(path.lstat().st_mode) and _p9_receipt(path) == fifo_identity
+        )
+        return
+    assert retained_path.read_bytes() == retained_bytes
+    assert retained_path.stat().st_ino == info.st_ino
+    if mutation == "replace":
+        assert _p9_receipt(path.parent) == replacement
+        assert path.read_bytes() == retained_bytes
+    if mutation == "rename":
+        assert not path.parent.exists()
+
+
+def test_live_ledger_does_not_open_opaque_prior_run(tmp_path, monkeypatch):
+    from footman.filesystem.descriptors import DirectoryDescriptor
+    from footman.filesystem.operations import PosixDescriptorOps
+
+    class ForeignPrior(PosixDescriptorOps):
+        def statat(self, fd, name, *, follow_symlinks):
+            info = super().statat(fd, name, follow_symlinks=follow_symlinks)
+            if name != "prior":
+                return info
+            mode, inode, device, links, _, *rest = info
+            return os.stat_result((mode, inode, device, links, os.geteuid() + 1, *rest))
+
+    base, evidence = _p9_base(tmp_path)
+    prior = base / "prior"
+    prior.mkdir()
+    payload = prior / "retained"
+    payload.write_bytes(b"untouched historical bytes")
+    prior.chmod(0)
+    original = DirectoryDescriptor.open_directory
+
+    def open_directory(self, name, **kwargs):
+        if name == prior.name:
+            raise PermissionError("simulated foreign prior-run refusal")
+        return original(self, name, **kwargs)
+
+    monkeypatch.setattr(DirectoryDescriptor, "open_directory", open_directory)
+    identity = _p9_receipt(prior)
+    try:
+        ledger = _p9_ledger(base, evidence, ops=ForeignPrior())
+        ledger.finish()
+        assert _p9_receipt(prior) == identity
+        assert stat.S_IMODE(prior.lstat().st_mode) == 0
+    finally:
+        prior.chmod(0o700)  # Restore only the disposable fixture for inspection.
+    assert payload.read_bytes() == b"untouched historical bytes"
+
+
+def test_loaded_invoke_does_not_descend_into_readable_opaque_history(
+    tmp_path, monkeypatch
+):
+    from tests import host_orchestration_support as core
+
+    prepared = core.prepare(tmp_path)
+    base = prepared["base"]
+    prior = base / "prior"
+    prior.mkdir()
+    (prior / "report.json").write_bytes(b"old")
+    evidence = tmp_path / "opaque-evidence"
+    evidence.mkdir()
+    ledger = _p9_ledger(base, evidence)
+    original = os.open
+    attempts = []
+    observations = []
+    observe = ledger.observe
+
+    def guard(path, *args, **kwargs):
+        if os.fsdecode(path) in {prior.name, str(prior)}:
+            attempts.append(path)
+            raise AssertionError("attempted to open readable historical run")
+        return original(path, *args, **kwargs)
+
+    def observe_claims():
+        observations.append(set(ledger.claims))
+        return observe()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", guard)
+        patch.setattr(ledger, "observe", observe_claims)
+        prepared["_results_ledger"] = ledger
+        try:
+            result, _, _, names = core.invoke(prepared)
+            assert result["status"] == 0
+            assert observations == [set(), set(ledger.claims)]
+            assert len(observations[1]) == 1
+            [(run, report)] = ledger.select_reports(names, count=1)
+            assert run.name in ledger.claims and report["run_id"] == run.name
+        finally:
+            core.reconcile_reservations(prepared, ledger)
+        assert attempts == []
+        del prepared["_results_ledger"]
+        with pytest.raises(AssertionError, match="open readable historical run"):
+            core.invoke(prepared)
+        assert len(attempts) == 1
+    assert (prior / "report.json").read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("mutation", ["addition", "removal", "identity-replacement"])
+def test_live_ledger_rejects_unaccounted_top_level_changes(tmp_path, mutation):
+    base, evidence = _p9_base(tmp_path)
+    prior = base / "prior"
+    prior.mkdir()
+    ledger = _p9_ledger(base, evidence)
+    if mutation != "addition":
+        prior.rename(tmp_path / "displaced")
+    if mutation != "removal":
+        (base / ("extra" if mutation == "addition" else "prior")).mkdir()
+    with pytest.raises(AssertionError, match="unknown or changed"):
+        ledger.finish()
+    assert ledger.claims == {}
+
+
+def test_live_ledger_does_not_observe_opaque_interior_mutation(tmp_path):
+    base, evidence = _p9_base(tmp_path)
+    prior = base / "prior"
+    prior.mkdir()
+    report = prior / "report.json"
+    report.write_bytes(b"old")
+    ledger = _p9_ledger(base, evidence)
+    report.write_bytes(b"new")
+    ledger.finish()
+    assert report.read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("fault", ["operation-close", "close", "interrupt"])
+@pytest.mark.parametrize("stage", ["snapshot", "report", "preservation", "sentinel"])
+def test_live_ledger_opaque_snapshot_lifecycle(tmp_path, monkeypatch, fault, stage):
+    from footman.filesystem.operations import PosixDescriptorOps
+
+    base, evidence = _p9_base(tmp_path)
+    (base / "prior").mkdir()
+    primary = KeyboardInterrupt() if fault == "interrupt" else OSError("observe")
+    close_error = OSError("close")
+
+    class Ops(PosixDescriptorOps):
+        def __init__(self):
+            self.armed = False
+            self.watched = None
+            self.opens = []
+            self.closes = []
+
+        def openat(self, directory_fd, name, flags, mode=0o777):
+            fd = super().openat(directory_fd, name, flags, mode)
+            if self.armed:
+                self.opens.append(fd)
+                if (stage in {"report", "preservation"} and name == "report.json") or (
+                    stage == "sentinel" and name == "fresh"
+                ):
+                    self.watched = fd
+            return fd
+
+        def listdir(self, fd):
+            if (
+                self.armed
+                and stage == "sentinel"
+                and fd == self.watched
+                and fault != "close"
+            ):
+                raise primary
+            return super().listdir(fd)
+
+        def read(self, fd, count):
+            if self.armed and fd == self.watched and fault != "close":
+                raise primary
+            return super().read(fd, count)
+
+        def statat(self, fd, name, *, follow_symlinks):
+            if self.armed and stage == "snapshot" and name == "prior":
+                self.watched = fd
+                if fault != "close":
+                    raise primary
+            return super().statat(fd, name, follow_symlinks=follow_symlinks)
+
+        def close(self, fd):
+            super().close(fd)
+            if self.armed:
+                self.closes.append(fd)
+                if fd == self.watched:
+                    self.watched = None
+                    raise close_error
+
+    ops = Ops()
+    ledger = _p9_ledger(base, evidence, ops=ops)
+    if stage in {"report", "preservation", "sentinel"}:
+        run = base / "fresh"
+        run.mkdir()
+        ledger.claim_receipt(_p9_receipt(run))
+        (run / "report.json").write_bytes(
+            p.canonical(
+                {
+                    "schema_version": 1,
+                    "state": "final",
+                    "success": True,
+                    "run_id": run.name,
+                    "repository_root": str(tmp_path),
+                }
+            )
+        )
+    if stage == "sentinel":
+        ledger.capture_sentinel(run.name)
+    if stage == "preservation":
+        observe = ledger.observe
+
+        def arm_after_observation():
+            observed = observe()
+            ops.armed = True
+            return observed
+
+        monkeypatch.setattr(ledger, "observe", arm_after_observation)
+    else:
+        ops.armed = True
+    expected = close_error if fault == "close" else primary
+    if stage != "report":
+        wrapped = stage == "sentinel" and fault != "interrupt"
+        for _ in range(2):
+            with pytest.raises(AssertionError if wrapped else type(expected)) as caught:
+                ledger.finish()
+            if wrapped:
+                assert "sentinel preservation" in str(caught.value)
+                assert caught.value.__cause__ is expected
+            else:
+                assert caught.value is expected
+            if stage == "sentinel" and fault != "close":
+                assert close_error in getattr(primary, "_transaction_secondary", ())
+            assert ledger.failure is caught.value
+    else:
+        with pytest.raises(type(expected)) as caught:
+            list(ledger.select_reports(["prior", run.name], count=1))
+        assert caught.value is expected
+        assert run.is_dir()
+    assert ops.watched is None and ops.opens
+    for fd in set(ops.opens):
+        assert ops.closes.count(fd) == ops.opens.count(fd)
+    if stage in {"preservation", "sentinel"}:
+        assert run.is_dir() and not (evidence / "reconciled.json").exists()
+    if stage == "report":
+        ops.armed = False
+        ledger.finish()
+        ledger.finish()
+        assert not run.exists()

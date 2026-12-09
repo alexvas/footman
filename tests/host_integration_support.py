@@ -5,11 +5,14 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 from pathlib import Path
 
+from footman.filesystem.descriptors import DirectoryDescriptor
 from tests import host_acceptance_contract_support as h
 from tests import host_orchestration_support as core
+from tests import host_results_support as results
 from tests import mcp_attribution_support as attribution
 from tests import mcp_contract_support as service
 from tests import mcp_provenance as p
@@ -99,7 +102,83 @@ def environment(prepared):
     return {"PATH": str(prepared["tools"]) + os.pathsep + os.environ["PATH"]}
 
 
-def require_quiescence(prepared):
+def _present(directory, name):
+    try:
+        directory.stat_child(name, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _require_leg_quiescence(leg, path):
+    if not _present(leg, "workspace"):
+        return
+    with leg.open_directory("workspace") as workspace:
+        flows = [
+            name for name in workspace.list_names() if name.startswith("host-runs-")
+        ]
+        if not flows:
+            return  # No HostFlow acquisition, not a fabricated teardown.
+        h.check(
+            all(re.fullmatch(r"host-runs-[0-9a-f]{32}", name) for name in flows),
+            "invalid flow root",
+        )
+        for name in flows:
+            with workspace.open_directory(name) as flow:
+                flow.list_names()
+
+    with leg.open_directory("evidence") as evidence:
+        report = results._read_file(
+            evidence,
+            "report.json",
+            None,
+            p.OPS,
+            transform=lambda data: json.loads(data, object_pairs_hook=p.unique),
+        )
+        commands = [row for row in report["commands"] if "pytest" in row["argv"]]
+        h.check(
+            len(commands) == 1, "unsettled integration: pytest observation unavailable"
+        )
+        command = commands[0]
+        output = Path(command["stdout_path"])
+        evidence_path = path / "evidence"
+        h.check(
+            ".." not in output.parts
+            and output != evidence_path
+            and output.is_relative_to(evidence_path),
+            "unbound pytest output",
+        )
+        data = results.read_relative_file(
+            evidence, output.relative_to(evidence_path).parts, None, p.OPS
+        )
+    records = [
+        line.removeprefix(b"FIXTURE_OUTCOMES=")
+        for line in data.splitlines()
+        if line.startswith(b"FIXTURE_OUTCOMES=")
+    ]
+    h.check(
+        len(records) == 1, "unsettled integration: missing fixture teardown outcomes"
+    )
+    value = json.loads(records[0], object_pairs_hook=p.unique)
+    teardown = [row for row in value["reports"] if row["when"] == "teardown"]
+    h.check(
+        type(value["schema_version"]) is int
+        and value["schema_version"] == 1
+        and type(value["collected"]) is int
+        and value["collected"] > 0
+        and value["exitstatus"] == command["status"]
+        and value["cleanup_complete"] is True
+        and not value["interrupted"]
+        and not value["internal_errors"]
+        and not value["collection_errors"]
+        and len(teardown) == value["collected"]
+        and len({row["nodeid"] for row in teardown}) == value["collected"]
+        and all(row["outcome"] == "passed" for row in teardown),
+        "unsettled integration: fixture cleanup unconfirmed; retain run paths",
+    )
+
+
+def require_quiescence(prepared, ledger):
     """Read-only barrier, not ownership of a descendant or a new wait budget.
 
     A complete outer observation is necessary, never sufficient. For every
@@ -111,65 +190,29 @@ def require_quiescence(prepared):
         type(observed) is dict,
         "unsettled integration: outer completion unavailable; retain run paths",
     )
-    for receipt in core.reservation_receipts(prepared):
-        run = Path(receipt["path"])
-        if run == prepared["base"]:
-            continue
-        for profile in (*core.CASES, "normal"):
-            workspace = run / profile / "workspace"
-            if not os.path.lexists(workspace):
-                continue
-            flows = [
-                name
-                for name in h.root_names(workspace)
-                if name.startswith("host-runs-")
-            ]
-            if not flows:
-                continue  # No HostFlow acquisition, not a fabricated teardown.
+    h.check(ledger.base == prepared["base"], "unbound integration results ledger")
+    # A journal entry is only evidence offered to the ledger. Reconciliation
+    # still runs after a rejected receipt, so inspect accepted claims only.
+    for name, expected in ledger.claims.items():
+        run = ledger.base / name
+        with DirectoryDescriptor.open_secure_path(
+            p.OPS, run.parent, require_owner=False
+        ) as base:
+            current = base.stat_child(run.name, follow_symlinks=False)
             h.check(
-                all(re.fullmatch(r"host-runs-[0-9a-f]{32}", name) for name in flows),
-                "invalid flow root",
+                stat.S_ISDIR(current.st_mode)
+                and results._identity(current) == expected,
+                "reserved run identity changed before quiescence",
             )
-            for name in flows:
-                h.root_names(workspace / name)  # Secure no-follow capability.
-            report = p.load(run / profile / "evidence/report.json")
-            commands = [row for row in report["commands"] if "pytest" in row["argv"]]
-            h.check(
-                len(commands) == 1,
-                "unsettled integration: pytest observation unavailable",
-            )
-            command = commands[0]
-            output = Path(command["stdout_path"])
-            h.check(
-                output.is_relative_to(run / profile / "evidence"),
-                "unbound pytest output",
-            )
-            records = [
-                line.removeprefix(b"FIXTURE_OUTCOMES=")
-                for line in p.read(output).splitlines()
-                if line.startswith(b"FIXTURE_OUTCOMES=")
-            ]
-            h.check(
-                len(records) == 1,
-                "unsettled integration: missing fixture teardown outcomes",
-            )
-            value = json.loads(records[0], object_pairs_hook=p.unique)
-            teardown = [row for row in value["reports"] if row["when"] == "teardown"]
-            h.check(
-                type(value["schema_version"]) is int
-                and value["schema_version"] == 1
-                and type(value["collected"]) is int
-                and value["collected"] > 0
-                and value["exitstatus"] == command["status"]
-                and value["cleanup_complete"] is True
-                and not value["interrupted"]
-                and not value["internal_errors"]
-                and not value["collection_errors"]
-                and len(teardown) == value["collected"]
-                and len({row["nodeid"] for row in teardown}) == value["collected"]
-                and all(row["outcome"] == "passed" for row in teardown),
-                "unsettled integration: fixture cleanup unconfirmed; retain run paths",
-            )
+            with base.open_directory(run.name) as directory:
+                h.check(
+                    results._identity(p.OPS.fstat(directory.fd)) == expected,
+                    "reserved run identity changed before quiescence",
+                )
+                for profile in (*core.CASES, "normal"):
+                    if _present(directory, profile):
+                        with directory.open_directory(profile) as leg:
+                            _require_leg_quiescence(leg, run / profile)
     for name in h.root_names(prepared["state"]):
         if name.endswith(".json"):
             h.check(

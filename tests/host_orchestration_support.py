@@ -233,11 +233,15 @@ def remove_created_results_base(base, identity):
 
 
 @contextmanager
-def retained_results_sentinel(base, evidence, *, name="prior-run-sentinel"):
+def retained_results_sentinel(
+    base, evidence, *, name="prior-run-sentinel", _opaque_control=False
+):
     """Own one deterministic prior run independently of integration ledgers."""
     from tests import host_results_support as results
 
-    ledger = results.ResultsLedger(base, evidence)
+    ledger = results.ResultsLedger(
+        base, evidence, opaque_unclaimed=base == results.DEFAULT_BASE or _opaque_control
+    )
     with accounting_scope(ledger.finish):
         with DirectoryDescriptor.open_secure_path(p.OPS, base) as parent:
             with parent.create_directory(name, mode=0o700) as child:
@@ -251,6 +255,8 @@ def retained_results_sentinel(base, evidence, *, name="prior-run-sentinel"):
                     }
                 )
                 p.write(Path(base) / name / "report.json", b"retained sentinel\x00\xff")
+        if ledger.opaque_unclaimed:
+            ledger.capture_sentinel(name)
         yield ledger
 
 
@@ -837,6 +843,7 @@ def invoke(
     }
     diagnostic = prepared["diagnostics"] / uuid.uuid4().hex
     diagnostic.mkdir(mode=0o700)
+    start = len(prepared.get("reservation_journals", ()))
     journal = new_reservation_journal(prepared, diagnostic / "reservations")
     substitutions["RECEIPTS"] = str(journal)
     program = (
@@ -866,7 +873,9 @@ def invoke(
             }
         ),
     )
-    before = results_base_inventory(prepared["base"])
+    ledger = prepared.get("_results_ledger")
+    scoped = ledger is not None and ledger.opaque_unclaimed
+    before = ledger.observe() if scoped else results_base_inventory(prepared["base"])
     # Missing completion (including outer timeout/interruption) cannot authorize
     # preservation/deletion beneath unobserved pytest/service descendants.
     if not substitute:
@@ -918,7 +927,6 @@ def invoke(
         p.load(prepared["control"].parent / "calls" / name)
         for name in h.root_names(prepared["control"].parent / "calls")
     ]
-    after = results_base_inventory(prepared["base"])
     names = (
         h.root_names(prepared["base"])
         if prepared["base"].is_dir() and not prepared["base"].is_symlink()
@@ -937,6 +945,13 @@ def invoke(
     if not substitute:
         prepared["integration_observed"] = observed
     h.check(observed["logging_restored"], "orchestration leaked global logging state")
+    if scoped:
+        account_reservations(prepared, ledger, start)
+        if ledger.quiescence is not None:
+            ledger.quiescence()
+        after = ledger.observe()
+    else:
+        after = results_base_inventory(prepared["base"])
     p.write(
         diagnostic / "results-inventory.json",
         p.canonical(

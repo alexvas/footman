@@ -1582,13 +1582,23 @@ The deliberate missing-base fixture starts its ledger only from the recorded
 successful exclusive base-creation receipt, rather than rebinding a ledger for
 a removed base. That receipt supplies the immutable base identity and proves an
 initially empty base; each later run still needs its own successful reservation
-claim, and any unclaimed descendant prevents cleanup.
+claim, and any unclaimed addition prevents cleanup.
+
+Live fixed-base ledgers opt into opaque accounting for unclaimed entries.
+They compare only top-level names and no-follow kind/device/inode, without
+opening historical operator runs or asserting equality of their contents.
+Both loaded-invocation snapshots use the ledger's scope. Validated exact
+receipts authorize recursive observation of fresh runs; a name delta does
+not. The independent sentinel owner verifies its own recursive baseline before
+cleanup. Public results inventory and ordinary disposable ledgers remain
+recursive; only dedicated disposable P9 controls opt into the live mode.
 
 `tests.host_results_support.read_accepted_report(path)` reads only the supplied
 file through the existing sole-owner reader and validates a local completion
 envelope: schema, final/success state, run-directory identity and absolute
-repository-root attribution. It is shared with the unpatched positive contract,
-not an acceptance function defined inside its own test. Local controls accept
+repository-root attribution. The unpatched positive contract uses the same
+completion-envelope validation after checking the claimed directory's current
+identity and opening the report relative to that held directory. Local controls accept
 the supplied record's distinct run/root identity even with a newer valid,
 unrelated record present, and reject partial, incomplete, missing or inaccessible
 supplied evidence without falling back. They test this shared helper only, not
@@ -2243,11 +2253,16 @@ existing unpatched live command listed immediately above is reused unchanged
 for P9 validation, with historical operator evidence left in place. The
 report-selection control covers both a missing receipt and an accepted receipt
 whose directory was replaced. Neither case may open the unexpected report or
-delete its directory during reconciliation.
+delete its directory during reconciliation. A receipt naming a pre-existing
+run grants no access even when its device/inode match; the quiescence barrier
+inspects only accepted claims. Identity-free claims cannot adopt a
+replacement. A sentinel inspection failure, including a FIFO at the report
+path, leaves the sentinel untouched while independent valid claims reconcile.
 
 ```sh
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_fixed_base_report_selection_requires_validated_receipt -n 1 --dist worksteal --tb=short -q
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_live_ledger_sentinel_owner_detects_in_place_report_mutation -n 1 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_live_ledger_identity_free_claim_grants_no_authority -n 1 --dist worksteal --tb=short -q
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_loaded_invoke_does_not_descend_into_readable_opaque_history -n 1 --dist worksteal --tb=short -q
 .venv/bin/python -m pytest tests/test_host_acceptance_contracts.py::test_live_ledger_does_not_open_opaque_prior_run -n 1 --dist worksteal --tb=short -q
 .venv/bin/python -m pytest 'tests/test_host_acceptance_contracts.py::test_live_ledger_rejects_unaccounted_top_level_changes[addition]' 'tests/test_host_acceptance_contracts.py::test_live_ledger_rejects_unaccounted_top_level_changes[removal]' 'tests/test_host_acceptance_contracts.py::test_live_ledger_rejects_unaccounted_top_level_changes[identity-replacement]' -n 1 --dist worksteal --tb=short -q

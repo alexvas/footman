@@ -6,7 +6,7 @@ An agent running in a container needs to call Footman on the host without owning
 
 ## What Changes
 
-- **BREAKING:** Replace stdio MCP with Streamable HTTP as the sole transport. Bind only to host IPv4 loopback on an operator-selected port, without application authentication.
+- **BREAKING:** Replace stdio MCP with Streamable HTTP as the sole transport. Bind only to host IPv4 loopback on the port required in the operator-owned TOML (no CLI override), without application authentication.
 - **BREAKING:** Restrict `phase`, when supplied, to a full match of `[a-zA-Z0-9_-]{3,20}`. Previously accepted labels shorter than 3 or longer than 20 characters now fail validation.
 - Send one early progress notification for calls that request it, after reserving the result directory and before waiting for admission. It identifies the reserved run, not command execution or result publication.
 - Serialize dispatch across all sessions and phases in one Footman process. The optional top-level `admission_timeout_seconds` defaults to 300 seconds. A valid call can return `admission_timed_out` without capturing a snapshot or executing the command.
@@ -25,4 +25,4 @@ None.
 
 ## Impact
 
-Footman startup, MCP transport, operator documentation, and acceptance coverage. Existing stdio clients must migrate to HTTP. The tool does not gain authority to select the command or Docker configuration.
+Footman startup, MCP transport, operator documentation, and acceptance coverage. The HTTP runtime adds pinned `starlette==1.10.0` and `uvicorn==0.54.0` dependencies and updates the lockfile; fresh acceptance installs require package-index access for the pinned closure. Existing stdio clients must migrate to HTTP, and existing configurations must add `port`. The tool does not gain authority to select the command or Docker configuration.

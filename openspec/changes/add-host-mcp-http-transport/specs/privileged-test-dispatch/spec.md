@@ -12,6 +12,37 @@
 
 ## MODIFIED Requirements
 
+### Requirement: Operator configuration
+TOML v1 SHALL be validated once before bind and SHALL define repository, launch argv template, required `image_id`, user, command argv, snapshot destination, cwd, snapshot storage, output template, positive bounded `timeout_seconds`/`cleanup_grace_seconds`, required `port` and optional `admission_timeout_seconds` (see Serial dispatch admission). Static errors SHALL prevent startup. Requests SHALL NOT override command or environment. TOML edits SHALL take effect only after restart.
+
+#### Scenario: Startup port schema
+- **WHEN** the dispatcher validates the operator's TOML at startup
+- **THEN** it requires schema version 1, rejects static field, value and path errors (including unknown fields), and enforces the Required TOML port scenario before binding
+
+#### Scenario: Invalid configuration
+- **WHEN** configuration contains an empty command, unknown field or working directory outside the snapshot
+- **THEN** the server exits nonzero before serving any request, reports the validation error on stderr, and creates no run output directory or snapshot and starts no container or configured command
+
+#### Scenario: Missing configuration file
+- **WHEN** the server starts with a configuration path that does not exist
+- **THEN** it exits nonzero with empty stdout and a nonempty stderr diagnostic identifying the configuration-load failure, without serving requests or creating run resources
+
+#### Scenario: Runtime-only validation failure
+- **WHEN** valid startup configuration later encounters an output/snapshot reservation collision, a disappeared path, a failed container identity/running-state check or failed snapshot transfer
+- **THEN** the affected request fails with an unsuccessful tool result and applicable cleanup, rather than being treated as a startup configuration error
+
+#### Scenario: Configured command
+- **WHEN** the server starts with a valid configured executable and argument array, such as Cargo, a Gradle wrapper or npm
+- **THEN** requests execute that argv without tool-specific restrictions or argument rewriting
+
+#### Scenario: Configuration edited after startup
+- **WHEN** the TOML file changes after successful server startup
+- **THEN** later requests use the original validated configuration and effective identity without reloading the file
+
+#### Scenario: Configuration applied after restart
+- **WHEN** the server restarts after the TOML file changes
+- **THEN** it loads and validates the new file once, uses it if valid, and refuses startup if invalid
+
 ### Requirement: MCP-only dispatch interface
 The dispatcher SHALL expose `run_privileged_command` with only an optional string `phase` label over MCP Streamable HTTP only. Configuration SHALL remain operator-controlled. Agents SHALL receive no Docker socket, direct command-execution CLI or general-purpose host command interface.
 
@@ -20,7 +51,7 @@ The dispatcher SHALL expose `run_privileged_command` with only an optional strin
 - **THEN** the tool rejects the request before snapshot capture or container execution
 
 #### Scenario: Server startup
-- **WHEN** an operator starts Footman with a valid port and configuration
+- **WHEN** an operator runs `footman --config <config.toml>` with valid operator TOML
 - **THEN** it serves the tool using that fixed configuration over MCP Streamable HTTP and does not serve stdio MCP
 
 ### Requirement: Optional phase label
@@ -41,7 +72,7 @@ The MCP tool SHALL accept an optional phase string fully matching `[a-zA-Z0-9_-]
 ## ADDED Requirements
 
 ### Requirement: Host-loopback HTTP endpoint
-Footman SHALL listen only on host IPv4 loopback at the operator-selected port. It SHALL NOT require application authentication or validate `Host` or `Origin`. Failure to bind SHALL fail startup without changing transport, address, or port.
+Footman SHALL listen only on host IPv4 loopback at the port configured in the operator-owned TOML. It SHALL NOT require application authentication or validate `Host` or `Origin`. Failure to bind SHALL fail startup without changing transport, address, or port.
 
 ```mermaid
 flowchart LR
@@ -61,6 +92,10 @@ flowchart LR
     Footman -->|Launch, execute, remove| Docker
     Docker -->|Manages| Command
 ```
+
+#### Scenario: Required TOML port
+- **WHEN** the operator starts Footman with `--config <config.toml>`
+- **THEN** the top-level `port` must be a TOML integer from 1 to 65535. Missing or invalid values fail before binding. There is no default or override; `--port` is rejected, and changing the file takes effect only after restart.
 
 #### Scenario: Loopback reachability
 - **WHEN** an MCP client with access to host loopback connects to the configured endpoint without credentials
@@ -85,7 +120,7 @@ Protocol verification SHALL use a real MCP SDK client session over HTTP to the a
 
 #### Scenario: Canonical lifecycle argv variants
 - **WHEN** ordinary direct development, isolated exact-wheel or real-host acceptance dispatching legs launch the service
-- **THEN** the canonical argv omits --lifecycle; the wheel form is `[venv_python, "-P", copied_tests_mcp_server_child, "--expected-origin", expected_manifest, "--entrypoint", absolute_venv_footman_script, "--", "--config", absolute_config, "--port", selected_port]`
+- **THEN** the canonical argv omits --lifecycle; the wheel form is `[venv_python, "-P", copied_tests_mcp_server_child, "--expected-origin", expected_manifest, "--entrypoint", absolute_venv_footman_script, "--", "--config", absolute_config]`; the selected endpoint comes from that TOML, not argv.
 - **WHEN** nested relocated acceptance launches the service
 - **THEN** it requires the wheel form with exactly `--lifecycle <absolute_lifecycle_input>` inserted immediately before --; omission, duplication, wrong placement, use in ordinary direct dispatching legs or forwarding to production fails exact-argv controls; Phase-9 bootstrap lifecycle contract tests explicitly require the lifecycle-enabled wheel variant, including non-dispatching validation/publication-fault launches using Phase-9-owned disposable wheel/install fixtures without future Phase-10 dependencies
 - **WHEN** the production entrypoint receives --lifecycle or another unknown option
@@ -321,7 +356,7 @@ Protocol verification SHALL use a real MCP SDK client session over HTTP to the a
 
 #### Scenario: Independent relocated-wheel portability
 - **WHEN** portability is verified outside the checkout
-- **THEN** the fixture attributes the exact wheel path/SHA-256 to its successful documented build, installs it non-editably into a fresh external venv with pinned dependencies, copies only declared support, instantiates relocated config paths and launches the design's explicit wheel-context python/-P/bootstrap/installed-script argv, including the selected HTTP port, with neutral cwd and cleaned environment
+- **THEN** the fixture attributes the exact wheel path/SHA-256 to its successful documented build, installs it non-editably into a fresh external venv with pinned dependencies, copies only declared support, instantiates relocated config paths and launches the design's explicit wheel-context python/-P/bootstrap/installed-script argv, using the HTTP port from the relocated TOML, with neutral cwd and cleaned environment
 - **WHEN** expected origins and results are recorded for this leg
 - **THEN** context=wheel expectations derive from that build-bound archive including __main__/Footman package, same-child and generated-launcher checks pass independently of checkout integration or future host-runner tooling, stale/unbound wheel and checkout-path leakage controls fail, and recorded resources are reconciled without claiming real-Docker acceptance
 
@@ -335,7 +370,7 @@ Protocol verification SHALL use a real MCP SDK client session over HTTP to the a
 
 #### Scenario: Nested relocated evidence and result channels
 - **WHEN** the orchestrator launches the fresh-venv client helper
-- **THEN** its schema-1 request manifest supplies explicit recorded expected-origin input, helper evidence/scratch/support/config/installed-script/docker-wrapper/neutral-cwd and separate service lifecycle input/journal paths, HTTP endpoint selection, calls and bounds, while the service receives neither evidence path nor request manifest
+- **THEN** its schema-1 request manifest supplies explicit recorded expected-origin input, helper evidence/scratch/support/config/installed-script/docker-wrapper/neutral-cwd and separate service lifecycle input/journal paths, calls and bounds; the configured TOML supplies the HTTP port, while the service receives neither evidence path nor request manifest
 - **WHEN** service provenance is parsed and retained
 - **THEN** the helper alone invokes stream() once on the service OwnedProcess, collecting both STDOUT and STDERR with separate data and terminal outcomes, and owns its reserved attestation parser and exclusive evidence write/release/readback after final confirmation; the orchestrator invokes stream() once on the helper OwnedProcess, separately accounts for STDOUT/STDERR outcomes and consumes bounded ordinary JSON results, records evidence status/path and reconciles resources after helper settlement
 - **WHEN** helper results or diagnostics are emitted
@@ -347,7 +382,7 @@ Protocol verification SHALL use a real MCP SDK client session over HTTP to the a
 - **WHEN** relocated service launch is attempted
 - **THEN** the helper records intent and the test bootstrap publishes a separate lifecycle journal before dispatch containing instance token, PID/process-incarnation identity, start status and original deadlines; malformed/partial/missing publication cannot authorize dispatch or prove no child was acquired
 - **WHEN** the annotated relocated configuration is instantiated
-- **THEN** action timeout/grace are bounded to 10/2 seconds, separately from a test-bootstrap absolute service lifetime of 60 seconds from the launch attempt with a pre-reserved 5-second settlement allowance, all within the outer envelope and never renewed
+- **THEN** action timeout/grace are bounded to 10/2 seconds, separately from a test-bootstrap absolute service lifetime of 60 seconds from the launch attempt. The transport deadline is the original service deadline plus 15 seconds, reserving 13 seconds for the first stop stage, which includes five seconds for child-side bootstrap settlement after HTTP drain, and two seconds for parent-local cleanup. The full stop grace remains available at the pre-stop cutoff. The outer envelope covers these deadlines and parent reconciliation without renewing any allowance
 - **WHEN** the helper is interrupted while alive
 - **THEN** its sole OwnedProcess owner attempts settlement with the same continuation/budget and retains the primary failure and incomplete cleanup
 - **WHEN** the helper dies or is forcibly stopped
@@ -403,9 +438,40 @@ Protocol verification SHALL use a real MCP SDK client session over HTTP to the a
 - **WHEN** a real SDK client disconnects after the fixture confirms that the service launched the run’s container for the HTTP request
 - **THEN** transport teardown does not abandon or retry the accepted run, the server supervises it to a retained outcome, and exactly one container launch is attributable to that accepted request
 
+```mermaid
+sequenceDiagram
+    participant C as SDK client
+    participant L as Launcher / OwnedProcess
+    participant H as Uvicorn / HTTP
+    participant S as Application shutdown handler
+    participant R as Accepted-work owner
+
+    C->>H: Call the MCP tool
+    H->>R: Accept dispatch
+    Note over R: Original execution and cleanup allowances stay in force
+    alt Client disconnects after acceptance
+        C->>H: Close the connection
+        Note over L,H: No stop stage and no signal to the child
+        Note over H,R: No cancellation or replay of accepted work
+    else Launcher requests managed stop after acceptance
+        L->>H: Signal via the launch-selected stop stage
+        Note over L: Overall stop deadline includes a local-cleanup reserve
+        par HTTP shutdown and signal handoff
+            H->>H: Close listeners and request connection shutdown
+            H->>H: Pause 0.1 s, then wait up to 5 s for HTTP drain
+            H->>S: Restore prior handlers and re-deliver the captured signal
+            Note over S: Continue the same shutdown without a new budget
+        and Accepted work and cleanup
+            Note over R: Existing owner and continuation remain responsible
+        end
+    end
+    Note over R: Observe a retained outcome or explicit unresolved cleanup
+    Note over L,R: Process exit or forced escalation does not prove settlement
+```
+
 #### Scenario: Disconnect does not prematurely signal accepted work
-- **WHEN** the test client disconnects during an accepted run that exceeds the foundation's default grace but fits the configured execution/cleanup bounds
-- **THEN** closing HTTP alone neither signals the child nor cancels accepted work. The harness continues its single output collection, observes the retained outcome and verifies orderly server exit on separate shutdown, without early StopPolicy signals or a renewed budget
+- **WHEN** the test client disconnects during an accepted run whose controlled hold exceeds the launcher's selected first `StopStage.seconds` but fits the configured execution/cleanup bounds; the selected stage budgets for the fixed five-second HTTP drain cap, Uvicorn's initial shutdown pause, and remaining shutdown work, with local cleanup reserved separately
+- **THEN** closing HTTP alone neither signals the child nor cancels accepted work. The harness continues its single output collection, observes the retained outcome and verifies orderly server exit on separate shutdown, without early StopPolicy signals or a renewed budget; forced escalation does not establish run settlement
 - **WHEN** the pre-established lifecycle envelope expires
 - **THEN** failure/unresolved state is explicit without renewed budgets or treating HTTP close or control EOF alone as proof of successful work or settled cleanup
 

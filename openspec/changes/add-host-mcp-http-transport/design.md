@@ -35,7 +35,7 @@ The agent uses `host.docker.internal` over its deployment's existing access to *
 
 ## Decisions
 
-- Serve only MCP Streamable HTTP on an operator-selected port on `127.0.0.1`. A bind failure ends startup; there is no transport or address fallback. Update the capability purpose and operator documentation to describe HTTP and the client migration.
+- Serve only MCP Streamable HTTP on `127.0.0.1` at the port required by the top-level `port` key in the operator's TOML. A bind failure ends startup; there is no transport or address fallback. Update the capability purpose and operator documentation to describe HTTP and the client migration.
 - Reuse one tool contract and dispatch path. Only the optional `phase` label crosses the MCP boundary; the host keeps command, image, and configuration authority. The host Docker daemon starts the test container, not the agent.
 - **Executable protocol verification:** Replace the stdio-specific test adapter with real SDK client sessions over loopback HTTP to the launched server in both development and installed-wheel contexts. Preserve executable provenance, separately retained diagnostics, bounded teardown, and sole test-child ownership. Retire only stdio-specific coverage; preserve transport-independent startup, publication, disconnect, and cleanup checks.
 - **Shared-host acceptance:** Exercise a real HTTP MCP client inside the intended agent container through its deployed access to host loopback. Correlate the returned outcome with the host's retained result and a distinct test-container identity, and confirm removal. Executable protocol verification on the host does not prove this topology works.
@@ -43,7 +43,7 @@ The agent uses `host.docker.internal` over its deployment's existing access to *
 ## Interfaces and lifecycle
 
 ```text
-Operator CLI:          footman --config <config.toml> --port <port>
+Operator CLI:          footman --config <config.toml>
 Agent MCP URL:         http://host.docker.internal:<port>/mcp
 MCP tool:              run_privileged_command({"phase"?: string})
 Result:                MCP tools/call result with structuredContent (below)
@@ -51,9 +51,72 @@ Result:                MCP tools/call result with structuredContent (below)
 
 If supplied, `phase` must fully match `[a-zA-Z0-9_-]{3,20}` (3–20 ASCII characters, inclusive). It remains required only when `output_dir` uses `{phase}`. Invalid or missing required values are rejected before result reservation, progress, or Docker activity. This tightens the old label-length contract; the label still only organizes output.
 
-The operator approved the CLI spelling and `/mcp` endpoint path. The port is an integer in the range 1–65535. No host/address selector or implicit port fallback is needed. A successful socket connection alone is not readiness: use SDK initialization and discovery against the configured URL. Report startup failures through diagnostics, not through a fallback listener.
+The operator-approved CLI takes the configuration path; the same operator-owned TOML must supply a top-level `port` integer in the range 1–65535 (for example, `port = 8765`). Missing, non-integer or out-of-range values fail configuration validation before binding. There is no default, CLI or environment override, or host/address selector. The configured port is fixed until restart. A successful socket connection alone is not readiness: use SDK initialization and discovery against the configured URL. Report startup failures through diagnostics, not through a fallback listener.
+
+Pin Starlette (`starlette==1.10.0`) and Uvicorn (`uvicorn==0.54.0`) as runtime dependencies and keep `pyproject.toml` and `uv.lock` in sync. Fresh isolated installs require package-index access for the pinned closure; existing build-profile and wheel-identity checks still apply.
 
 Use the pinned SDK's Streamable HTTP integration around the existing low-level MCP server. Keep endpoint/session ownership in the service lifetime and dispatch ownership with the accepted operation, not the HTTP connection. Keep an accepted run's existing execution and cleanup budget through disconnect and shutdown; do not resubmit it. Test children remain under `OwnedProcess`; consumers of their captured diagnostics do not acquire release authority. The relocated test bootstrap's control EOF remains independent of HTTP and is not a production startup, transport, or lifetime dependency. Follow the filesystem ownership rules for any application-acquired sockets or streams; framework-managed resources must have a scoped lifecycle with no second owner.
+
+The production entrypoint (or the relocated bootstrap in its test process) owns application shutdown. `OwnedProcess` owns the managed child's signaling and reaping through its launch-selected `StopPolicy`. During `serve()`, Uvicorn temporarily handles SIGINT/SIGTERM to stop accepting connections and drain HTTP tasks. It restores the prior handlers and re-delivers captured signals; that handoff must continue the same shutdown, not start a second cleanup or budget.
+
+The HTTP server in `footman.server` owns a fixed `HTTP_DRAIN_TIMEOUT_SECONDS = 5` and passes it explicitly as `uvicorn.Config(timeout_graceful_shutdown=HTTP_DRAIN_TIMEOUT_SECONDS)`. It is not a TOML key and is not derived from `StopPolicy` or per-run cleanup settings. Uvicorn closes listeners at shutdown onset, requests connection shutdown, and pauses for 0.1 seconds before the graceful wait. The five-second cap bounds that wait, not the entire shutdown; `None` leaves the wait unbounded, and `0` gives no grace at that point. For managed shutdown, the launcher independently budgets the five-second wait plus the initial delay, remaining shutdown work, and its local-cleanup reserve when selecting the stop stage. The launcher's total deadline still governs; the HTTP cap neither changes it nor grants additional per-run time. Drain expiry may end HTTP tasks but must not cancel or replay accepted work, reset its existing execution or cleanup allowances, or imply settlement. Retain a settled outcome or explicitly report unresolved cleanup under the same owner and continuation. Forced termination is a last resort, not evidence of run completion or cleanup.
+
+### HTTP test launch budgets
+
+The shared HTTP launcher used by development, wheel and relocated tests takes an explicit launch-selected `StopPolicy` and total `grace_seconds`, not the legacy timeout-fraction heuristic. The planned HTTP fixture policy has one 13-second first stage (5 seconds of HTTP grace + 0.1 seconds of initial delay + 5 seconds of child-side bootstrap settlement + 2.9 seconds for remaining shutdown work) and a separate 2-second parent-side `local_cleanup_seconds` reserve, for 15 seconds of total stop grace. Use that 15-second stop grace only for launches that can carry accepted work. Require `timeout_seconds >= startup + planned pre-stop work + pre-stop margin + grace_seconds`, with `deadline_seconds = timeout_seconds - grace_seconds` as the pre-stop window. The existing 10-second single-operation bound is a reference, not a multiplier for the launcher timeout.
+
+| HTTP fixture | Pre-stop window | Stop grace | Total launcher timeout | Parent helper wait |
+| --- | --- | --- | --- | --- |
+| Ordinary development, wheel and host probe | 20 s: 8 s startup + 10 s protocol + 2 s margin | 15 s | 35 s | 60 s (wheel only) |
+| Wheel lifetime control | 37 s: 20 s service lifetime + 15 s exit observation + 2 s pre-stop margin | 15 s | 52 s | 77 s |
+| Startup/refusal and occupied-port probes that cannot accept work | Preserve the existing 5 s observation window | 2 s: 1 s first stage + 1 s parent-local reserve | 7 s | — |
+| P2 disconnect and managed-stop controls | 45 s: 8 s startup + 2 s call + 25 s execution + 5 s run cleanup + 5 s observation margin | 15 s | 60 s | — |
+| Relocated portability | 60 s from launch to the original service deadline | 15 s | 75 s from launch | At least 75 s + helper startup, teardown/reporting and parent reconciliation margin |
+
+A dash means this table does not specify a separate parent helper wait.
+
+For the wheel lifetime control, record one absolute monotonic service deadline 20 seconds after the parent starts the helper launch. This covers helper and service startup (8 seconds), SDK discovery (up to 10 seconds), and 2 seconds of margin. Require discovery before that deadline, then observe that the service exits in response to the deadline, not before it. Allow up to 15 seconds after the same deadline for drain and exit observation (through launch origin + 35 seconds). Verify on the original monotonic timeline that automatic launcher stop cannot start before launch origin + 37 seconds, leaving a two-second margin and a separate 15-second stop grace. Bound helper teardown and reporting by the 77-second parent wait. Independently observe exit by the 35-second cutoff, before any launcher shutdown and while the control stdin writer is still open. Do not use a fixed post-discovery sleep, close stdin to elicit exit, or start a fresh deadline after discovery. A launcher stop or parent expiry does not satisfy the lifetime control.
+
+At the enclosing helper boundary, require `parent_wait_seconds >= helper startup + leg total launcher timeout + helper teardown/report write + margin`. Budget 60 seconds for ordinary wheel helpers and 77 seconds for lifetime helpers (25 seconds of enclosing allowance in each case); verify the allowance covers the actual startup and teardown path. The relocated parent must budget at least 75 seconds plus helper startup, report/teardown and parent reconciliation margin. These parent waits must cover the original child deadlines, not renew them; report wrapper expiry separately from a reported leg failure or outcome. Recheck the aggregate host preflight/smokes and dispatch/cleanup windows against the 35-second probe rather than treating the probe timeout as the whole host budget.
+
+When a leg observes the run's own cutoffs without requesting service stop, require `pre_stop_window >= child startup + call overhead + run execution limit + run cleanup_grace + hold/observation margin`, with a positive margin so the automatic stop cutoff falls strictly after the full action envelope. Count holds during execution or cleanup inside their respective budgets. Verify actual deadline ordering and observe the retained outcome or explicit unresolved state before automatic stop.
+
+For P2, keep the action limits at 25 s execution and 5 s cleanup and the in-flight client bound at 25 s. Observe settlement independently of that client bound. Use the 15-second hold to outlast the first stop stage in the disconnect control only. The separate managed-stop control intentionally requests stop during accepted work; arrange release or an explicit unresolved-state observation without renewing or prematurely truncating the run's original allowances and before escalation. Validate reachability rather than assuming the 2.9-second allowance covers arbitrary runs: arrange the controlled release or unresolved observation to fit the selected stage and the original action budgets. If another stage is selected, its allowance must also fit inside total grace.
+
+For the relocated leg, preserve the 60-second absolute service lifetime, the 5-second bootstrap settlement allowance (also its validation cap), and the separate 10/2-second action limits. Bootstrap settlement runs inside the relocated child after `serve()` unwinds and includes terminal journal publication and close. Its five seconds are a budget allocation within the first stage, not a timeout enforced by `journal.finish()` or a second parent-side window. Verify the orderly path stays within the allocation and the first-stage deadline. Set the transport deadline to the absolute service deadline plus 15 seconds: the 13-second first stage plus the 2-second parent-local reserve. Reserve the full 15 seconds at the pre-stop cutoff so normal transport work cannot consume shutdown time. The outer deadline must cover the transport deadline and any additional parent-owned reconciliation and cleanup; derive remaining time from the original absolute deadlines at each handoff, never from a fresh budget. The 15-second margin is not an extension of the bootstrap's service lifetime or the run's allowance. The helper must reject an expired deadline and require exact agreement with the recorded service deadline plus 15 seconds. If an additional remaining-time sanity guard is retained, allow at most 80 seconds (the original 75-second total plus at most 5 seconds of pre-established startup margin); never compute an effective deadline by adding that window to the helper's current time.
+
+### Disconnect and managed shutdown
+
+```mermaid
+sequenceDiagram
+    participant C as SDK client
+    participant L as Launcher / OwnedProcess
+    participant H as Uvicorn / HTTP
+    participant S as Application shutdown handler
+    participant R as Accepted-work owner
+
+    C->>H: Call the MCP tool
+    H->>R: Accept dispatch
+    Note over R: Original execution and cleanup allowances stay in force
+    alt Client disconnects after acceptance
+        C->>H: Close the connection
+        Note over L,H: No stop stage and no signal to the child
+        Note over H,R: No cancellation or replay of accepted work
+    else Launcher requests managed stop after acceptance
+        L->>H: Signal via the launch-selected stop stage
+        Note over L: Overall stop deadline includes a local-cleanup reserve
+        par HTTP shutdown and signal handoff
+            H->>H: Close listeners and request connection shutdown
+            H->>H: Pause 0.1 s, then wait up to 5 s for HTTP drain
+            H->>S: Restore prior handlers and re-deliver the captured signal
+            Note over S: Continue the same shutdown without a new budget
+        and Accepted work and cleanup
+            Note over R: Existing owner and continuation remain responsible
+        end
+    end
+    Note over R: Observe a retained outcome or explicit unresolved cleanup
+    Note over L,R: Process exit or forced escalation does not prove settlement
+```
 
 ## MCP tool result
 
@@ -132,7 +195,7 @@ The operator sets the admission wait budget with the optional top-level TOML key
 admission_timeout_seconds = 300
 ```
 
-The setting must be finite and strictly positive. Make omission preserve startup of existing configurations by applying the approved finite default. It does not change the execution or cleanup allowances.
+The setting must be finite and strictly positive. Omitting `admission_timeout_seconds` applies the approved 300-second default to otherwise valid configurations that supply the required `port`. This default does not allow pre-change configurations to start unchanged. It does not change the execution or cleanup allowances.
 
 Progress announces a reserved run, not admission to Docker or a published result. Start the admission budget when waiting begins; it is not part of the execution budget and is not renewed. If it expires, do not capture a snapshot or invoke Docker for that run; publish an admission-timeout outcome with `return_code: null` in the reserved directory. Do not release the mutex while cleanup of an admitted run is unresolved: retain the active cleanup owner and continuation, and let waiters reach their own deadlines. Client disconnect does not release the mutex, cancel a queued wait, or replay accepted work. Reservation and early progress do not guarantee a launch: if admission stays closed through a disconnected waiter’s original deadline, retain its `admission_timed_out` report without snapshot capture or Docker activity, and do not dispatch it when admission later reopens.
 
@@ -166,7 +229,7 @@ Verify long waits once in shared-host phase validation with the actual agent MCP
 
 ## Configure the agent's MCP client (Pi)
 
-For built-in Pi MCP, configure the server in the agent container's `~/.pi/agent/mcp.json`, or in `.pi/mcp.json` for a trusted project. Example for a host reachable on loopback port 8765:
+For built-in Pi MCP, configure the server in the agent container's `~/.pi/agent/mcp.json`, or in `.pi/mcp.json` for a trusted project. Example when the operator TOML contains `port = 8765`:
 
 ```json
 {

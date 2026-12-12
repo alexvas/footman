@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Hashable
 from contextlib import ExitStack
+from decimal import Decimal
 from types import ModuleType
 from typing import Never, TypedDict, Unpack
 from unittest import mock
@@ -122,6 +123,139 @@ def launch(
         factory=lambda *a, **k: child,
         **kwargs,
     )
+
+
+@pytest.mark.parametrize(
+    ("options", "acquisition", "remaining", "reason"),
+    [
+        ({"deadline_monotonic": 108}, 2, 6, "deadline"),
+        ({"deadline_monotonic": 100}, 0, 0, "deadline"),
+        ({"deadline_monotonic": 101}, 2, 0, "deadline"),
+        ({"deadline_seconds": 8, "deadline_monotonic": None}, 2, 8, "deadline"),
+        ({}, 2, 0, "cancel"),
+        ({"deadline_seconds": None, "deadline_monotonic": None}, 2, 0, "cancel"),
+    ],
+    ids=["future", "equal", "elapsed", "relative", "omitted", "unset"],
+)
+def test_launch_deadline_cutoff(
+    api: ModuleType,
+    options: dict[str, float | None],
+    acquisition: int,
+    remaining: int,
+    reason: str,
+    process_clock: ManualClock,
+) -> None:
+    clock = process_clock
+    clock.advance(100, label="test origin")
+    child = Child()
+    observed: queue.Queue[str] = queue.Queue()
+    permit = threading.Semaphore(0)
+    free = threading.Event()
+    real_wait = threading.Event.wait
+
+    class ReleaseChild(Action):
+        def start(self, context: StopContext) -> None:
+            super().start(context)
+            child.returncode = 0
+            observed.put("action")
+
+    action = ReleaseChild(api)
+
+    def wait(event: threading.Event, timeout: float | None = None) -> bool:
+        if (
+            threading.current_thread().name == "owned-process-cleanup"
+            and timeout == 0.01
+            and not event.is_set()
+            and not free.is_set()
+        ):
+            observed.put("idle")
+            if not permit.acquire(timeout=2):
+                observed.put("gate expired")
+                free.set()
+            return real_wait(event, 0)
+        return real_wait(event, timeout)
+
+    def acquire(*args: object, **kwargs: object) -> Child:
+        clock.advance(acquisition, label="acquisition")
+        return child
+
+    with mock.patch.object(threading.Event, "wait", wait):
+        owner = None
+        try:
+            owner = api.OwnedProcess.launch(
+                ["child"], stop_policy=plan(api, action), factory=acquire, **options
+            )
+            assert observed.get(timeout=2) == "idle"
+            if remaining or reason == "cancel":
+                if remaining:
+                    clock.advance(remaining - 1, label="below cutoff")
+                permit.release()
+                assert observed.get(timeout=2) == "idle", "stop before cutoff"
+            if reason == "cancel":
+                free.set()
+                permit.release()
+                owner.shutdown()
+            else:
+                if remaining:
+                    clock.advance(1, label="at cutoff")
+                permit.release()
+            assert observed.get(timeout=2) == "action", "eligible poll missed cutoff"
+            budget = action.contexts[0].deadline
+            assert action.contexts[0].reason == reason
+            assert owner.capture().timed_out is (reason == "deadline")
+            owner.shutdown()
+            assert owner.wait_cleanup(1).complete
+            assert [context.deadline for context in action.contexts] == [budget]
+            assert child.stdout.attempts == child.stderr.attempts == 1
+        finally:
+            free.set()
+            permit.release()
+            if owner is not None:
+                owner.shutdown()
+                assert owner.wait_cleanup(1).complete
+
+
+@pytest.mark.parametrize(
+    ("relative", "absolute"),
+    [
+        (1, 100),
+        (None, True),
+        (None, "100"),
+        (None, Decimal("1")),
+        (None, float("nan")),
+        (None, float("inf")),
+        (None, float("-inf")),
+        (None, int(sys.float_info.max) + 1),
+        (None, -(int(sys.float_info.max) + 1)),
+        (None, 10**1000),
+        (None, -(10**1000)),
+    ],
+    ids=[
+        "conflict",
+        "bool",
+        "string",
+        "decimal",
+        "nan",
+        "inf",
+        "negative-inf",
+        "rounding",
+        "negative-rounding",
+        "overflow",
+        "negative-overflow",
+    ],
+)
+def test_invalid_absolute_deadline_precedes_acquisition(
+    api: ModuleType, relative: float | None, absolute: object
+) -> None:
+    factory = mock.Mock(side_effect=AssertionError("invalid deadline reached factory"))
+    with pytest.raises(ValueError):
+        api.OwnedProcess.launch(
+            ["child"],
+            deadline_seconds=relative,
+            deadline_monotonic=absolute,
+            factory=factory,
+        )
+    factory.assert_not_called()
 
 
 @pytest.mark.parametrize("bad", [0, -1, float("inf"), float("nan")])

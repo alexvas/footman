@@ -47,6 +47,23 @@ borrowed pipes or adopt a pipe's fileno. Supported factories provide both
 captured streams; missing streams are controlled setup failures, not empty
 success.
 
+## Set an automatic-stop deadline
+
+Use `deadline_seconds` for a duration measured from the start of supervision,
+or pass the original caller-selected `time.monotonic()` timestamp as
+`deadline_monotonic` when acquisition time must count toward the deadline.
+An absolute timestamp already due at the start of supervision triggers stop at
+the first eligible check. It does not interrupt a blocked acquisition.
+
+Pass at most one non-`None` deadline. The absolute option accepts finite floats
+and integers within the finite float range, excluding booleans. An invalid
+absolute value or conflicting options raise `ValueError` before acquisition.
+Omitting both options (or passing `None`) disables deadline-triggered stop but
+leaves explicit `shutdown()` available.
+
+A deadline triggers the existing stop policy; it does not guarantee that
+cleanup has finished by that timestamp. Keep any outer wait cutoff separate.
+
 ## Managed child stdin
 
 Opt in only for protocols needing child input. Git/Docker helpers retain closed

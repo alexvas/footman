@@ -14,6 +14,7 @@ import os
 import queue
 import select
 import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -500,6 +501,7 @@ class OwnedProcess:
     _limit: int
     _grace: float
     _deadline: float | None
+    _deadline_monotonic: float | None
     _proc: _ProcessHandle | None
     _known_returncode: int | None
     _readers: list[threading.Thread | None]
@@ -537,6 +539,7 @@ class OwnedProcess:
         *,
         grace_seconds: float = 1.0,
         deadline_seconds: float | None = None,
+        deadline_monotonic: float | None = None,
         capture_limit: int = 65536,
         stdin_mode: str = "closed",
         factory: Callable[..., _ProcessHandle] = subprocess.Popen,
@@ -557,6 +560,21 @@ class OwnedProcess:
             or grace_seconds <= 0
         ):
             raise ValueError("grace_seconds must be finite and positive")
+        if deadline_monotonic is not None:
+            if deadline_seconds is not None:
+                raise ValueError("deadline options are mutually exclusive")
+            if (
+                isinstance(deadline_monotonic, bool)
+                or not isinstance(deadline_monotonic, (int, float))
+                or (
+                    isinstance(deadline_monotonic, int)
+                    and abs(deadline_monotonic) > int(sys.float_info.max)
+                )
+                or not math.isfinite(deadline_monotonic)
+            ):
+                raise ValueError(
+                    "deadline_monotonic must be a finite int or float in range"
+                )
         if deadline_seconds is not None and (
             not isinstance(deadline_seconds, (int, float))
             or not math.isfinite(deadline_seconds)
@@ -653,6 +671,7 @@ class OwnedProcess:
         self._action_failures = [_FailureLedger() for _ in self._action_prepared]
         self._observed_error_kinds = [set() for _ in self._action_prepared]
         self._deadline = deadline_seconds
+        self._deadline_monotonic = deadline_monotonic
         self._launched_at = time.monotonic()
         self._proc = None
         self._known_returncode = None
@@ -1545,16 +1564,20 @@ class OwnedProcess:
             if self._acquired[index] and self._outcomes[index] is StreamOutcome.PENDING:
                 self._outcomes[index] = StreamOutcome.ABORTED
 
+    def _automatic_stop_due(self) -> bool:
+        if self._deadline_monotonic is not None:
+            return time.monotonic() >= self._deadline_monotonic
+        return (
+            self._deadline is not None
+            and time.monotonic() - self._launched_at >= self._deadline
+        )
+
     def _continue_cleanup(self) -> None:
         self._ready.set()
         while not self._request.wait(0.01):
             if self._stdin_eof_requested:
                 self._release_stdin()
-            if (
-                self._supervising
-                and self._deadline is not None
-                and time.monotonic() - self._launched_at >= self._deadline
-            ):
+            if self._supervising and self._automatic_stop_due():
                 self._timed_out = True
                 self._shutdown(reason="deadline")  # reentrant request
         if self._idle_stop and not self._requested:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import queue
 import sys
 import threading
 import time
@@ -861,6 +862,256 @@ class Helper(Action):
     def cancel(self, deadline: float) -> None:
         super().cancel(deadline)
         # Nonblocking: the helper's own configured deadline drives cleanup.
+
+
+@pytest.mark.real_process_time
+@pytest.mark.parametrize("mode", ["drain", "no-drain", "expired"])
+def test_stop_after_child_exit_respects_reader_drain(api, monkeypatch, mode):
+    drain = mode != "no-drain"
+    child = Child()
+    child.returncode = 0
+    reader_entered = threading.Event()
+    release_reader = threading.Event()
+    reads = iter((b"final output", b""))
+    original_read = api.OwnedProcess._read_chunk
+    original_pause = api._policy_pause
+
+    def read(owner, index):
+        if index == 0:
+            reader_entered.set()
+            if mode == "expired":
+                assert owner._cancel.wait(2)
+                return b""
+            assert release_reader.wait(2)
+            return next(reads)
+        return original_read(owner, index)
+
+    def pause(seconds):
+        release_reader.set()
+        original_pause(seconds)
+
+    monkeypatch.setattr(api.OwnedProcess, "_read_chunk", read)
+    monkeypatch.setattr(api, "_policy_pause", pause)
+    with api.OwnedProcess.launch(
+        ["child"],
+        factory=lambda *args, **kwargs: child,
+        grace_seconds=0.75,
+        stop_policy=plan(
+            api,
+            cap=0.05 if mode == "expired" else 0.5,
+            reserve=0.2,
+            drain=drain,
+            wait=True,
+        ),
+    ) as owner:
+        try:
+            assert reader_entered.wait(2)
+            if not drain:
+                # An explicit non-draining stop cancels before waiting at a stage.
+                original_cancel = owner._cancel_readers_locked
+
+                def cancel():
+                    original_cancel()
+                    release_reader.set()
+
+                monkeypatch.setattr(owner, "_cancel_readers_locked", cancel)
+            owner.shutdown()
+            assert owner.wait_cleanup(2).complete
+            result = owner.capture()
+            assert result.returncode == 0
+            assert dict(result.stream_outcomes)[api.ProcessStream.STDOUT] is (
+                api.StreamOutcome.EOF if mode == "drain" else api.StreamOutcome.ABORTED
+            )
+            if mode == "expired":
+                assert (
+                    dict(result.stream_outcomes)[api.ProcessStream.STDERR]
+                    is api.StreamOutcome.EOF
+                )
+            if mode == "drain":
+                assert result.stdout == b"final output"
+            assert owner.shutdown().complete
+            assert child.stdout.attempts == child.stderr.attempts == 1
+        finally:
+            release_reader.set()
+
+
+def test_draining_stop_outlives_pre_stop_child_exit_cutoff(
+    api, monkeypatch, process_clock
+):
+    child = Child()
+    child.returncode = 0
+    grace = 0.35
+    reader_polling = threading.Event()
+    release_late_output = threading.Event()
+    reads = iter(range(4))
+    old_cutoff = process_clock.monotonic() + grace
+    action = Action(api)
+
+    def start(context):
+        assert process_clock.monotonic() < old_cutoff < context.deadline
+        late_write = old_cutoff + 0.01
+        assert late_write < context.deadline
+        process_clock.advance(
+            late_write - process_clock.monotonic(),
+            label="descendant writes during drain",
+        )
+        release_late_output.set()
+
+    monkeypatch.setattr(action, "start", start)
+    events = []
+    results = []
+    original_read = api.OwnedProcess._read_chunk
+
+    def read(owner, index):
+        if index != 0:
+            return original_read(owner, index)
+        match next(reads):
+            case 0:
+                return None  # A descendant still holds the write end.
+            case 1:
+                reader_polling.set()  # The reader has recorded child exit.
+                assert release_late_output.wait(2)
+                return None  # The poll crosses the old cutoff before delivering bytes.
+            case 2:
+                return b"descendant output"
+            case _:
+                return b""  # The descendant closes its write end.
+
+    monkeypatch.setattr(api.OwnedProcess, "_read_chunk", read)
+    with api.OwnedProcess.launch(
+        ["child"],
+        factory=lambda *args, **kwargs: child,
+        grace_seconds=grace,
+        stop_policy=plan(api, action, cap=0.25, reserve=0.08, drain=True, wait=True),
+    ) as owner:
+        assert reader_polling.wait(2)
+        thread = threading.Thread(
+            target=lambda: results.append(
+                owner.stream(
+                    lambda *chunk: events.append(("chunk", *chunk)),
+                    on_stream_end=lambda *end: events.append(("end", *end)),
+                )
+            )
+        )
+        thread.start()
+        try:
+            process_clock.advance(0.2, label="request shutdown before the old cutoff")
+            assert process_clock.monotonic() < old_cutoff
+            assert owner.returncode == 0
+            assert not owner._stopped[0].is_set()
+            assert owner.shutdown().complete
+        finally:
+            release_late_output.set()
+            thread.join(2)
+        assert not thread.is_alive()
+        stdout = api.ProcessStream.STDOUT
+        assert [event for event in events if event[1] is stdout] == [
+            ("chunk", stdout, b"descendant output"),
+            ("end", stdout, api.StreamOutcome.EOF),
+        ]
+        assert dict(results[0].stream_outcomes)[stdout] is api.StreamOutcome.EOF
+        assert owner.shutdown().complete
+        assert child.stdout.attempts == child.stderr.attempts == 1
+
+
+@pytest.mark.real_process_time
+def test_stream_delivers_buffered_chunks_before_known_eof(api, monkeypatch):
+    child = Child()
+    child.returncode = 0
+    reads = iter((b"first", b"last", b""))
+    monkeypatch.setattr(child.stdout, "read", lambda size: next(reads))
+    events = []
+    with launch(api, plan(api, drain=True, wait=True), child) as owner:
+        assert owner._stopped[0].wait(2)
+        result = owner.stream(
+            lambda *chunk: events.append(("chunk", *chunk)),
+            on_stream_end=lambda *end: events.append(("end", *end)),
+        )
+    stdout = api.ProcessStream.STDOUT
+    assert result.returncode == 0
+    assert [event for event in events if event[1] is stdout] == [
+        ("chunk", stdout, b"first"),
+        ("chunk", stdout, b"last"),
+        ("end", stdout, api.StreamOutcome.EOF),
+    ]
+
+
+@pytest.mark.real_process_time
+def test_shutdown_delivers_queued_chunks_before_stream_end(api, monkeypatch):
+    child = Child()
+    child.returncode = 0
+    callback_entered = threading.Event()
+    release_callback = threading.Event()
+    full_during_stop = threading.Event()
+    events = []
+    results = []
+    expected = [f"{i:03d}".encode() for i in range(60)]
+    reads = iter((*expected, b""))
+    original_read = api.OwnedProcess._read_chunk
+
+    def read(owner, index):
+        if index != 0:
+            return original_read(owner, index)
+        chunk = next(reads)
+        if chunk != expected[0]:
+            assert owner._stop.wait(2)
+        return chunk
+
+    def receive(stream, chunk):
+        events.append(("chunk", stream, chunk))
+        if chunk == expected[0]:
+            callback_entered.set()
+            assert full_during_stop.wait(2)
+            assert release_callback.wait(2)
+
+    monkeypatch.setattr(api.OwnedProcess, "_read_chunk", read)
+    with api.OwnedProcess.launch(
+        ["child"],
+        factory=lambda *args, **kwargs: child,
+        grace_seconds=0.75,
+        stop_policy=plan(api, cap=0.5, reserve=0.2, drain=True, wait=True),
+    ) as owner:
+        put = owner._output.put_nowait
+
+        def put_observed(item):
+            try:
+                put(item)
+            except queue.Full:
+                full_during_stop.set()
+                raise
+
+        pause = api._policy_pause
+
+        def pause_observed(seconds):
+            if full_during_stop.is_set():
+                release_callback.set()
+            pause(seconds)
+
+        monkeypatch.setattr(owner._output, "put_nowait", put_observed)
+        monkeypatch.setattr(api, "_policy_pause", pause_observed)
+        thread = threading.Thread(
+            target=lambda: results.append(
+                owner.stream(
+                    receive, on_stream_end=lambda *end: events.append(("end", *end))
+                )
+            )
+        )
+        thread.start()
+        try:
+            assert callback_entered.wait(2)
+            assert owner.shutdown().complete
+        finally:
+            release_callback.set()
+            thread.join(2)
+        assert not thread.is_alive()
+        assert full_during_stop.is_set()
+        assert results[0].returncode == 0
+        stdout = api.ProcessStream.STDOUT
+        assert [event for event in events if event[1] is stdout] == [
+            *(("chunk", stdout, chunk) for chunk in expected),
+            ("end", stdout, api.StreamOutcome.EOF),
+        ]
+        assert child.stdout.attempts == child.stderr.attempts == 1
 
 
 @pytest.mark.sleepy

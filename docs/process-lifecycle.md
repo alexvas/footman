@@ -444,7 +444,15 @@ finite, positive and fit the total `grace_seconds`.
 Each phase clock starts before action initiation. Action work and configured
 child waiting share that cap and the remaining total deadline. Early completion
 does not enlarge another cap. Local-stop-before-action plans preserve adapter
-ordering; configured draining delays reader cancellation only within its cap.
+ordering. Under a `StopPolicy` with `drain=True`, a `wait_child` stage also
+waits for the readers and any active streaming collector after the child exits,
+within that same stage cap. Child exit is not evidence of pipe EOF. A later
+stage may still allow draining; when the policy hands off to local cleanup,
+unfinished readers are cancelled and pending streams are reported as `ABORTED`.
+An active drain uses the stop policy's deadline, not the earlier post-exit
+reader cutoff. Without a streaming collector, the caller sees only the
+configured capture tails; the owner may also hold chunks in its bounded
+internal spool without waiting for spool space.
 
 The action protocol separates initiation, observation and resource settlement:
 

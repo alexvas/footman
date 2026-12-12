@@ -1180,10 +1180,14 @@ class OwnedProcess:
                             self._queued[index] += 1
                         break
                     except queue.Full:
-                        # Bounded draining never waits for consumer progress
-                        # after stopping. Buffered assigned chunks are not raw
-                        # tail replay and may finish before terminal delivery.
-                        if self._stop.is_set():
+                        # A live streaming collector can consume during a
+                        # drain stage. Without one, do not wait for spool space.
+                        if self._stop.is_set() and (
+                            self._cancel.is_set()
+                            or not self._streaming
+                            or self._policy is None
+                            or not self._policy.drain
+                        ):
                             break
                         self._cancel.wait(0.02)
             if self._poll_child() is not None:
@@ -1192,7 +1196,16 @@ class OwnedProcess:
                 # Descendants holding write ends cannot keep these readers
                 # alive forever; output already available is drained first.
                 if chunk is None and time.monotonic() - exited_at >= self._grace:
-                    return
+                    with self._lock:
+                        # A requested drain is bounded by the stop policy, not
+                        # by the earlier observation of child exit.
+                        if not (
+                            self._stop.is_set()
+                            and self._policy is not None
+                            and self._policy.drain
+                            and not self._cancel.is_set()
+                        ):
+                            return
 
     def _set_outcome(self, index: int, outcome: StreamOutcome) -> None:
         with self._lock:
@@ -1417,6 +1430,13 @@ class OwnedProcess:
         for index in range(len(self._action_prepared)):
             self._cancel_action(index, end)
 
+    def _streams_drained(self) -> bool:
+        with self._lock:
+            return all(
+                stopped.is_set() or not self._started[i]
+                for i, stopped in enumerate(self._stopped)
+            ) and (not self._streaming or not any(self._queued))
+
     def _run_policy(self, end: float) -> None:
         policy = self._policy
         if policy is None:
@@ -1485,7 +1505,9 @@ class OwnedProcess:
                     )
                     # None denotes failed observation, not a live child. Advance
                     # rather than retrying a broken poll or losing the worker.
-                    if child_done is None or child_done:
+                    if child_done is None:
+                        break
+                    if child_done and (not policy.drain or self._streams_drained()):
                         break
                 _policy_pause(min(0.005, max(0, stage_end - time.monotonic())))
             self._cancel_action(index, end)
@@ -1871,7 +1893,14 @@ class OwnedProcess:
                     index, chunk = self._output.get(timeout=0.02)
                 except queue.Empty:
                     notify()
-                    if self._stop.is_set() or _entries(failures):
+                    if _entries(failures) or (
+                        self._stop.is_set()
+                        and (
+                            self._policy is None
+                            or not self._policy.drain
+                            or self._cancel.is_set()
+                        )
+                    ):
                         break
                     continue
                 if callback is not None and not self._delivered:

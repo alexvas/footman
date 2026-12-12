@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 from tests.dispatcher_harness import write_bytes
 
@@ -59,6 +60,13 @@ def main():
     if unexpected:
         sys.stderr.write("unexpected sequenced Docker argv\n")
         return 97
+    if release_path := scenario.get("release_path"):
+        release = Path(release_path)
+        deadline = time.monotonic() + 12
+        while not release.exists():
+            if time.monotonic() >= deadline:
+                raise SystemExit("Docker fixture command release expired")
+            time.sleep(0.025)
     time.sleep(scenario["delay"])
     # Standard streams are borrowed from the interpreter, not acquired here.
     sys.stdout.buffer.write(

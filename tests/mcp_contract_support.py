@@ -410,7 +410,7 @@ def exercise_invalid_request(root, tmp, arguments):
     )
 
 
-def install_docker(w, *, failure="command", status=0, delay=0):
+def install_docker(w, *, failure="command", status=0, delay=0, release_gates=None):
     directory = w["tmp"] / "docker-tools"
     directory.mkdir(mode=0o700)
     record = w["tmp"] / "docker-records"
@@ -427,6 +427,7 @@ def install_docker(w, *, failure="command", status=0, delay=0):
                 "failure": failure,
                 "status": status,
                 "delay": delay,
+                "release_gates": release_gates or {},
             }
         ),
     )

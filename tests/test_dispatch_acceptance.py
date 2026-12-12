@@ -1,12 +1,16 @@
 """Docker-free integrated acceptance; stub observations are not Docker proofs."""
 
+import json
 import os
+import subprocess
 import threading
 import time
 from pathlib import Path
 
 import anyio
 import pytest
+from mcp import ClientSession
+from mcp.shared.exceptions import McpError
 
 from tests import acceptance_attribution_support as attribution
 from tests import mcp_attribution_support as reference_attribution
@@ -938,6 +942,166 @@ def test_relocated_exact_wheel_acceptance(relocated_worker, tmp_path, case):
             result["stub_attribution"]["interpreter"] == record["expected_interpreter"]
         )
         assert result["stub_attribution"]["context"] == "wheel"
+
+
+@pytest.mark.parametrize(
+    "terminal_fault", [False, True], ids=["returned", "journal-fault"]
+)
+def test_relocated_managed_stop_during_accepted_work(
+    relocated_worker, tmp_path, monkeypatch, terminal_fault
+):
+    case = portability().prepare_case(relocated_worker, tmp_path)
+    request = case["request"]
+    release = tmp_path / "release-command"
+    settlement_path = tmp_path / "bootstrap-settlement.json"
+    env = case["env"] | {
+        "PATH": request["docker_wrapper_directory"]
+        + os.pathsep
+        + case["env"].get("PATH", ""),
+        "FOOTMAN_STUB_COMMAND_RELEASE": str(release),
+        "FOOTMAN_BOOTSTRAP_TEST_SETTLEMENT_OBSERVATION": str(settlement_path),
+    }
+    if terminal_fault:
+        env["FOOTMAN_BOOTSTRAP_TEST_FAULT"] = "terminal-journal"
+    argv = [
+        str(case["python"]),
+        "-P",
+        str(case["support"] / "tests/mcp_server_child.py"),
+        "--expected-origin",
+        request["expected_origin_manifest"],
+        "--entrypoint",
+        request["installed_server_script"],
+        "--lifecycle",
+        request["lifecycle_input"],
+        "--",
+        "--config",
+        request["config_path"],
+    ]
+    observed = service.TransportObservation()
+    _, entries = provenance.manifest_set(case["manifest"])
+    parser = provenance.AttestationParser(entries)
+    attempted_kills = []
+    real_kill = subprocess.Popen.kill
+
+    def observe_kill(child):
+        attempted_kills.append(child.pid)
+        return real_kill(child)
+
+    monkeypatch.setattr(subprocess.Popen, "kill", observe_kill)
+    records = Path(env["FOOTMAN_STUB_RECORDS"])
+
+    def calls():
+        return [
+            provenance.load(path)["argv"]
+            for path in records.glob("*-call.json")
+            if not path.name.startswith(".")
+        ]
+
+    def release_command():
+        if not release.exists():
+            provenance.write_observation(release, b"release\n")
+
+    async def run():
+        async with service.http_transport(
+            argv,
+            port=service.configured_port(Path(request["config_path"])),
+            cwd=case["neutral"],
+            env=env,
+            timeout_seconds=75,
+            pre_stop_deadline=request["lifecycle_binding"][
+                "service_deadline_monotonic"
+            ],
+            grace_seconds=service.HTTP_STOP_GRACE_SECONDS,
+            stop_policy=service.HTTP_STOP_POLICY,
+            parser=parser,
+            observation=observed,
+            keep_control_open=True,
+        ) as streams:
+            async with ClientSession(*streams) as session:
+                with anyio.fail_after(8):
+                    await session.initialize()
+
+                async def invoke():
+                    try:
+                        await session.call_tool("run_privileged_command", {})
+                    except McpError:
+                        # HTTP can close before the retained result is available.
+                        pass
+
+                async with anyio.create_task_group() as group:
+                    group.start_soon(invoke)
+                    with anyio.fail_after(2):
+                        while not any(
+                            row[:2] == ["exec", "-u"] and "mkdir" not in row
+                            for row in calls()
+                        ):
+                            await anyio.sleep(0.025)
+                    assert observed.request_stop is not None
+                    group.start_soon(observed.request_stop)
+                    with anyio.fail_after(2):
+                        while (
+                            b"Waiting for application shutdown."
+                            not in observed.stderr_tail
+                        ):
+                            await anyio.sleep(0.025)
+                    assert observed.owner.returncode is None
+                    assert not observed.eof_delivered
+                    assert not any(row[0] == "rm" for row in calls())
+                    release_command()
+                    with anyio.fail_after(10):
+                        while observed.owner.returncode is None:
+                            await anyio.sleep(0.025)
+                    group.cancel_scope.cancel()
+
+    try:
+        if terminal_fault:
+            with pytest.raises(RuntimeError, match="HTTP service failed"):
+                anyio.run(run)
+        else:
+            anyio.run(run)
+    finally:
+        release_command()
+
+    journal = [
+        json.loads(row)
+        for row in provenance.read(Path(request["journal_path"])).splitlines()
+    ]
+    assert observed.stop_requested_monotonic is not None
+    assert (
+        time.monotonic()
+        < observed.stop_requested_monotonic + service.HTTP_STOP_POLICY.stages[0].seconds
+    )
+    assert not attempted_kills
+    assert parser.confirmed and not observed.eof_delivered
+    assert observed.owner.cleanup_status.complete
+    assert observed.owner.returncode == (1 if terminal_fault else 0)
+    started = journal[0]
+    assert started["status"] == "started-before-dispatch"
+    assert started["instance_token"] == request["lifecycle_binding"]["instance_token"]
+    settlement = provenance.load(settlement_path)
+    allowance = request["lifecycle_binding"]["settlement_allowance_seconds"]
+    assert allowance == started["settlement_allowance_seconds"] == 5
+    assert settlement["journal_released"]
+    assert observed.stop_requested_monotonic <= settlement["serve_unwound"]
+    assert (
+        0 <= settlement["journal_finished"] - settlement["serve_unwound"] <= allowance
+    )
+    if terminal_fault:
+        assert journal == [started]
+        assert (
+            b"injected journal publication failure: service-returned"
+            in observed.stderr_tail
+        )
+    else:
+        assert journal == [started, started | {"status": "service-returned"}]
+    outcomes = [
+        provenance.load(path) for path in (tmp_path / "results").rglob("result.json")
+    ]
+    assert len(outcomes) == 1
+    assert outcomes[0]["outcome"] == "succeeded"
+    assert outcomes[0]["cleanup"]["confirmed_absent"]
+    for operation in (["run"], ["rm"], ["container", "ls"]):
+        assert sum(row[: len(operation)] == operation for row in calls()) == 1
 
 
 @pytest.mark.sleepy

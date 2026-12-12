@@ -72,6 +72,91 @@ def validate_launcher(p, entrypoint, script):
     )
 
 
+def install_run_observation(p, directory):
+    """Observe the actual run; do not stop, wait on, or replace its owners."""
+    from footman.process import OwnedProcess
+    from footman.supervision import ContainerCleanup, RunSupervisor
+
+    execute = RunSupervisor.execute
+    start = ContainerCleanup.start
+    helper = ContainerCleanup._helper
+    shutdown = OwnedProcess._shutdown
+    starts = {}
+    helpers = {}
+    deadline_stops = {}
+
+    def observe_shutdown(owner, *args, **kwargs):
+        if kwargs.get("reason") == "deadline":
+            deadline_stops.setdefault(owner, time.monotonic())
+        return shutdown(owner, *args, **kwargs)
+
+    def observe_start(action, context):
+        before = time.monotonic()
+        continuation = action._thread
+        start(action, context)
+        starts.setdefault(action, (before, action._deadline, continuation))
+
+    def observe_helper(action, operation):
+        try:
+            return helper(action, operation)
+        finally:
+            if operation is action.operations[0] and action.owners:
+                helpers[action] = action.owners[0]
+            if (
+                operation is action.operations[1]
+                and (directory / "hold-confirmation").exists()
+            ):
+                # The native helper has its own shorter timeout. Keep its
+                # confirmation continuation pending so the supervisor must
+                # reach the original action cutoff rather than settle early.
+                cutoff = action._deadline + 2
+                while (
+                    time.monotonic() < cutoff
+                    and not (directory / "release-confirm").exists()
+                ):
+                    time.sleep(0.01)
+
+    def observe_run(run, *args, **kwargs):
+        action = run.cleanup
+        p.write_observation(
+            directory / "execution.json",
+            p.canonical({"deadline": run.execution._deadline}),
+        )
+        try:
+            return execute(run, *args, **kwargs)
+        finally:
+            if action in starts:
+                started, deadline, continuation = starts[action]
+                rm_owner = helpers.get(action)
+                command = run.execution.processes[-1]
+                p.write_observation(
+                    directory / "cleanup.json",
+                    p.canonical(
+                        {
+                            "started": started,
+                            "deadline": deadline,
+                            "final_deadline": run.cleanup._deadline,
+                            "supervisor_returned": time.monotonic(),
+                            "action_pending": not action._finished.is_set(),
+                            "same_action": run.cleanup is action,
+                            "same_continuation": run.cleanup._thread is continuation,
+                            "same_rm_owner": rm_owner is not None
+                            and bool(run.cleanup.owners)
+                            and run.cleanup.owners[0] is rm_owner,
+                            "command_deadline": command._launched_at
+                            + command._deadline,
+                            "command_deadline_stop": deadline_stops.get(command),
+                            "command_timed_out": run.execution.command_result.timed_out,
+                        }
+                    ),
+                )
+
+    OwnedProcess._shutdown = observe_shutdown
+    ContainerCleanup.start = observe_start
+    ContainerCleanup._helper = observe_helper
+    RunSupervisor.execute = observe_run
+
+
 def install_test_faults():
     """Fixed, test-bootstrap-only fault selectors; never a production option."""
     mode = os.environ.get("FOOTMAN_BOOTSTRAP_TEST_FAULT")
@@ -110,11 +195,14 @@ def install_test_faults():
             return original_create(application)
 
         server.create_server = create
-    if mode == "journal":
+    if mode in {"journal", "terminal-journal"}:
         module = sys.modules["mcp_lifecycle"]
+        publish = module.Journal.publish
 
         def fail_journal(self, status):
-            raise OSError("injected journal publication failure")
+            if mode == "journal" or status == "service-returned":
+                raise OSError("injected journal publication failure: " + status)
+            return publish(self, status)
 
         module.Journal.publish = fail_journal
     elif mode == "reserve-partial":
@@ -279,6 +367,8 @@ def main():
             args.lifecycle, forbidden=[args.expected_origin, service[1]]
         )
     primary = None
+    settlement_path = os.environ.get("FOOTMAN_BOOTSTRAP_TEST_SETTLEMENT_OBSERVATION")
+    serve_unwound = None
     try:
         if journal is not None:
             publication_gate(
@@ -287,6 +377,8 @@ def main():
         entries = p.verify(manifest)
         if os.environ.get("FOOTMAN_BOOTSTRAP_TEST_FAULT") != "journal":
             install_test_faults()
+        if directory := os.environ.get("FOOTMAN_BOOTSTRAP_TEST_RUN_OBSERVATIONS"):
+            install_run_observation(p, Path(directory))
         p.emit(entries, sys.stderr.buffer)
         if journal is not None:
             publication_gate(
@@ -329,6 +421,19 @@ def main():
             watcher.start()
             watcher_started = True
             watch_ready.set()
+        if settlement_path is not None and journal is not None:
+            from footman import startup
+
+            serve = startup.serve
+
+            def observe_serve(*args, **kwargs):
+                nonlocal serve_unwound
+                try:
+                    return serve(*args, **kwargs)
+                finally:
+                    serve_unwound = time.monotonic()
+
+            startup.serve = observe_serve
         sys.argv = [args.entrypoint or "footman", *service]
         if args.module:
             runpy.run_module("footman", run_name="__main__", alter_sys=True)
@@ -370,7 +475,22 @@ def main():
                 failure = error
                 raise
             finally:
-                journal.finish(failure)
+                try:
+                    journal.finish(failure)
+                finally:
+                    settled = time.monotonic()
+                    if settlement_path is not None and serve_unwound is not None:
+                        p.write_observation(
+                            Path(settlement_path),
+                            p.canonical(
+                                {
+                                    "serve_unwound": serve_unwound,
+                                    "journal_finished": settled,
+                                    "journal_released": journal.owner.released
+                                    and journal.parent.released,
+                                }
+                            ),
+                        )
 
 
 if __name__ == "__main__":

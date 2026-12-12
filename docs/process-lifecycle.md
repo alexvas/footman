@@ -506,6 +506,27 @@ Keep fault injection in tests rather than in usage examples. Concrete scenarios:
 - [Reporter/default/fallback](../tests/test_process_strict_actions_and_reporting.py "test_reporting_defaults_are_fixed_safe_and_nonrecursive"): fixed-safe, nonrecursive diagnostics.
 - [Rejected legacy transport](../tests/test_process_orthogonal_results.py "test_no_legacy_field_conversion"): no conversion of obsolete result fields.
 
+## HTTP disconnect and managed service stop
+
+Closing an MCP HTTP connection does not signal the service or cancel or replay
+accepted work. The run still owns execution, cleanup and publication under its
+original deadlines; the client may lose the reply even when the retained run
+succeeds.
+
+A managed stop instead uses the launch-selected `OwnedProcess` policy. Uvicorn
+stops accepting connections and drains HTTP tasks with a five-second graceful
+wait cap after its initial pause. That cap does not apply to the run's existing
+cleanup budget. After application shutdown, Uvicorn restores the prior signal
+handler and re-delivers SIGTERM. A direct launch with the default disposition
+is reaped as `-signal.SIGTERM`. The relocated test bootstrap handles that signal
+as an ordinary exit and publishes `service-returned`; a terminal publication
+failure must be reported explicitly. Its control EOF remains independent of
+both HTTP and the managed SIGTERM path.
+
+Check the retained outcome or explicit unresolved cleanup separately from the
+service's exit status and bootstrap journal. Neither exit nor forced escalation
+proves that external resources settled.
+
 ## Inherited stdio and diagnostics
 
 The Footman process runtime owns the interpreter's inherited `sys.stdin`,

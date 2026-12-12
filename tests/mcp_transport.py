@@ -6,6 +6,7 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -28,9 +29,11 @@ SUPPORT_FILES = ("tests/__init__.py", "tests/mcp_transport.py")
 @dataclass
 class TransportObservation:
     owner: object = None
+    request_stop: Callable[[], Awaitable[None]] | None = None
     result: object = None
     eof_delivered: bool = False
     stop_requested_monotonic: float | None = None
+    pre_stop_deadline: float | None = None
     parser_error: Exception | None = None
     stdout_tail: bytearray = field(default_factory=bytearray)
     stderr_tail: bytearray = field(default_factory=bytearray)
@@ -70,6 +73,7 @@ async def http_transport(
     parser=None,
     observation=None,
     control_eof=False,
+    keep_control_open=False,
     after_acquire=None,
     after_disconnect=None,
 ):
@@ -160,12 +164,18 @@ async def http_transport(
         deadline_monotonic=pre_stop_deadline,
         grace_seconds=grace_seconds,
         stop_policy=stop_policy,
-        stdin_mode="pipe" if control_eof else "closed",
+        stdin_mode="pipe" if control_eof or keep_control_open else "closed",
         capture_limit=65536,
         popen_kwargs={"cwd": str(cwd), "env": dict(env)},
     )
     try:
         observed.owner = owner
+
+        async def request_stop():
+            await stop(None)
+
+        observed.pre_stop_deadline = pre_stop_deadline
+        observed.request_stop = request_stop
         async with anyio.create_task_group() as group:
             try:
                 group.start_soon(collector)

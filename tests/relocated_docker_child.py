@@ -106,6 +106,9 @@ def main():
         else 0,
         "container_id": None,
         "expected_argv": arguments,
+        "release_path": os.environ.get("FOOTMAN_STUB_COMMAND_RELEASE")
+        if operation == "command"
+        else None,
     }
     os.environ["FOOTMAN_STUB_SCENARIO"] = json.dumps(scenario)
     sys.argv = [sys.argv[0], *arguments]

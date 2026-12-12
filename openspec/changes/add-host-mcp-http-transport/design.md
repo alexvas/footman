@@ -118,6 +118,8 @@ sequenceDiagram
     Note over L,R: Process exit or forced escalation does not prove settlement
 ```
 
+For a managed SIGTERM stop, verify listener closure and HTTP drain (or expiry of the fixed drain cap), and independently observe a retained run outcome or explicit unresolved cleanup under the existing owner and deadlines. In a direct launch with the default SIGTERM disposition, Uvicorn's re-delivery after application shutdown terminates the process by signal: the expected reaped `OwnedProcess.returncode` is `-signal.SIGTERM`, not `0`. In the relocated bootstrap, the restored handler converts that signal to `SystemExit(0)` and allows terminal journal publication; expect a reaped `0` and a valid `service-returned` record. Both paths must reach the expected disposition before first-stage expiry without forced escalation. A journal publication fault must instead yield an explicit failure or unresolved state. Neither process status nor the journal alone proves run settlement.
+
 ## MCP tool result
 
 The HTTP transport preserves the existing `tools/call` result. For a dispatch outcome, `result.structuredContent` is a JSON object with this shape (`?` means optional):

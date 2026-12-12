@@ -475,6 +475,11 @@ sequenceDiagram
 - **WHEN** the pre-established lifecycle envelope expires
 - **THEN** failure/unresolved state is explicit without renewed budgets or treating HTTP close or control EOF alone as proof of successful work or settled cleanup
 
+#### Scenario: Managed SIGTERM stop preserves accepted work and reports the launcher-specific disposition
+- **WHEN** the launch-selected stop stage sends SIGTERM after the service accepts work
+- **THEN** the listener stops accepting connections, HTTP tasks drain or reach the fixed graceful-wait cap, and a retained outcome or explicit unresolved cleanup is independently observable under the original run deadlines and owner
+- **AND** before first-stage expiry and without forced escalation, the direct launch with the default signal disposition is reaped with `OwnedProcess.returncode == -signal.SIGTERM` after Uvicorn re-delivers SIGTERM. The relocated bootstrap instead exits with `0` and publishes a valid terminal `service-returned` record by the same stage boundary. If terminal publication fails, the relocated path reports explicit failure or unresolved state instead of claiming successful terminal publication. Neither process disposition nor terminal journal publication alone establishes run settlement
+
 #### Scenario: HTTP protocol and child diagnostics remain separate
 - **WHEN** the test client connects and collects executable evidence
 - **THEN** MCP traffic uses only the HTTP listener; the SDK receives neither child process handles nor release authority. The harness collects child stdout and stderr separately, and the bootstrap borrows inherited stderr without re-adopting or closing it.

@@ -59,7 +59,13 @@ def test_loss_collector_failure_authority_and_independent_cleanup(
     monkeypatch.setattr(support, "threading", SimpleNamespace(Thread=factory))
     monkeypatch.setattr(support, "OwnedProcess", SimpleNamespace(launch=launch))
     scope = support.loss_collection(
-        {"argv": [], "neutral": tmp_path, "env": {}}, Mock()
+        {
+            "argv": [],
+            "neutral": tmp_path,
+            "env": {},
+            "outer_deadline_monotonic": time.monotonic() + 90,
+        },
+        Mock(),
     )
     caught = None
     try:
@@ -118,7 +124,12 @@ def test_exercise_loss_protects_owner_at_collector_setup(
     factory = (
         Mock(side_effect=primary) if setup == "construct" else Mock(return_value=thread)
     )
-    case = {"argv": [], "neutral": tmp_path, "env": {}}
+    case = {
+        "argv": [],
+        "neutral": tmp_path,
+        "env": {},
+        "outer_deadline_monotonic": time.monotonic() + 90,
+    }
     monkeypatch.setattr(support, "prepare_case", lambda *_: case)
     monkeypatch.setattr(support, "threading", SimpleNamespace(Thread=factory))
     monkeypatch.setattr(
@@ -161,7 +172,13 @@ def test_loss_collector_incomplete_cleanup_retains_original_objects(
         support, "OwnedProcess", SimpleNamespace(launch=lambda *_, **__: owner)
     )
     scope = support.loss_collection(
-        {"argv": [], "neutral": tmp_path, "env": {}}, Mock()
+        {
+            "argv": [],
+            "neutral": tmp_path,
+            "env": {},
+            "outer_deadline_monotonic": time.monotonic() + 90,
+        },
+        Mock(),
     )
     with pytest.raises(
         AssertionError if boundary == "normal" else type(primary)
@@ -231,6 +248,7 @@ def test_loss_collector_start_failure_settles_real_owner(
     monkeypatch.setattr(support, "threading", SimpleNamespace(Thread=Collector))
     monkeypatch.setattr(support, "OwnedProcess", SimpleNamespace(launch=launch))
     case = {
+        "outer_deadline_monotonic": time.monotonic() + 90,
         "argv": [sys.executable, "-P", "-c", "import time; time.sleep(60)"],
         "neutral": tmp_path,
         "env": build.clean_environment(),
@@ -321,9 +339,9 @@ def _recorded_cleanup_case(tmp_path):
     records.mkdir()
     case = {
         "tmp": tmp_path,
+        "outer_deadline_monotonic": time.monotonic() + 5,
         "request": {
             "journal_path": str(tmp_path / "journal.json"),
-            "transport_deadline_monotonic": time.monotonic() + 5,
             "lifecycle_binding": {"instance_token": "bound"},
         },
     }
@@ -874,6 +892,8 @@ def test_relocated_exact_wheel_acceptance(relocated_worker, tmp_path, case):
         assert result["evidence_readback"]
         assert result["provenance_final"] and result["eof_delivered"]
         assert [call["return_code"] for call in result["calls"]] == [0, 0]
+        port = record["instantiated_configuration"]["port"]
+        assert type(port) is int and 1 <= port <= 65535
         assert result["service_argv"][-5:] == [
             "--lifecycle",
             result["lifecycle_input"],
@@ -1785,7 +1805,7 @@ def test_reconcile_mismatch_reports_counts_ids_and_raw_records(
     monkeypatch.setattr(observer, "incarnation", lambda record: "absent")
     case = {
         "tmp": tmp_path,
-        "request": {"transport_deadline_monotonic": time.monotonic() + 10},
+        "outer_deadline_monotonic": time.monotonic() + 10,
     }
     with pytest.raises(
         AssertionError, match="stub resource not reconciled: "

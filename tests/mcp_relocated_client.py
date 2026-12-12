@@ -2,12 +2,14 @@
 
 import argparse
 import importlib.util
+import json
 import math
 import os
 import signal
 import stat
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 REQUEST_FIELDS = {
@@ -159,7 +161,7 @@ def validate_request(p, path, support_root):
     p.require(
         type(deadline) in {int, float}
         and math.isfinite(deadline)
-        and 0 < deadline - time.monotonic() <= 65,
+        and 0 < deadline - time.monotonic() <= 80,
         "invalid transport deadline",
     )
     calls = request["calls"]
@@ -181,7 +183,7 @@ def validate_request(p, path, support_root):
     p.require(
         binding["scratch_root"] == str(scratch)
         and binding["journal_path"] == request["journal_path"]
-        and deadline == binding["service_deadline_monotonic"] + 5
+        and deadline == binding["service_deadline_monotonic"] + 15
         and binding["settlement_allowance_seconds"] == 5,
         "unbound lifecycle envelope",
     )
@@ -242,6 +244,8 @@ def main():
     }
     env["PYTHONNOUSERSITE"] = "1"
     env["PATH"] = request["docker_wrapper_directory"] + os.pathsep + env.get("PATH", "")
+    port = tomllib.loads(p.read(Path(request["config_path"])).decode())["port"]
+    p.require(type(port) is int and 1 <= port <= 65535, "invalid configured port")
     argv = [
         sys.executable,
         "-P",
@@ -297,15 +301,22 @@ def main():
                 }
             ),
         )
-        async with transport.stdio_transport(
+        async with transport.http_transport(
             argv,
+            port=port,
+            control_eof=True,
+            after_acquire=lambda: checkpoint("after-acquire"),
             cwd=request["neutral_service_cwd"],
             env=env,
-            timeout_seconds=request["transport_deadline_monotonic"] - time.monotonic(),
+            timeout_seconds=75,
+            pre_stop_deadline=request["lifecycle_binding"][
+                "service_deadline_monotonic"
+            ],
+            grace_seconds=transport.HTTP_STOP_GRACE_SECONDS,
+            stop_policy=transport.HTTP_CONTROL_STOP_POLICY,
             parser=parser,
             observation=observed,
         ) as streams:
-            await checkpoint("after-acquire")
             async with ClientSession(*streams) as session:
                 await session.initialize()
                 await checkpoint("after-journal")
@@ -369,6 +380,21 @@ def main():
             and settled.complete
             and not settled.failures,
             "pre-fault service baseline incomplete",
+        )
+        terminal = p.read(Path(request["journal_path"])).splitlines()
+        p.require(len(terminal) == 2, "relocated service journal did not settle")
+        started, returned = (
+            json.loads(record, object_pairs_hook=p.unique) for record in terminal
+        )
+        p.require(
+            started["status"] == "started-before-dispatch"
+            and returned == started | {"status": "service-returned"}
+            and observed.owner.returncode == 0
+            and observed.stop_requested_monotonic is not None
+            and time.monotonic()
+            < observed.stop_requested_monotonic
+            + transport.HTTP_CONTROL_STOP_POLICY.stages[0].seconds,
+            "relocated service did not settle in its first stop stage",
         )
         await checkpoint("before-evidence")
         if fault == "stderr-read-failure":
@@ -493,7 +519,6 @@ def main():
         "docker_wrapper_directory": request["docker_wrapper_directory"],
         "calls": calls,
     }
-    import json
 
     data = json.dumps(result, separators=(",", ":"), ensure_ascii=True).encode() + b"\n"
     p.require(

@@ -24,7 +24,7 @@ from footman.process import OwnedProcess, ProcessStream, StreamOutcome
 from host_tests.provenance import verified_session
 from tests import host_acceptance_assertions as assertions
 from tests import mcp_provenance as p
-from tests.mcp_transport import TransportObservation
+from tests.mcp_transport import TransportObservation, loopback_port
 
 PAYLOAD = "staged host payload\n"
 BINARY = b"binary\x00\xff\n"
@@ -62,7 +62,9 @@ class Commands:
         self.owners: list[Any] = []
 
     def run(self, argv: list[str], cwd: Path) -> dict[str, Any]:
-        remaining = min(60, self.deadline - time.monotonic())
+        started = time.monotonic()
+        deadline = min(started + 60, self.deadline)
+        remaining = deadline - started
         p.require(remaining > 0, "original host fixture deadline exhausted")
         index = len(self.records)
         record: dict[str, Any] = {"argv": argv, "cwd": str(cwd), "status": None}
@@ -95,7 +97,7 @@ class Commands:
             reserve = min(2, remaining / 4)
             with OwnedProcess.launch(
                 argv,
-                deadline_seconds=remaining - reserve,
+                deadline_monotonic=deadline - reserve,
                 grace_seconds=reserve,
                 capture_limit=0,
                 popen_kwargs={"cwd": str(cwd), "env": environment},
@@ -109,9 +111,9 @@ class Commands:
                     raise errors[0]
                 if result.lifecycle.failures:
                     raise result.lifecycle.failures[0].error
+                p.require(not result.timed_out, "host helper deadline expired")
                 p.require(
-                    not result.timed_out
-                    and all(ends.get(s) is StreamOutcome.EOF for s in ProcessStream),
+                    all(ends.get(s) is StreamOutcome.EOF for s in ProcessStream),
                     "host helper output incomplete",
                 )
             p.require(
@@ -257,6 +259,7 @@ class HostFlow:
         config = case / "config.toml"
         settings = {
             "version": 1,
+            "port": loopback_port(),
             "repository": str(repository),
             "container_start_argv": [
                 "docker",
@@ -317,7 +320,7 @@ class HostFlow:
 
         async def call() -> Any:
             async with verified_session(
-                context, scenario["config"], observation
+                context, scenario["config"], observation, dispatch=True
             ) as session:
                 tools = (await session.list_tools()).tools
                 assertions.require(

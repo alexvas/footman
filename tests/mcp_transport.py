@@ -1,22 +1,28 @@
 """Project-owned test transport; the SDK receives messages, never child control."""
 
 import math
-import queue
+import signal
+import socket
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from functools import partial
 
 import anyio
-from mcp import types
-from mcp.shared.message import SessionMessage
+from mcp.client.streamable_http import streamable_http_client
 
-from footman.filesystem.cleanup import CleanupFailures
-from footman.process import OwnedProcess, ProcessStream, StreamOutcome
+from footman.filesystem.cleanup import CleanupFailures, attach_secondary
+from footman.filesystem.streams import OwnedStream
+from footman.process import (
+    OwnedProcess,
+    ProcessStream,
+    StopPolicy,
+    StopStage,
+    StreamOutcome,
+)
 
 SUPPORT_FILES = ("tests/__init__.py", "tests/mcp_transport.py")
-MAX_FRAME = 1048576
 
 
 @dataclass
@@ -24,31 +30,208 @@ class TransportObservation:
     owner: object = None
     result: object = None
     eof_delivered: bool = False
-    eof_error: BaseException | None = None
-    failure: BaseException | None = None
-    write_observations: list = field(default_factory=list)
+    stop_requested_monotonic: float | None = None
+    parser_error: Exception | None = None
+    stdout_tail: bytearray = field(default_factory=bytearray)
     stderr_tail: bytearray = field(default_factory=bytearray)
     terminals: dict = field(default_factory=dict)
 
 
-def write_frame(owner, data, remaining, *, handoff=None):
-    """Capture progress on this very worker before any subsequent operation."""
-    previous = owner.stdin_write_observation()
-    error = None
+def loopback_port():
+    with OwnedStream(socket.socket(), label="HTTP test endpoint") as listener:
+        listener.stream.bind(("127.0.0.1", 0))
+        return listener.stream.getsockname()[1]
+
+
+HTTP_STOP_GRACE_SECONDS = 15
+HTTP_STOP_POLICY = StopPolicy(
+    (StopStage(13, wait_child=True, local_stop_before=True),),
+    2,
+    drain=True,
+)
+HTTP_CONTROL_STOP_POLICY = StopPolicy(
+    (StopStage(13, wait_child=True),),
+    2,
+    drain=True,
+)
+
+
+@asynccontextmanager
+async def http_transport(
+    argv,
+    *,
+    port,
+    cwd,
+    env,
+    timeout_seconds,
+    grace_seconds,
+    stop_policy,
+    pre_stop_deadline=None,
+    parser=None,
+    observation=None,
+    control_eof=False,
+    after_acquire=None,
+    after_disconnect=None,
+):
+    if (
+        type(timeout_seconds) not in {int, float}
+        or not math.isfinite(timeout_seconds)
+        or type(grace_seconds) not in {int, float}
+        or not math.isfinite(grace_seconds)
+        or not 0 < grace_seconds < timeout_seconds
+    ):
+        raise ValueError("transport timeout must exceed finite positive stop grace")
+    observed = observation if observation is not None else TransportObservation()
+    if pre_stop_deadline is None:
+        pre_stop_deadline = time.monotonic() + (timeout_seconds - grace_seconds)
+    ready = threading.Event()
+    ready_marker = f"Uvicorn running on http://127.0.0.1:{port} (".encode()
+    orderly = threading.Event()
+    stop_attempted = False
+    stop_error = None
+    startup_exited = False
+
+    def parse(callback, value):
+        # Keep draining, but never finalize an already-failed parser.
+        if observed.parser_error is None:
+            try:
+                callback(value)
+            except Exception as error:  # noqa: BLE001 - deliver the original error after collection
+                observed.parser_error = error
+
+    def chunk(stream, data):
+        tail = (
+            observed.stderr_tail
+            if stream is ProcessStream.STDERR
+            else observed.stdout_tail
+        )
+        tail.extend(data)
+        del tail[:-65536]
+        if stream is ProcessStream.STDERR:
+            if parser is not None:
+                parse(parser.feed, data)
+            if ready_marker in tail:
+                ready.set()
+            if b"Application shutdown complete." in tail:
+                orderly.set()
+
+    def terminal(stream, outcome):
+        observed.terminals[stream] = outcome
+        if stream is ProcessStream.STDERR and parser is not None:
+            parse(parser.end, outcome)
+
+    def collect():
+        observed.result = owner.stream(chunk, on_stream_end=terminal)
+
+    async def collector():
+        await anyio.to_thread.run_sync(collect)
+
+    def cleanup(primary):
+        failures = CleanupFailures(primary)
+
+        def close_control():
+            owner.close_stdin(timeout_seconds=stop_policy.stages[0].seconds)
+            observed.eof_delivered = True
+
+        def observe_stop():
+            observed.stop_requested_monotonic = time.monotonic()
+
+        failures.run(observe_stop, ordinary=(OSError,))
+        if control_eof:
+            failures.run(close_control, ordinary=(OSError,))
+        failures.run(owner.shutdown, ordinary=(OSError,))
+        selected = failures.complete()
+        if selected is not None:
+            raise selected
+
+    async def stop(primary):
+        nonlocal stop_attempted, stop_error
+        if not stop_attempted:
+            with anyio.CancelScope(shield=True):
+                stop_attempted = True
+                try:
+                    await anyio.to_thread.run_sync(cleanup, primary)
+                except OSError as error:
+                    # A terminal parser callback can still fail during drain.
+                    stop_error = error
+
+    owner = OwnedProcess.launch(
+        list(argv),
+        deadline_monotonic=pre_stop_deadline,
+        grace_seconds=grace_seconds,
+        stop_policy=stop_policy,
+        stdin_mode="pipe" if control_eof else "closed",
+        capture_limit=65536,
+        popen_kwargs={"cwd": str(cwd), "env": dict(env)},
+    )
     try:
-        count = owner.write_stdin(data, timeout_seconds=remaining)
-        if count != len(data):
-            raise OSError("managed stdin did not accept the entire frame")
-    except BaseException as caught:  # noqa: BLE001 - capture write progress before handing off interruption
-        error = caught
-    observation = owner.stdin_write_observation()
-    if error is not None and observation is previous:
-        # State/argument rejection did not attempt a new write. A reused live
-        # worker's preceding record is not progress for the rejected frame.
-        observation = None
-    if handoff is not None:
-        handoff(observation)
-    return observation, error
+        observed.owner = owner
+        async with anyio.create_task_group() as group:
+            try:
+                group.start_soon(collector)
+                with anyio.fail_after(max(0, pre_stop_deadline - time.monotonic())):
+                    if after_acquire is not None:
+                        await after_acquire()
+                    while not ready.is_set() and observed.parser_error is None:
+                        if owner.returncode is not None:
+                            startup_exited = True
+                            break
+                        await anyio.sleep(0.025)
+                    if not startup_exited and observed.parser_error is None:
+                        async with streamable_http_client(
+                            f"http://127.0.0.1:{port}/mcp"
+                        ) as (reader, writer, _):
+                            if observed.parser_error is None:
+                                yield reader, writer
+                        if after_disconnect is not None:
+                            await after_disconnect()
+            finally:
+                # Stop before the group waits for the collector; the outer
+                # guard covers failures before the group has been entered.
+                await stop(sys.exception())
+    finally:
+        primary = sys.exception()
+        await stop(primary)
+        if primary is not None:
+            attach_secondary(
+                primary,
+                [
+                    error
+                    for error in (observed.parser_error, stop_error)
+                    if error is not None
+                ],
+            )
+    if observed.parser_error is not None:
+        if stop_error is not None:
+            attach_secondary(observed.parser_error, [stop_error])
+        raise observed.parser_error
+    if startup_exited:
+        error = RuntimeError(
+            f"HTTP service exited during startup: {observed.stderr_tail!r}"
+        )
+        if stop_error is not None:
+            attach_secondary(error, [stop_error])
+        raise error
+    if stop_error is not None:
+        raise stop_error
+    status = owner.cleanup_status
+    if not status.complete or status.failures:
+        raise RuntimeError(f"HTTP transport cleanup incomplete or failed: {status}")
+    if any(observed.terminals.get(s) is not StreamOutcome.EOF for s in ProcessStream):
+        raise RuntimeError(
+            f"HTTP service streams did not reach EOF: {observed.terminals!r}"
+        )
+    result = observed.result
+    if (
+        result is None
+        or result.timed_out
+        or result.returncode not in (0, -signal.SIGTERM)
+        or (
+            not orderly.is_set()
+            and b"Application shutdown complete." not in result.stderr
+        )
+    ):
+        raise RuntimeError(f"HTTP service failed: {result!r}; {observed.stderr_tail!r}")
 
 
 def _close_memory(streams, *, primary=None, release_error=None):
@@ -64,232 +247,3 @@ def _close_memory(streams, *, primary=None, release_error=None):
     selected = failures.complete()
     if selected is not None:
         raise selected
-
-
-@asynccontextmanager
-async def stdio_transport(
-    argv,
-    *,
-    cwd,
-    env,
-    timeout_seconds,
-    parser=None,
-    observation=None,
-    launch=OwnedProcess.launch,
-):
-    if type(timeout_seconds) not in {int, float}:
-        raise TypeError("transport timeout must be numeric and not boolean")
-    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-        raise ValueError("transport timeout must be finite and positive")
-    observed = observation if observation is not None else TransportObservation()
-    end = time.monotonic() + timeout_seconds
-    reserve = min(2.0, timeout_seconds / 4)
-    frames = queue.Queue(maxsize=32)
-    collected = threading.Event()
-    discard = threading.Event()
-    done = anyio.Event()
-    writer_done = anyio.Event()
-    memory = []
-    try:
-        incoming_send, incoming = anyio.create_memory_object_stream(8)
-        memory.extend((incoming_send, incoming))
-        outgoing, outgoing_receive = anyio.create_memory_object_stream(8)
-        memory.extend((outgoing, outgoing_receive))
-        owner = launch(
-            list(argv),
-            stdin_mode="pipe",
-            deadline_seconds=timeout_seconds - reserve,
-            grace_seconds=reserve,
-            capture_limit=0,
-            popen_kwargs={"cwd": str(cwd), "env": dict(env)},
-        )
-    except BaseException as error:
-        _close_memory(memory, primary=error)
-        raise
-    observed.owner = owner
-
-    def remaining():
-        value = end - time.monotonic()
-        if value <= 0:
-            raise TimeoutError("original transport envelope exhausted")
-        return value
-
-    def chunk(stream, data):
-        if stream is ProcessStream.STDERR:
-            observed.stderr_tail.extend(data)
-            del observed.stderr_tail[:-65536]
-            if parser is not None:
-                try:
-                    parser.feed(data)
-                except BaseException as error:
-                    observed.failure = observed.failure or error
-                    if not isinstance(error, Exception):
-                        raise
-            return
-        while not discard.is_set():
-            try:
-                frames.put(data, timeout=min(0.05, remaining()))
-                return
-            except queue.Full:
-                continue
-            except BaseException as error:  # noqa: BLE001 - publish queue failure and stop collecting frames
-                observed.failure = observed.failure or error
-                discard.set()
-                return
-
-    def terminal(stream, outcome):
-        observed.terminals[stream] = outcome
-        if stream is ProcessStream.STDERR and parser is not None:
-            try:
-                parser.end(outcome)
-            except BaseException as error:
-                observed.failure = observed.failure or error
-                if not isinstance(error, Exception):
-                    raise
-
-    def collect():
-        try:
-            observed.result = owner.stream(chunk, on_stream_end=terminal)
-        except BaseException as error:  # noqa: BLE001 - report collector thread failure and signal settlement
-            observed.failure = observed.failure or error
-        finally:
-            collected.set()
-
-    async def collector():
-        try:
-            await anyio.to_thread.run_sync(collect)
-        finally:
-            done.set()
-
-    def next_chunk():
-        try:
-            return frames.get(timeout=0.05)
-        except queue.Empty:
-            return None
-
-    async def reader():
-        pending = bytearray()
-        try:
-            async with incoming_send:
-                while not collected.is_set() or not frames.empty():
-                    data = await anyio.to_thread.run_sync(next_chunk)
-                    if data is None:
-                        continue
-                    pending.extend(data)
-                    while b"\n" in pending:
-                        line, _, rest = pending.partition(b"\n")
-                        pending[:] = rest
-                        if len(line) > MAX_FRAME:
-                            raise ValueError("protocol frame exceeds limit")
-                        try:
-                            message = SessionMessage(
-                                types.JSONRPCMessage.model_validate_json(line)
-                            )
-                        except Exception as error:  # noqa: BLE001 - deliver arbitrary frame validation failure to peer
-                            observed.failure = observed.failure or error
-                            message = error
-                        await incoming_send.send(message)
-                    if len(pending) > MAX_FRAME:
-                        raise ValueError("unterminated protocol frame exceeds limit")
-                if pending:
-                    await incoming_send.send(
-                        ValueError("partial protocol frame at EOF")
-                    )
-        except anyio.BrokenResourceError, anyio.ClosedResourceError:
-            discard.set()
-        except Exception as error:  # noqa: BLE001 - retain reader failure and stop accepting frames
-            observed.failure = observed.failure or error
-            discard.set()
-
-    async def writer():
-        try:
-            async with outgoing_receive:
-                async for message in outgoing_receive:
-                    data = (
-                        message.message.model_dump_json(
-                            by_alias=True, exclude_none=True
-                        )
-                        + "\n"
-                    ).encode("utf-8")
-                    if len(data) > MAX_FRAME:
-                        raise ValueError("outbound protocol frame exceeds limit")
-                    snapshot, error = await anyio.to_thread.run_sync(
-                        partial(
-                            write_frame,
-                            owner,
-                            data,
-                            remaining(),
-                            handoff=observed.write_observations.append,
-                        )
-                    )
-                    if error is not None:
-                        raise error
-        except BaseException as error:
-            observed.failure = observed.failure or error
-            if not isinstance(error, Exception):
-                raise
-        finally:
-            writer_done.set()
-
-    primary = None
-    try:
-        async with anyio.create_task_group() as group:
-            group.start_soon(collector)
-            group.start_soon(reader)
-            group.start_soon(writer)
-            try:
-                yield incoming, outgoing
-            finally:
-                with anyio.CancelScope(shield=True):
-                    await outgoing.aclose()
-                    # Drain already queued frames before requesting EOF. This is
-                    # the original envelope, not a new SDK teardown allowance.
-                    with anyio.move_on_after(max(0, end - time.monotonic())):
-                        await writer_done.wait()
-                    try:
-                        await anyio.to_thread.run_sync(
-                            partial(owner.close_stdin, timeout_seconds=remaining())
-                        )
-                        observed.eof_delivered = True
-                    except BaseException as error:
-                        observed.eof_error = error
-                        observed.failure = observed.failure or error
-                        if not isinstance(error, Exception):
-                            raise
-                    discard.set()
-                    with anyio.move_on_after(max(0, end - time.monotonic())):
-                        await done.wait()
-                    if not done.is_set():
-                        observed.failure = observed.failure or TimeoutError(
-                            "service did not settle within original envelope"
-                        )
-                    group.cancel_scope.cancel()
-    except BaseException as error:
-        primary = error
-        raise
-    finally:
-        with anyio.CancelScope(shield=True):
-            release_error = None
-            try:
-                status = await anyio.to_thread.run_sync(owner.shutdown)
-                if not status.complete or status.failures:
-                    observed.failure = observed.failure or RuntimeError(
-                        f"transport cleanup incomplete or failed: {status}"
-                    )
-            except BaseException as error:  # noqa: BLE001 - close memory streams before propagating shutdown failure
-                release_error = error
-            _close_memory(memory, primary=primary, release_error=release_error)
-    if observed.failure is not None:
-        raise observed.failure
-    result = observed.result
-    if (
-        result is None
-        or result.timed_out
-        or result.returncode != 0
-        or any(
-            observed.terminals.get(s) is not StreamOutcome.EOF for s in ProcessStream
-        )
-    ):
-        raise RuntimeError(
-            f"service process/stream verification failed: {result}; stderr={bytes(observed.stderr_tail)!r}"
-        )

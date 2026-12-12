@@ -7,7 +7,7 @@ once before entering the service adapter. Restart to apply TOML edits; changing
 or deleting the file does not change an already constructed application's
 configuration or its effective identity.
 
-Valid configuration starts the stdio MCP service; see [client setup](mcp.md).
+Valid configuration starts the host-loopback Streamable HTTP MCP service; see [client setup](mcp.md).
 Statically invalid startup configuration is refused with a nonzero status and a
 stderr diagnostic, without protocol stdout, output/snapshot reservation or
 container/command launch. Later reservation, filesystem, container-validation or
@@ -19,6 +19,8 @@ There is no direct dispatch CLI or configuration-validation subcommand.
 Unknown and missing fields are errors. Required fields:
 
 - `version`: integer `1` (not a boolean).
+- `port`: required integer from 1 to 65535 for the IPv4 loopback listener.
+  There is no default or CLI override; edits take effect after restart.
 - `repository`: existing directory. Git index validation belongs to capture.
 - `snapshot_directory`: host storage root.
 - `output_dir`: host path template. Only `{utc_datetime}` and `{phase}` are
@@ -70,7 +72,7 @@ use, without assuming it makes collisions impossible.
 ## Request authority and lifetime
 
 The internal request boundary accepts `{}` or an object containing only `phase`.
-A phase must match nonempty ASCII `[A-Za-z0-9_-]+`; there are no enumerated
+A phase must match ASCII `[A-Za-z0-9_-]{3,20}`; there are no enumerated
 values. A phase is required if the output template uses `{phase}`. Otherwise it
 may be absent; a supplied phase is retained even if the template does not use
 it. Invalid requests never enter the downstream dispatch callback. A phase

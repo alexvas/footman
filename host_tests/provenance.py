@@ -6,8 +6,10 @@ child release authority from the SDK; the declared transport keeps one owner.
 
 import hashlib
 import os
+import signal
 import sys
 import time
+import tomllib
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -52,7 +54,11 @@ def _support(context: Mapping[str, Any]) -> None:
 
 @asynccontextmanager
 async def verified_session(
-    context: Mapping[str, Any], config: Path, observation: Any
+    context: Mapping[str, Any],
+    config: Path,
+    observation: Any,
+    *,
+    dispatch: bool = False,
 ) -> AsyncIterator[ClientSession]:
     """Retain evidence after final EOF, independently of protocol/process status.
 
@@ -82,6 +88,10 @@ async def verified_session(
     # The child bootstrap independently repeats full-package checks pre-dispatch.
     provenance.verify(manifest)
     parser = provenance.AttestationParser(entries)
+    port = tomllib.loads(provenance.read(config).decode())["port"]
+    provenance.require(
+        type(port) is int and 1 <= port <= 65535, "invalid configured port"
+    )
     argv = [
         context["venv_python"],
         "-P",
@@ -94,8 +104,23 @@ async def verified_session(
         "--config",
         str(config),
     ]
-    remaining = context["service_deadline_monotonic"] - time.monotonic()
-    provenance.require(remaining > 0, "original host service deadline exhausted")
+    now = time.monotonic()
+    host_deadline = context["service_deadline_monotonic"]
+    grace = transport.HTTP_STOP_GRACE_SECONDS
+    if dispatch:
+        deadline = host_deadline
+        timeout_seconds = deadline - now
+        provenance.require(
+            timeout_seconds > grace,
+            "original host service deadline insufficient for dispatch and shutdown",
+        )
+    else:
+        timeout_seconds = 35
+        deadline = now + timeout_seconds
+        provenance.require(
+            deadline <= host_deadline,
+            "original host service deadline exhausted or insufficient for 35-second probe",
+        )
     environment = {
         key: value
         for key, value in os.environ.items()
@@ -112,11 +137,15 @@ async def verified_session(
         "unsafe provenance evidence path",
     )
     try:
-        async with transport.stdio_transport(
+        async with transport.http_transport(
             argv,
+            port=port,
             cwd=context["neutral_cwd"],
             env=environment,
-            timeout_seconds=remaining,
+            timeout_seconds=timeout_seconds,
+            pre_stop_deadline=deadline - grace,
+            grace_seconds=grace,
+            stop_policy=transport.HTTP_STOP_POLICY,
             parser=parser,
             observation=observation,
         ) as streams:
@@ -133,13 +162,14 @@ async def verified_session(
             ),
             ordinary=(Exception,),
         )
+        confirmed = parser.confirmed and observation.parser_error is None
         failures.run(
             lambda: provenance.require(
-                parser.confirmed, "host attestation incomplete: " + str(parser.failure)
+                confirmed, "host attestation incomplete: " + str(parser.failure)
             ),
             ordinary=(Exception,),
         )
-        if parser.confirmed:
+        if confirmed:
             failures.run(
                 lambda: provenance.retain_evidence(evidence, manifest, parser, argv),
                 ordinary=(Exception,),
@@ -156,7 +186,7 @@ async def verified_session(
             )
             provenance.require(
                 result is not None
-                and result.returncode == 0
+                and result.returncode == -signal.SIGTERM
                 and not result.timed_out
                 and all(
                     observation.terminals.get(s) is StreamOutcome.EOF

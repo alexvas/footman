@@ -156,7 +156,9 @@ def clean_environment(extra=None):
     return env
 
 
-def command(argv, *, cwd, env, timeout_seconds, cleanup_reserve_seconds=None):
+def command(
+    argv, *, cwd, env, timeout_seconds, cleanup_reserve_seconds=None, end_monotonic=None
+):
     if type(timeout_seconds) not in {int, float}:
         raise TypeError("helper timeout must be numeric and not boolean")
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -190,7 +192,8 @@ def command(argv, *, cwd, env, timeout_seconds, cleanup_reserve_seconds=None):
     )
     with OwnedProcess.launch(
         list(map(str, argv)),
-        deadline_seconds=timeout_seconds - reserve,
+        deadline_monotonic=(None if end_monotonic is None else end_monotonic - reserve),
+        deadline_seconds=(timeout_seconds - reserve if end_monotonic is None else None),
         grace_seconds=reserve,
         capture_limit=0,
         popen_kwargs={"cwd": str(cwd), "env": env},
@@ -219,7 +222,12 @@ def command(argv, *, cwd, env, timeout_seconds, cleanup_reserve_seconds=None):
         and not result.timed_out
         and all(terminals.get(s) is StreamOutcome.EOF for s in ProcessStream)
     ):
-        error = BuildFailure("build/install helper lifecycle failure", observation)
+        message = (
+            "managed helper deadline expired"
+            if result.timed_out
+            else "build/install helper lifecycle failure"
+        )
+        error = BuildFailure(message, observation)
         error.owner = owner
         if result.lifecycle.failures:
             raise error from result.lifecycle.failures[0].error

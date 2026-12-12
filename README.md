@@ -1,7 +1,7 @@
 # Privileged test dispatcher
 
 Standalone Python project for executing an operator-configured command against a
-staged Git snapshot through stdio MCP.
+staged Git snapshot through Streamable HTTP MCP.
 
 **Under development.** Not all described capabilities are implemented.
 Implementation progress is tracked in the [change tasks](openspec/changes/add-privileged-test-dispatcher/tasks.md);
@@ -41,8 +41,8 @@ The server entry point is:
 footman --config /absolute/path/config.toml
 ```
 
-`footman` is the process entry point used by an MCP client to start the stdio
-service, not an interface for directly executing tests. There are no `run` or
+The operator starts `footman` as a host-loopback HTTP service. It is not an
+interface for directly executing tests. There are no `run` or
 `mcp` subcommands. The dispatch interface is the MCP
 `run_privileged_command` tool, not a direct command-execution CLI. See
 [MCP client setup](docs/mcp.md) for arguments, retained paths, restart semantics
@@ -54,7 +54,7 @@ and publication-error handling.
 - `src/footman/`: package and operator entry point.
 - `src/footman/filesystem/`, `src/footman/process.py`: descriptor, stream and subprocess helpers ported from Jigbox.
 - `scripts/`: green gate and read-only source/type check entry points.
-- `tests/`: Docker-free dispatcher, real MCP stdio, foundation/lifecycle, check-tooling and verification-policy suites. Disposable Git repositories and controlled Docker CLI peers isolate execution; installed-wheel client/service fixtures check package attribution. See [docs/testing.md](docs/testing.md).
+- `tests/`: Docker-free dispatcher, real MCP Streamable HTTP, foundation/lifecycle, check-tooling and verification-policy suites. Disposable Git repositories and controlled Docker CLI peers isolate execution; installed-wheel client/service fixtures check package attribution. See [docs/testing.md](docs/testing.md).
 - `tests/test_configuration.py`: configuration, request-boundary and startup-lifetime suite.
 - `docs/configuration.md`: operator configuration schema and authority.
 - `examples/footman.toml`: annotated operator configuration example.

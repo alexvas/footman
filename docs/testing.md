@@ -93,7 +93,7 @@ a host-wide CPU count alone is insufficient for capacity planning.
 | 7 | Phase 3 output reservation | 1 |
 | 8 | Phase 2 configuration | 8 |
 | 9 | Standalone scaffold regression registered under Phase 2 | 1 |
-| 10 | Phase 9 MCP transport and server (both registered modules) | 8 |
+| 10 | Phase 9 MCP transport, server and HTTP executable controls | 8 |
 | 11 | Phase 10 integrated acceptance and portability | 8 |
 | 12 | Phase 11 Docker-free host-runner contracts (`tests/test_host_acceptance_contracts.py`) | 8 |
 | 13 | Standalone Linux proc-observer regression (`tests/test_proc_observer.py`) | 8 |
@@ -550,6 +550,11 @@ build/help and exact-wheel installation checks.
 
 ## Phase 9 MCP transport and server suite
 
+The combined suite includes the executable HTTP startup and request boundary
+controls. The startup slice checks the required port, real SDK discovery with stdin held
+open, and failure on an independently occupied IPv4 loopback port. Request
+controls use disposable Git repositories and the existing Docker CLI fixture.
+
 Use the Phase 1 prerequisites plus GNU `cp` (private installation clones) and
 the pinned MCP SDK/`anyio` from `uv sync --extra dev --locked`; no Docker access
 and no Docker daemon are
@@ -557,12 +562,11 @@ required. Register and run this exact command for MCP transport/server RED and
 subsequent regression:
 
 ```sh
-.venv/bin/python -m pytest tests/test_mcp_transport.py tests/test_mcp_server.py -n 8 --dist worksteal --tb=short -q
+.venv/bin/python -m pytest tests/test_mcp_transport.py tests/test_mcp_server.py tests/test_mcp_http.py -n 8 --dist worksteal --tb=short -q
 ```
 
-`tests/test_mcp_transport.py` holds the project-owned test-client transport, the
-development-only protocol peer, the server bootstrap/provenance bootstrap
-contracts, the reserved-line attestation parser, the parent-owned provenance
+`tests/test_mcp_transport.py` holds contracts for the project-owned HTTP client
+harness, server bootstrap, reserved-line attestation parser, parent-owned provenance
 evidence branch, the lifecycle input/journal contract, both canonical wheel argv
 variants and the Phase-9-owned `tests/mcp_wheel_support.py` build/install
 fixture driven by the inert `tests/wheel_attribution_cases.py` records.
@@ -570,6 +574,10 @@ fixture driven by the inert `tests/wheel_attribution_cases.py` records.
 service: initialization and tool discovery in the development and isolated
 installed-wheel contexts, the structured result contract, the MCP publication
 error boundary, disconnect supervision and concurrent independent requests.
+The ordinary development probe bounds initialization and sets a 10-second SDK
+read timeout for each request, including discovery and tool calls. That timeout
+is checked separately from the launcher deadline and does not change the
+real-host dispatch budget.
 Missing `uv`, `python3.14`, package-index access or the built wheel contract is
 an explicit nonzero prerequisite failure in these tests, never a skip, xfail or
 filtered collection.
@@ -643,10 +651,10 @@ failure/contention/interruption/repeat/independent-cleanup cases.
 Hostile-locale real-child cases are separate from the inherited-locale cases.
 They set `LC_ALL=C`, `LANG=C`, `PYTHONIOENCODING=ascii`, `PYTHONUTF8=0` and
 `PYTHONCOERCECLOCALE=0` after environment cleaning, record those launch settings
-and assert the child's effective ASCII stdin/stdout encodings. A split-frame
-protocol peer echoes non-ASCII arguments; the real service initializes/discovers
-and returns a Unicode phase-validation response through its borrowed UTF-8
-facades, with no reservation and no stdout diagnostic contamination. Child
+and assert the child's effective ASCII stdin/stdout encodings. The real service
+initializes, advertises its tools and returns a Unicode phase-validation response
+over HTTP without reserving output. Generic owned-stdin coverage remains in
+`tests/test_process_stdin.py`; the bootstrap's control EOF does not carry MCP. Child
 stderr confirms the effective locale and retains the diagnostic namespace guard.
 
 The wheel context runs copied `tests/mcp_wheel_client.py` with the fresh venv's
@@ -665,8 +673,8 @@ The declared normal copied support closure is `tests/__init__.py`,
 `tests/mcp_lifecycle.py`. The independent Phase-9 fixture additionally copies
 `tests/mcp_wheel_client.py`; neither that client nor
 `tests/mcp_wheel_support.py` is a dependency of normal real-host support.
-`tests/mcp_protocol_child.py`, the Docker stub and assertion-driver modules are
-not transitive dependencies of that closure. Each copied file's identity is
+The Docker stub and assertion-driver modules are not transitive dependencies
+of that closure. Each copied file's identity is
 recorded and checked against its source. Dependencies are constrained by the
 candidate's `uv.lock`; provisioning commands, statuses and complete streams are
 kept separately from the exact build observation. Scripted attribution cases use
@@ -925,9 +933,12 @@ formatting boundary only: retained raw helper, command and startup bytes stay
 byte-exact in their own files and are never redacted, rewritten or blindly
 forwarded into service stderr.
 
-**Ordinary fixture and synthetic controls.** Ordinary `tests/mcp_protocol_child.py`
-fixture modes emit no reserved-prefix line and authorize no verified-set
-evidence. Reserved, duplicate or malformed parser inputs come from explicitly
+**Ordinary fixture and synthetic controls.** The ordinary-fixture control in
+`tests/test_mcp_http.py` launches `python -P -m footman --config <config>`
+without the provenance bootstrap. It completes real SDK discovery over HTTP,
+then verifies that collected stderr has no reserved-prefix line and that the
+missing attestation prevents verified-set evidence from being written.
+Reserved, duplicate or malformed parser inputs come from explicitly
 synthetic byte/stream controls in `tests/test_mcp_transport.py` marked as parser
 controls; they are never service attestations.
 
@@ -1167,8 +1178,7 @@ The exact common tests-package closure is `tests/__init__.py`,
 and `tests/mcp_lifecycle.py`, alongside the selected `host_tests/` profile.
 All are six-root source-identity inputs with byte-verified copy and completion
 rechecks; generated JSON/ini/expected-origin files are separate external outputs.
-Normal real-host support contains **no Docker stub**, relocated client/stub loader,
-or development-only `tests/mcp_protocol_child.py` dependency.
+Normal real-host support contains **no Docker stub** or relocated client/stub loader.
 
 Phase-10 portability separately copies `tests/mcp_relocated_client.py`,
 `tests/relocated_docker_child.py`, `tests/docker_cli_stub.py` and

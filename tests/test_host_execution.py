@@ -269,7 +269,8 @@ def test_host_flow_retains_service_observer_and_preserves_failure(
     owner = SimpleNamespace(cleanup_status=SimpleNamespace(complete=False, failures=()))
 
     @asynccontextmanager
-    async def verified(context, config, observation):
+    async def verified(context, config, observation, *, dispatch):
+        assert dispatch is True
         observation.owner = owner
         observation.stderr_tail.extend(b"service diagnostic")
         raise primary

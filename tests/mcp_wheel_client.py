@@ -3,6 +3,8 @@
 import importlib.util
 import os
 import sys
+import time
+import tomllib
 import traceback
 from pathlib import Path
 
@@ -41,7 +43,7 @@ def main():
             "cwd",
             "evidence",
             "report",
-            "wait_seconds",
+            "observe_lifetime",
             "lifecycle_binding",
         },
         "invalid wheel-client request",
@@ -93,14 +95,19 @@ def main():
     else:
         p.require(request["lifecycle_binding"] is None, "unexpected lifecycle binding")
     p.require(
-        Path(argv[-1]).is_absolute(), "service configuration path must be absolute"
+        len(argv) >= 3 and Path(argv[-1]).is_absolute(),
+        "service configuration path must be absolute",
     )
+    port = tomllib.loads(p.read(Path(argv[-1])).decode())["port"]
+    p.require(type(port) is int and 1 <= port <= 65535, "invalid configured port")
     expected += ["--", "--config", argv[-1]]
     p.require(argv == expected, "noncanonical service argv")
+    observe_lifetime = request["observe_lifetime"]
+    binding = request["lifecycle_binding"]
     p.require(
-        type(request["wait_seconds"]) in {int, float}
-        and 0 <= request["wait_seconds"] <= 5,
-        "invalid client wait budget",
+        type(observe_lifetime) is bool
+        and (not observe_lifetime or binding is not None),
+        "invalid client lifetime control",
     )
     # POST-IMPORT attribution: copied transport already imported the installed
     # foundation. This is not a guarantee that no earlier imports executed.
@@ -127,11 +134,25 @@ def main():
     state = {"exited_before_client_eof": False}
 
     async def run():
-        async with transport.stdio_transport(
+        service_deadline = (
+            binding["service_deadline_monotonic"] if observe_lifetime else None
+        )
+        async with transport.http_transport(
             request["argv"],
+            port=int(port),
+            control_eof=request["lifecycle_binding"] is not None,
             cwd=request["cwd"],
             env=env,
-            timeout_seconds=20,
+            timeout_seconds=52 if service_deadline is not None else 35,
+            pre_stop_deadline=(
+                service_deadline + 17 if service_deadline is not None else None
+            ),
+            grace_seconds=transport.HTTP_STOP_GRACE_SECONDS,
+            stop_policy=(
+                transport.HTTP_CONTROL_STOP_POLICY
+                if binding
+                else transport.HTTP_STOP_POLICY
+            ),
             parser=parser,
             observation=observation,
         ) as streams:
@@ -150,16 +171,30 @@ def main():
                             "properties": {
                                 "phase": {
                                     "type": "string",
-                                    "pattern": "^[A-Za-z0-9_-]+$",
+                                    "pattern": "^[A-Za-z0-9_-]{3,20}$",
                                 }
                             },
                             "additionalProperties": False,
                         },
                         "wheel tool schema mismatch",
                     )
-                if request["wait_seconds"]:
-                    await anyio.sleep(request["wait_seconds"])
-                state["exited_before_client_eof"] = observation.result is not None
+            if service_deadline is not None:
+                p.require(
+                    time.monotonic() < service_deadline,
+                    "discovery missed service deadline",
+                )
+                cutoff = service_deadline + 15
+                while (
+                    observation.owner.returncode is None and time.monotonic() < cutoff
+                ):
+                    await anyio.sleep(0.02)
+                p.require(
+                    service_deadline <= time.monotonic() <= cutoff
+                    and observation.owner.returncode == 0
+                    and not observation.eof_delivered,
+                    "service did not exit on its original lifetime without EOF",
+                )
+                state["exited_before_client_eof"] = True
 
     anyio.run(run)
     p.require(parser.confirmed, "wheel service attestation incomplete")

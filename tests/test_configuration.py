@@ -26,6 +26,7 @@ def settings(tmp_path):
     (tmp_path / "repository").mkdir()
     return {
         "version": 1,
+        "port": 8765,
         "repository": "repository",
         "container_start_argv": [
             "docker",
@@ -59,6 +60,35 @@ def validate(settings, tmp_path):
     return configuration_module().validate_configuration(
         settings, tmp_path / "operator.toml"
     )
+
+
+@pytest.mark.parametrize("port", [1, 65535])
+def test_toml_port_is_loaded(settings, tmp_path, port):
+    config = save(tmp_path / "operator.toml", {**settings, "port": port})
+    assert configuration_module().load_configuration(config).port == port
+
+
+def test_toml_unknown_field_is_rejected(settings, tmp_path):
+    config = save(tmp_path / "operator.toml", {**settings, "not_a_footman_field": True})
+    module = configuration_module()
+    with pytest.raises(module.ConfigurationError, match="not_a_footman_field"):
+        module.load_configuration(config)
+
+
+def test_toml_port_is_required(settings, tmp_path):
+    settings.pop("port", None)
+    config = save(tmp_path / "operator.toml", settings)
+    module = configuration_module()
+    with pytest.raises(module.ConfigurationError, match=r"\bport\b"):
+        module.load_configuration(config)
+
+
+@pytest.mark.parametrize("port", [0, 65536, True, 1.5, "8765"])
+def test_toml_port_rejects_invalid_values(settings, tmp_path, port):
+    config = save(tmp_path / "operator.toml", {**settings, "port": port})
+    module = configuration_module()
+    with pytest.raises(module.ConfigurationError, match=r"\bport\b.*integer"):
+        module.load_configuration(config)
 
 
 @pytest.mark.parametrize(
@@ -131,6 +161,7 @@ def test_invalid_configuration_table(settings, tmp_path, key, value):
 @pytest.mark.parametrize(
     "key",
     [
+        "port",
         "repository",
         "container_start_argv",
         "command_argv",
@@ -258,7 +289,7 @@ def test_invalid_requests_have_zero_downstream_calls(settings, tmp_path, input_v
     assert not (tmp_path / "results").exists()
 
 
-@pytest.mark.parametrize("phase", ["review_2", "ANY-value", "0", "Mixed_CASE"])
+@pytest.mark.parametrize("phase", ["review_2", "ANY-value", "000", "Mixed_CASE"])
 def test_phase_never_selects_argv(settings, tmp_path, phase):
     module = configuration_module()
     config = validate(settings, tmp_path)
@@ -318,7 +349,8 @@ def test_startup_loads_once_before_service(settings, tmp_path, monkeypatch):
     path = save(tmp_path / "operator.toml", settings)
     observed = []
 
-    def serve(app):
+    def serve(app, port):
+        assert port == 8765
         settings["command_argv"] = []
         save(path, settings)
         app.accept({"phase": "later"}, lambda config, phase: observed.append(config))

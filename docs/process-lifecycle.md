@@ -514,23 +514,19 @@ inherited, not acquired, so no `OwnedStream`, `OwnedDescriptor` or other
 foundation owner adopts them, and no wrapper, facade or adapter gains release
 authority over them. Server and bootstrap code borrows them:
 
-- the production stdio MCP server passes the SDK's `stdio_server` only both
-  stdin and stdout explicitly as borrowed async UTF-8 text facades over the
-  borrowed binary buffers; the SDK default path that constructs deliberately
-  unclosed `TextIOWrapper` objects over the inherited buffers is not used, no
-  fd-owning stream is created over them, and adapter-created tasks and memory
-  streams get scoped cleanup instead of garbage-collection-dependent release;
-- setup failure, interruption and repeated cleanup on those paths must not close
-  an inherited handle, create a second owner for one descriptor or retry an
-  ambiguous operation;
+- the production server carries MCP traffic only over HTTP; inherited stdin
+  and stdout are neither protocol channels nor service lifetime controls;
+- the lifecycle-enabled test bootstrap separately borrows inherited stdin for
+  control EOF. It does not acquire or close that handle, and its control channel
+  does not carry MCP traffic;
 - the test bootstrap in `tests/mcp_server_child.py` writes exactly one bounded
   provenance record with one full-length write and a flush through the borrowed
   inherited binary stderr before dispatching service code. That emission
   borrows the handle: it acquires no owner, never closes stderr, and gains no
   retry right when the write, flush or an interruption fails;
-- stdout carries only serialized JSON-RPC protocol messages. Logging, startup
-  refusal, exception diagnostics and ordinary messages go to stderr or retained
-  files, and the reserved test-bootstrap line namespace is documented in
+- logging, startup refusal, exception diagnostics and ordinary messages go to
+  stderr or retained files, not to the HTTP protocol stream; the reserved
+  test-bootstrap line namespace is documented in
   [testing.md](testing.md#test-bootstrap-stderr-provenance).
 
 Any new actual fd-owning resource on such a path still requires exactly one

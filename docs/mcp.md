@@ -8,34 +8,32 @@ is only:
 footman --config /absolute/operator/config.toml
 ```
 
-A stdio MCP client starts that process and owns its connection. A typical client
-configuration is:
+The operator starts and stops the service. Configure the client for MCP Streamable
+HTTP at `http://host.docker.internal:8765/mcp` from the deployed agent container
+when the operator TOML sets `port = 8765`.
+The service listens only on the host's IPv4 loopback address; deployment supplies
+access to it. There is no stdio fallback, application authentication, or `Host`
+or `Origin` validation. Do not publish or proxy the endpoint beyond the trusted
+deployment boundary.
 
-```json
-{"mcpServers":{"footman":{"command":"/absolute/venv/bin/footman","args":["--config","/absolute/operator/config.toml"]}}}
-```
-
-Use your client's stdio transport; `tests/mcp_transport.py` is repository test
-infrastructure, not a production client dependency. There are no `run` or `mcp`
-subcommands, general host-command tool or request-level configuration selector.
-Only JSON-RPC protocol messages go to stdout. Generated diagnostics and logging
-go to stderr; inherited stdio handles remain runtime-owned and are borrowed by
-[explicit UTF-8 facades](process-lifecycle.md#inherited-stdio-and-diagnostics).
+There are no `run` or `mcp` subcommands, general host-command tool, or request-level
+configuration selector. MCP traffic does not use inherited stdio. Generated
+diagnostics go to stderr.
 
 ## Tool arguments
 
 Discover `run_privileged_command`. Its complete input schema is:
 
 ```json
-{"type":"object","properties":{"phase":{"type":"string","pattern":"^[A-Za-z0-9_-]+$"}},"additionalProperties":false}
+{"type":"object","properties":{"phase":{"type":"string","pattern":"^[A-Za-z0-9_-]{3,20}$"}},"additionalProperties":false}
 ```
 
 Call it with `{}` when the output template does not require a phase, or with
 `{"phase":"review_2"}`. The phase is an organization label, not a command
 selector. It changes neither argv nor execution identity. If `output_dir`
-contains `{phase}`, `{}` is rejected. Empty, non-string or unsafe phase labels
-and extra fields are rejected before output reservation, snapshot capture or
-Docker execution. All paths, image, command, user and budgets come from TOML.
+contains `{phase}`, `{}` is rejected. Supplied labels must contain 3–20 ASCII
+letters, digits, underscores or hyphens. Invalid labels and extra fields are
+rejected before output reservation, snapshot capture or Docker execution. All paths, image, command, user and budgets come from TOML.
 
 ## Startup versus request failure
 
@@ -75,14 +73,13 @@ success. Footman neither rewrites/rolls back that manifest nor retries publicati
 or execution. One ordinary publication error does not terminate the service;
 a subsequent independent request can succeed on the same connection.
 
-An accepted run remains supervised if the MCP request is cancelled or the
-connection reaches EOF. EOF stops new requests, and accepted work settles within
-its existing execution/cleanup bounds before normal service exit. Clients must
-allow those bounds rather than imposing an unrelated short subprocess shutdown
-timeout. EOF alone is not proof of settled cleanup. Catastrophic process/host
-loss is not recoverable supervision: retained incomplete manifests identify
-resources for reconciliation. Do not automatically repeat a disconnected call;
-it may already have executed.
+Use a short connect timeout. Allow for preparation, execution, cleanup and
+result publication in the MCP request timeout and any outer client deadline.
+If configurable separately, allow for response silence in the HTTP read
+timeout. Do not automatically repeat a disconnected or timed-out call: it may
+already have executed, and disconnect is not evidence of cleanup. Catastrophic
+process or host loss is not recoverable supervision; retained evidence can help
+an operator reconcile known resources.
 
 ## Verification boundary
 

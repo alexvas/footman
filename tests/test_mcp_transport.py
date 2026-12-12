@@ -1,7 +1,6 @@
 """Phase-9 transport, attribution and bootstrap contracts (Docker-free)."""
 
 import importlib
-import io
 import json
 from pathlib import Path
 
@@ -64,7 +63,11 @@ def test_phase9_build_binding_is_defensively_immutable(tmp_path):
 def test_registered_suite():
     assert_registered_suite(
         read_bytes(ROOT / "docs/testing.md").decode(),
-        ("tests/test_mcp_transport.py", "tests/test_mcp_server.py"),
+        (
+            "tests/test_mcp_transport.py",
+            "tests/test_mcp_server.py",
+            "tests/test_mcp_http.py",
+        ),
     )
     for name in ("docs/testing.md", "docs/python-checks.md", "README.md"):
         assert_documented_suite(read_bytes(ROOT / name).decode())
@@ -212,48 +215,10 @@ def test_full_package_pre_dispatch_controls(tmp_path, fault, admission):
 
 
 @pytest.mark.parametrize("context", ["development", "wheel"])
-def test_real_sdk_protocol_peer_and_bootstrap_discovery(tmp_path, context, admission):
+def test_real_sdk_http_and_bootstrap_discovery(tmp_path, context, admission):
     support("mcp_contract_support").exercise_discovery(
         ROOT, tmp_path, context, admission=admission.shared_pool
     )
-
-
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        "split",
-        "utf8",
-        "malformed",
-        "partial",
-        "stderr",
-        "eof",
-        "delay",
-        "blocked",
-        "cancel",
-    ],
-)
-def test_actual_protocol_peer_transport_scenarios(tmp_path, scenario):
-    support("mcp_contract_support").exercise_peer(ROOT, tmp_path, scenario)
-
-
-@pytest.mark.sleepy
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "operation-close",
-        "sole-close",
-        "interruption",
-        "repeat",
-        "independent",
-        "handoff",
-        "concurrent",
-        "partial-frame",
-        "broken-pipe",
-        "eof-pending",
-    ],
-)
-def test_transport_ownership_and_stdin_accounting(tmp_path, fault):
-    support("mcp_contract_support").exercise_transport_fault(tmp_path, fault)
 
 
 @pytest.mark.parametrize(
@@ -397,41 +362,6 @@ def test_expected_origin_archive_authority_controls(tmp_path, fault, admission):
     )
 
 
-def test_server_borrowed_stdio_facades_never_own_inherited_handles():
-    support("mcp_contract_support").exercise_borrowed_stdio(io.BytesIO)
-
-
-def test_write_bridge_does_not_attribute_prior_worker_record_to_state_rejection(
-    tmp_path,
-):
-    import sys
-
-    from footman.process import OwnedProcess, StdinStateError
-    from tests.mcp_transport import write_frame
-    from tests.mcp_wheel_support import clean_environment
-
-    owner = OwnedProcess.launch(
-        [sys.executable, "-P", str(ROOT / "tests/mcp_protocol_child.py"), "split"],
-        stdin_mode="pipe",
-        deadline_seconds=3,
-        grace_seconds=1,
-        popen_kwargs={"cwd": str(tmp_path), "env": clean_environment()},
-    )
-    try:
-        frame = b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
-        prior, error = write_frame(owner, frame, 1)
-        assert error is None and prior.accepted_bytes == len(frame)
-        owner.close_stdin(timeout_seconds=1)
-        rejected, error = write_frame(owner, frame, 1)
-        assert isinstance(error, StdinStateError)
-        assert rejected is None, "a state rejection is not a new write attempt"
-        assert prior.accepted_bytes == len(frame)
-        result = owner.capture()
-        assert result.returncode == 0
-    finally:
-        assert owner.shutdown().complete
-
-
 @pytest.mark.parametrize(
     "fault", ["operation-close", "sole-close", "interruption", "repeat", "independent"]
 )
@@ -439,15 +369,14 @@ def test_build_install_process_owner_faults(tmp_path, fault):
     support("mcp_contract_support").exercise_build_process_fault(tmp_path, fault)
 
 
-@pytest.mark.parametrize("stream", ["STDOUT", "STDERR"])
-@pytest.mark.parametrize("terminal", ["READ_FAILED", "ABORTED"])
-def test_transport_terminal_failure_never_becomes_success(tmp_path, stream, terminal):
-    support("mcp_contract_support").exercise_terminal_fault(tmp_path, stream, terminal)
-
-
 @pytest.mark.parametrize("fault", ["feed", "end"])
-def test_transport_parser_callback_failure_is_not_diagnostic_only(tmp_path, fault):
-    support("mcp_contract_support").exercise_parser_callback_fault(tmp_path, fault)
+@pytest.mark.parametrize("cleanup_fault", [False, True])
+def test_transport_parser_callback_failure_is_not_diagnostic_only(
+    tmp_path, fault, cleanup_fault
+):
+    support("mcp_contract_support").exercise_parser_callback_fault(
+        tmp_path, fault, cleanup_fault
+    )
 
 
 @pytest.mark.parametrize(
@@ -471,98 +400,6 @@ def test_scripted_profile_setup_errors_do_not_count_as_attribution_rejection(
     tmp_path, fault
 ):
     support("mcp_contract_support").exercise_profile_setup_error(ROOT, tmp_path, fault)
-
-
-@pytest.mark.sleepy
-def test_real_write_bridge_reports_os_prefix_under_backpressure(tmp_path):
-    import sys
-
-    from footman.process import OwnedProcess, StdinWriteError
-    from tests.mcp_transport import write_frame
-    from tests.mcp_wheel_support import clean_environment
-
-    owner = OwnedProcess.launch(
-        [sys.executable, "-P", str(ROOT / "tests/mcp_protocol_child.py"), "blocked"],
-        stdin_mode="pipe",
-        deadline_seconds=1,
-        grace_seconds=0.2,
-        popen_kwargs={"cwd": str(tmp_path), "env": clean_environment()},
-    )
-    try:
-        snapshot, error = write_frame(owner, b"x" * (3 * 1048576), 0.05)
-        assert isinstance(error, StdinWriteError) and error.timed_out
-        assert snapshot.timed_out and snapshot.error is error.cause
-        assert 0 < snapshot.accepted_bytes < snapshot.requested_bytes == 3 * 1048576
-        assert snapshot.accepted_bytes == error.accepted_bytes
-        owner.close_stdin(timeout_seconds=0.1)
-        owner.capture()
-    finally:
-        status = owner.shutdown()
-        assert status.complete
-    assert any(f.error is error.cause for f in status.failures)
-
-
-@pytest.mark.parametrize("mode", ["oversized", "many-frames"])
-@pytest.mark.sleepy
-def test_transport_framing_and_queue_backpressure_are_bounded(
-    tmp_path, monkeypatch, mode
-):
-    import sys
-
-    import anyio
-
-    from tests import mcp_transport as transport
-    from tests.mcp_wheel_support import clean_environment
-
-    queues = []
-    real_queue = transport.queue.Queue
-
-    def queue(*args, **kwargs):
-        item = real_queue(*args, **kwargs)
-        if item.maxsize == 32:
-            queues.append(item)
-        return item
-
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(
-        transport,
-        "queue",
-        SimpleNamespace(
-            Queue=queue, Empty=transport.queue.Empty, Full=transport.queue.Full
-        ),
-    )
-    observed = transport.TransportObservation()
-
-    async def run():
-        async with transport.stdio_transport(
-            [sys.executable, "-P", str(ROOT / "tests/mcp_protocol_child.py"), mode],
-            cwd=tmp_path,
-            env=clean_environment(),
-            timeout_seconds=4,
-            observation=observed,
-        ) as (incoming, outgoing):
-            assert (
-                incoming.statistics().max_buffer_size
-                == outgoing.statistics().max_buffer_size
-                == 8
-            )
-            with anyio.fail_after(2):
-                if mode == "many-frames":
-                    while not queues[0].full():
-                        await anyio.sleep(0.01)
-                    assert queues[0].qsize() == 32
-                else:
-                    while observed.failure is None:
-                        await anyio.sleep(0.01)
-
-    if mode == "oversized":
-        with pytest.raises(ValueError, match="frame exceeds limit"):
-            anyio.run(run)
-    else:
-        anyio.run(run)
-    assert observed.owner.cleanup_status.complete
-    assert len(queues) == 1 and queues[0].maxsize == 32
 
 
 def test_build_input_identity_preserves_exact_executable_bits(tmp_path):
@@ -592,147 +429,8 @@ def test_build_input_identity_preserves_exact_executable_bits(tmp_path):
     assert read_bytes(path) == data
 
 
-def test_lifecycle_deadline_rejects_already_buffered_unaccepted_frames():
-    import time
-
-    from tests.mcp_lifecycle import DeadlineReader
-
-    class Borrowed:
-        def fileno(self):
-            raise AssertionError("expired input must not acquire/read another frame")
-
-        def close(self):
-            raise AssertionError("borrowed input must not be closed")
-
-    reader = DeadlineReader(Borrowed(), time.monotonic() - 1)
-    reader.pending.extend(b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n')
-    assert reader.readline() == b"", (
-        "absolute lifetime must precede buffered unaccepted requests"
-    )
-
-
-@pytest.mark.parametrize("point", ["second-pair", "launch"])
-@pytest.mark.parametrize("interruption", [False, True])
-def test_transport_partial_setup_closes_all_memory_without_child(
-    tmp_path, monkeypatch, point, interruption
-):
-    import anyio
-
-    from tests import mcp_transport as transport
-
-    original = transport.anyio.create_memory_object_stream
-    pairs = []
-    attempts = {}
-    primary = (
-        KeyboardInterrupt("setup interruption")
-        if interruption
-        else OSError("setup operation")
-    )
-    close_error = OSError("memory close")
-    launched = []
-
-    def factory(*args):
-        if pairs and point == "second-pair":
-            raise primary
-        pair = original(*args)
-        if not pairs:
-            real_close = type(pair[0]).close
-            target = pair[0]
-
-            def close(stream):
-                attempts[id(stream)] = attempts.get(id(stream), 0) + 1
-                real_close(stream)
-                if stream is target:
-                    raise close_error
-
-            monkeypatch.setattr(type(pair[0]), "close", close)
-        pairs.append(pair)
-        return pair
-
-    def launch(*args, **kwargs):
-        launched.append(kwargs)
-        raise primary
-
-    monkeypatch.setattr(transport.anyio, "create_memory_object_stream", factory)
-
-    async def scenario():
-        context = transport.stdio_transport(
-            [], cwd=tmp_path, env={}, timeout_seconds=2, launch=launch
-        )
-        with pytest.raises(BaseException) as caught:
-            await context.__aenter__()
-        assert caught.value is primary
-        assert all(stream._closed for pair in pairs for stream in pair)
-        assert any(
-            error is close_error
-            for error in getattr(primary, "_transaction_secondary", ())
-        )
-        before = dict(attempts)
-        await context.__aexit__(None, None, None)
-        assert attempts == before and all(count == 1 for count in attempts.values())
-
-    anyio.run(scenario)
-    assert len(launched) == int(point == "launch")
-
-
-@pytest.mark.parametrize("primary_kind", [None, "ordinary", "interruption"])
-@pytest.mark.parametrize("release_kind", [None, "ordinary", "interruption"])
-@pytest.mark.parametrize("memory_interruption", [False, True])
-def test_transport_memory_cleanup_fault_precedence_and_independence(
-    primary_kind, release_kind, memory_interruption
-):
-    from tests.mcp_transport import _close_memory
-
-    def error(kind, message):
-        return (
-            KeyboardInterrupt(message)
-            if kind == "interruption"
-            else OSError(message)
-            if kind
-            else None
-        )
-
-    primary = error(primary_kind, "active operation")
-    release = error(release_kind, "process release")
-    memory_error = error(
-        "interruption" if memory_interruption else "ordinary", "memory release"
-    )
-    attempts = []
-
-    class Memory:
-        def __init__(self, name, failure):
-            self.name, self.failure = name, failure
-
-        def close(self):
-            attempts.append(self.name)
-            if self.failure is not None:
-                raise self.failure
-
-    resources = [Memory("first", memory_error), Memory("independent", None)]
-    candidates = [item for item in (primary, release, memory_error) if item is not None]
-    expected = next(
-        (item for item in candidates if isinstance(item, KeyboardInterrupt)),
-        candidates[0],
-    )
-    with pytest.raises(BaseException) as caught:
-        try:
-            if primary is not None:
-                raise primary
-        finally:
-            _close_memory(resources, primary=primary, release_error=release)
-    assert caught.value is expected
-    assert attempts == ["first", "independent"]
-    secondary = getattr(expected, "_transaction_secondary", ())
-    assert all(
-        any(item is extra for item in secondary)
-        for extra in candidates
-        if extra is not expected
-    )
-
-
-@pytest.mark.parametrize("context", ["service", "peer"])
-def test_real_child_hostile_ascii_locale(tmp_path, context):
-    support("mcp_contract_support").exercise_hostile_locale(ROOT, tmp_path, context)
+def test_real_child_hostile_ascii_locale(tmp_path):
+    support("mcp_contract_support").exercise_hostile_locale(ROOT, tmp_path)
 
 
 @pytest.mark.parametrize(

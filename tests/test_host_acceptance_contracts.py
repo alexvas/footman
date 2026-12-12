@@ -9,6 +9,7 @@ import ast
 import json
 import os
 import re
+import signal
 import stat
 import sys
 import tomllib
@@ -1871,7 +1872,7 @@ def test_isolated_runner_probe_itself_has_executable_wheel_controls(
     assert b"STALE_ENTRY_EXECUTED" not in result["stderr"]
     if fault == "none":
         assert observation["parser_confirmed"] is True
-        assert observation["child_return_code"] == 0
+        assert observation["child_return_code"] == -signal.SIGTERM
         retained = p.load(tmp_path / "verified-set.json")
         assert retained["wheel_sha256"] == base.wheel_sha256
     elif fault == "child-after-attestation":
@@ -2462,7 +2463,7 @@ def test_runner_completion_rechecks_readme_source_and_copied_support_independent
         Path(env["FOOTMAN_HOST_CONTRACT_RECORDS"]) / "service-observation.json"
     )
     assert (
-        observation["child_return_code"] == 0
+        observation["child_return_code"] == -signal.SIGTERM
         and observation["parser_confirmed"] is True
     )
 
@@ -3197,7 +3198,7 @@ def test_runner_shadow_controls_do_not_execute_script_directory_or_cwd_sources(
     records = Path(env["FOOTMAN_HOST_CONTRACT_RECORDS"])
     observation = p.load(records / "service-observation.json")
     assert observation["parser_confirmed"] is True
-    assert observation["child_return_code"] == 0
+    assert observation["child_return_code"] == -signal.SIGTERM
     assert observation["foundation"].startswith(
         str(p.load(tmp_path / "host-evidence/report.json")["venv"]) + "/"
     )
@@ -9812,7 +9813,8 @@ def test_host_producer_success_pipeline_retains_separate_sessions(
     active, contexts, calls = [], [], []
 
     @asynccontextmanager
-    async def verified(selected, config, observation):
+    async def verified(selected, config, observation, *, dispatch):
+        assert dispatch is True
         contexts.append(selected)
         scenario = active[-1]
         observation.owner = SimpleNamespace(

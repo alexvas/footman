@@ -26,6 +26,7 @@ MAX_CLEANUP_GRACE_SECONDS = 300
 _REQUIRED = frozenset(
     {
         "version",
+        "port",
         "repository",
         "container_start_argv",
         "image_id",
@@ -38,7 +39,7 @@ _REQUIRED = frozenset(
         "cleanup_grace_seconds",
     }
 )
-_PHASE = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
+_PHASE = re.compile(r"[A-Za-z0-9_-]{3,20}", re.ASCII)
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 
 
@@ -53,6 +54,7 @@ class RequestError(ValueError):
 @dataclass(frozen=True, slots=True)
 class Configuration:
     version: int
+    port: int
     repository: Path
     container_start_argv: tuple[str, ...]
     image_id: str
@@ -88,6 +90,7 @@ class Configuration:
         # Raw argv (which can contain operator secrets) is not exposed by identity.
         fields = {
             "version": self.version,
+            "port": self.port,
             "repository": str(self.repository),
             "container_start_argv": self.container_start_argv,
             "image_id": self.image_id,
@@ -205,6 +208,11 @@ def validate_configuration(data: Mapping[str, object], path: Path) -> Configurat
         )
     if type(data["version"]) is not int or data["version"] != 1:
         raise ConfigurationError("configuration version must be 1")
+    port = data["port"]
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ConfigurationError(
+            "configuration port must be an integer from 1 to 65535"
+        )
     base = path.absolute().parent
     repository = _host_path(data["repository"], "repository", base)
     if not repository.is_dir():
@@ -280,6 +288,7 @@ def validate_configuration(data: Mapping[str, object], path: Path) -> Configurat
     mount = posixpath.normpath(mount)
     return Configuration(
         version=1,
+        port=port,
         repository=repository,
         container_start_argv=launch,
         image_id=image_id,
@@ -336,7 +345,7 @@ def validate_request(config: Configuration, value: object) -> str | None:
         return None
     phase = value["phase"]
     if not isinstance(phase, str) or _PHASE.fullmatch(phase) is None:
-        raise RequestError("phase must be a nonempty [A-Za-z0-9_-]+ string")
+        raise RequestError("phase must match [A-Za-z0-9_-]{3,20}")
     return phase
 
 

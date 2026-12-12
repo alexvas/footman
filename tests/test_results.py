@@ -1134,7 +1134,7 @@ def test_publication_failure_retained_when_directory_release_interrupts(
 def test_checkpoint_serialization_failure_blocks_all_later_publication(config):
     from footman.output import reserve_request
 
-    with reserve_request(config, {"phase": "checkpoint-serialization"}) as output:
+    with reserve_request(config, {"phase": "checkpoint-serial"}) as output:
         manifest = api().Manifest(output, config)
         manifest.initial()
         before = read_bytes(output.paths["result.json"])

@@ -122,9 +122,9 @@ def worker_probe(mode, root):
 def reconciliation_probe(mode, root):
     case = {
         "tmp": root,
+        "outer_deadline_monotonic": time.monotonic() + 5,
         "request": {
             "journal_path": str(root / "journal.json"),
-            "transport_deadline_monotonic": time.monotonic() + 5,
             "lifecycle_binding": {"instance_token": "bound"},
         },
     }
@@ -240,15 +240,15 @@ def result_probe(mode, root):
             chunk(support.ProcessStream.STDERR, stderr)
             for stream in support.ProcessStream:
                 on_stream_end(stream, SimpleNamespace(name="EOF"))
-            return SimpleNamespace(lifecycle=cleanup, returncode=0)
+            return SimpleNamespace(lifecycle=cleanup, returncode=0, timed_out=False)
 
     case = {
         "argv": [],
         "neutral": root,
         "env": {},
         "worker": SimpleNamespace(wheel_sha256="bound"),
+        "outer_deadline_monotonic": time.monotonic() + 90,
         "request": {
-            "transport_deadline_monotonic": time.monotonic() + 5,
             "provenance_evidence_path": str(root / "evidence"),
         },
     }

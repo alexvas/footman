@@ -5,11 +5,13 @@ build-backend = "hatchling.build"
 [project]
 name = "footman"
 version = "0.1.0"
-description = "Staged-snapshot privileged command dispatcher over stdio MCP"
+description = "Staged-snapshot privileged command dispatcher over Streamable HTTP MCP"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "mcp==1.26.0",
+    "starlette==1.10.0",
+    "uvicorn==0.54.0",
 ]
 
 [project.scripts]

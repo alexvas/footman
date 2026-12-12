@@ -5,6 +5,7 @@ Real wheel-child checks are in test_host_provenance.py.
 """
 
 import hashlib
+import signal
 import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -50,7 +51,7 @@ def synthetic(tmp_path, monkeypatch):
         "expected_origin_path": str(origin),
         "wheel_sha256": "a" * 64,
         "server_script": str(tmp_path / "venv/bin/footman"),
-        "service_deadline_monotonic": parent.time.monotonic() + 30,
+        "service_deadline_monotonic": parent.time.monotonic() + 60,
         "provenance_evidence_path": str(tmp_path / "provenance.json"),
         "neutral_cwd": str(tmp_path),
     }
@@ -83,13 +84,17 @@ def synthetic(tmp_path, monkeypatch):
 
     monkeypatch.setattr(parent, "ClientSession", Session)
     attempts = []
+    config = tmp_path / "config.toml"
+    p.write(config, b"port = 8765\n")
 
-    def use(fault="none", body_error=None):
-        observed = SimpleNamespace(owner=None, result=None, terminals={})
+    def use(fault="none", body_error=None, *, dispatch=False, work=None):
+        observed = parent.transport.TransportObservation()
+        options = {}
 
         @asynccontextmanager
         async def transport(argv, **kwargs):
             attempts.append(argv)
+            options.update(kwargs)
             parser = kwargs["parser"]
             observed.owner = SimpleNamespace(
                 cleanup_status=SimpleNamespace(complete=True, failures=())
@@ -123,15 +128,22 @@ def synthetic(tmp_path, monkeypatch):
                     s: terminal for s in parent.transport.ProcessStream
                 }
                 observed.result = SimpleNamespace(
-                    returncode=19 if fault == "child-failed" else 0, timed_out=False
+                    returncode=19 if fault == "child-failed" else -signal.SIGTERM,
+                    timed_out=False,
                 )
+                if fault == "parser-raised":
+                    assert parser.confirmed
+                    observed.parser_error = OSError("parser raised after confirming")
+                    raise observed.parser_error
 
-        monkeypatch.setattr(parent.transport, "stdio_transport", transport)
+        monkeypatch.setattr(parent.transport, "http_transport", transport)
 
         async def run():
             async with parent.verified_session(
-                context, tmp_path / "config.toml", observed
+                context, config, observed, dispatch=dispatch
             ):
+                if work is not None:
+                    work(options)
                 if body_error is not None:
                     raise body_error
 
@@ -140,11 +152,74 @@ def synthetic(tmp_path, monkeypatch):
 
     return SimpleNamespace(
         use=use,
+        config=config,
         context=context,
         attempts=attempts,
         entries=entries,
         evidence=tmp_path / "provenance.json",
     )
+
+
+def test_parent_never_retains_evidence_after_parser_exception(synthetic):
+    with pytest.raises(OSError, match="parser raised after confirming"):
+        synthetic.use("parser-raised")
+    assert not synthetic.evidence.exists()
+
+
+def test_host_dispatch_can_outlast_ordinary_probe(synthetic, monkeypatch):
+    now = 100.0
+    synthetic.context["service_deadline_monotonic"] = 200.0
+    monkeypatch.setattr(parent, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def action(options):
+        nonlocal now
+        now += 60 + 10  # dispatch and action cleanup
+        assert now > 135.0
+        assert now < options["pre_stop_deadline"] == 185.0
+        assert options["grace_seconds"] == 15
+        assert options["timeout_seconds"] == 100
+
+    synthetic.use(dispatch=True, work=action)
+    assert now == 170.0
+
+
+def test_host_setup_does_not_move_service_cutoff(synthetic, monkeypatch):
+    now = 100.0
+    synthetic.context["service_deadline_monotonic"] = 200.0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(parent, "time", clock)
+    monkeypatch.setattr(parent.transport, "time", clock)
+
+    class Environment(dict):
+        def items(self):
+            nonlocal now
+            now += 4
+            return super().items()
+
+    monkeypatch.setattr(parent, "os", SimpleNamespace(environ=Environment()))
+    interrupted = KeyboardInterrupt("launch interrupted")
+
+    def launch(argv, **options):
+        assert now == 104.0
+        assert options["deadline_monotonic"] == 120.0
+        assert options["grace_seconds"] == 15
+        raise interrupted
+
+    monkeypatch.setattr(
+        parent.transport, "OwnedProcess", SimpleNamespace(launch=launch)
+    )
+    observed = parent.transport.TransportObservation()
+
+    async def run():
+        async with parent.verified_session(
+            synthetic.context, synthetic.config, observed
+        ):
+            pytest.fail("interrupted launch yielded a session")
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        anyio.run(run)
+    assert caught.value is interrupted
+    assert observed.owner is None
 
 
 @pytest.mark.parametrize(
@@ -274,12 +349,20 @@ def test_parent_rejects_ambient_support_without_acquisition(tmp_path):
         parent._support({"support_root": str(tmp_path)})
 
 
+def test_host_probe_rejects_insufficient_window_before_launch(synthetic, monkeypatch):
+    monkeypatch.setattr(parent, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    synthetic.context["service_deadline_monotonic"] = 134.999
+    with pytest.raises(ValueError, match="insufficient for 35-second probe"):
+        synthetic.use()
+    assert synthetic.attempts == []
+
+
 def test_parent_exhausted_deadline_and_unsafe_evidence_acquire_nothing(synthetic):
     synthetic.context["service_deadline_monotonic"] = parent.time.monotonic() - 1
     with pytest.raises(ValueError, match="deadline exhausted"):
         synthetic.use()
     assert not synthetic.attempts
-    synthetic.context["service_deadline_monotonic"] = parent.time.monotonic() + 30
+    synthetic.context["service_deadline_monotonic"] = parent.time.monotonic() + 60
     synthetic.context["provenance_evidence_path"] = str(
         synthetic.evidence.parent / ".." / "outside.json"
     )

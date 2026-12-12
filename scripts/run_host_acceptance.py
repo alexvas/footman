@@ -439,11 +439,12 @@ class _Workspace:
                 raise
 
         owner = None
+        reserve = min(5, remaining / 2)
         try:
             with OwnedProcess.launch(
                 record["argv"],
-                deadline_seconds=remaining - min(5, remaining / 2),
-                grace_seconds=min(5, remaining / 2),
+                deadline_monotonic=self.deadline - reserve,
+                grace_seconds=reserve,
                 capture_limit=0,
                 popen_kwargs={"cwd": str(self.directory), "env": env},
             ) as owner:

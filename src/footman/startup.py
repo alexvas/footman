@@ -1,4 +1,4 @@
-"""Operator entry point for the stdio MCP service."""
+"""Operator entry point for the Streamable HTTP MCP service."""
 
 import argparse
 import sys
@@ -13,7 +13,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Load the immutable operator configuration before protocol startup."""
     parser = DiagnosticParser(
         prog="footman",
-        description="Staged-snapshot privileged command dispatcher over stdio MCP.",
+        description="Staged-snapshot privileged command dispatcher over Streamable HTTP MCP.",
         allow_abbrev=False,
     )
     parser.add_argument("--config", required=True, metavar="CONFIG.TOML")
@@ -24,7 +24,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(diagnostic(str(error)), file=sys.stderr)
         return 1
     try:
-        return serve(application)
+        return serve(application, application.config.port)
     except Exception as error:  # noqa: BLE001 - CLI boundary reports ordinary failures without corrupting stdout
         print(
             diagnostic("".join(traceback.format_exception(error)).rstrip("\n")),
@@ -40,8 +40,8 @@ class DiagnosticParser(argparse.ArgumentParser):
             target.write(diagnostic(message) if target is sys.stderr else message)
 
 
-def serve(application: ConfiguredApplication) -> int:
+def serve(application: ConfiguredApplication, port: int) -> int:
     """Serve MCP only; there is no direct-dispatch CLI."""
-    from footman.server import serve as run_server
+    from footman.server import serve_http
 
-    return run_server(application)
+    return serve_http(application, port)

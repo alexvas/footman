@@ -2,9 +2,12 @@
 
 import json
 import os
+import signal
 import sys
 import time
+import tomllib
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 
 import anyio
@@ -13,7 +16,13 @@ from mcp import ClientSession
 from footman.filesystem.descriptors import DirectoryDescriptor
 from tests import mcp_provenance as p
 from tests.dispatcher_harness import GitFixture
-from tests.mcp_transport import TransportObservation, stdio_transport
+from tests.mcp_transport import (
+    HTTP_STOP_GRACE_SECONDS,
+    HTTP_STOP_POLICY,
+    TransportObservation,
+    http_transport,
+    loopback_port,
+)
 from tests.mcp_wheel_support import (
     build_and_install_contract_wheel,
     clean_environment,
@@ -60,7 +69,12 @@ def prepare_inputs(root, tmp):
     return tmp
 
 
-def configuration(tmp, *, require_phase=False):
+_ALLOCATE_PORT = object()
+
+
+def configuration(tmp, *, require_phase=False, port=_ALLOCATE_PORT, extra_fields=None):
+    if port is _ALLOCATE_PORT:
+        port = loopback_port()
     repo = GitFixture.create(tmp / "repository")
     fields = {
         "version": 1,
@@ -88,6 +102,10 @@ def configuration(tmp, *, require_phase=False):
         "timeout_seconds": 10,
         "cleanup_grace_seconds": 2,
     }
+    if port is not None:
+        fields["port"] = port
+    if extra_fields:
+        fields.update(extra_fields)
     path = tmp / "operator.toml"
     p.write(
         path,
@@ -99,8 +117,18 @@ def configuration(tmp, *, require_phase=False):
     return repo, path
 
 
+def configured_port(config):
+    return tomllib.loads(p.read(config).decode())["port"]
+
+
 def world(root, tmp, context="development", **options):
-    repo, config = configuration(tmp, require_phase=options.get("require_phase", False))
+    port = options["port"] if "port" in options else loopback_port()
+    repo, config = configuration(
+        tmp,
+        require_phase=options.get("require_phase", False),
+        port=port,
+        extra_fields=options.get("extra_fields"),
+    )
     if context == "wheel":
         import base64
         import hashlib
@@ -196,6 +224,7 @@ def world(root, tmp, context="development", **options):
         str(config),
     ]
     return {
+        "port": configured_port(config),
         "repo": repo,
         "config": config,
         "manifest": manifest,
@@ -211,20 +240,27 @@ def world(root, tmp, context="development", **options):
 
 
 @asynccontextmanager
-async def client(w, *, timeout=20):
+async def client(w, *, timeout=35, after_disconnect=None):
     _, entries = p.manifest_set(w["manifest"])
     parser = p.AttestationParser(entries)
     observation = TransportObservation()
-    async with stdio_transport(
+    async with http_transport(
         w["argv"],
+        port=w["port"],
         cwd=w["cwd"],
         env=w["env"],
         timeout_seconds=timeout,
+        grace_seconds=HTTP_STOP_GRACE_SECONDS,
+        stop_policy=HTTP_STOP_POLICY,
         parser=parser,
         observation=observation,
+        after_disconnect=after_disconnect,
     ) as streams:
-        async with ClientSession(*streams) as session:
-            with anyio.fail_after(min(10, timeout)):
+        protocol_seconds = min(10, timeout)
+        async with ClientSession(
+            *streams, read_timeout_seconds=timedelta(seconds=protocol_seconds)
+        ) as session:
+            with anyio.fail_after(protocol_seconds):
                 await session.initialize()
             yield session, observation
     check(
@@ -232,9 +268,6 @@ async def client(w, *, timeout=20):
         f"service attestation failed: {parser.failure}; {observation.stderr_tail!r}",
     )
     p.retain_evidence(w["tmp"] / "verified-set.json", w["manifest"], parser, w["argv"])
-    check(
-        observation.eof_delivered, "explicit EOF not delivered before child settlement"
-    )
     check(
         observation.owner.cleanup_status.complete, "sole process owner did not settle"
     )
@@ -261,7 +294,7 @@ def validate_support(w):
     )
 
 
-def run_wheel_client(w, *, wait_seconds=0):
+def run_wheel_client(w, *, lifetime=False):
     validate_support(w)
     root = w["bound"].support_root
     request = w["tmp"] / "wheel-client-request.json"
@@ -276,24 +309,33 @@ def run_wheel_client(w, *, wait_seconds=0):
                 "cwd": str(w["cwd"]),
                 "evidence": str(evidence),
                 "report": str(report),
-                "wait_seconds": wait_seconds,
+                "observe_lifetime": lifetime,
                 "lifecycle_binding": w.get("lifecycle_binding"),
             }
         ),
     )
     env = dict(w["env"], FOOTMAN_WHEEL_REQUEST=str(request))
+    wrapper_seconds = 77 if lifetime else 60
+    launch_origin = (
+        w["lifecycle_binding"]["service_deadline_monotonic"] - 20
+        if lifetime
+        else time.monotonic()
+    )
     operation = command(
         [str(w["python"]), "-P", str(root / "tests/mcp_wheel_client.py")],
         cwd=w["cwd"],
         env=env,
-        timeout_seconds=30,
+        timeout_seconds=wrapper_seconds,
+        end_monotonic=launch_origin + wrapper_seconds,
     )
-    check(operation["status"] == 0, f"fresh-wheel SDK client failed: {operation}")
+    check(
+        operation["status"] == 0, f"fresh-wheel SDK wrapper/client failed: {operation}"
+    )
     value = p.load(report)
     _, entries = p.manifest_set(w["manifest"])
     retained = p.load(evidence)
     check(
-        value["return_code"] == 0
+        value["return_code"] == (0 if w.get("lifecycle_binding") else -signal.SIGTERM)
         and value["wheel_sha256"] == w["bound"].wheel_sha256
         and value["attribution_timing"] == "post-import",
         "wheel client origin/status binding mismatch",
@@ -338,7 +380,7 @@ def exercise_discovery(root, tmp, context, *, admission):
                 == {
                     "type": "object",
                     "properties": {
-                        "phase": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"}
+                        "phase": {"type": "string", "pattern": "^[A-Za-z0-9_-]{3,20}$"}
                     },
                     "additionalProperties": False,
                 },
@@ -351,43 +393,6 @@ def exercise_discovery(root, tmp, context, *, admission):
         not (tmp / "results").exists() and not (tmp / "snapshots").exists(),
         "discovery acquired run resources",
     )
-
-
-def exercise_peer(root, tmp, scenario):
-    observation = TransportObservation()
-
-    async def run():
-        async with stdio_transport(
-            [sys.executable, "-P", str(root / "tests/mcp_protocol_child.py"), scenario],
-            cwd=tmp,
-            env=clean_environment(),
-            timeout_seconds=3,
-            observation=observation,
-        ) as streams:
-            async with ClientSession(*streams) as session:
-                with anyio.fail_after(0.3 if scenario in {"blocked", "cancel"} else 2):
-                    await session.initialize()
-                    tools = await session.list_tools()
-                    check(tools.tools[0].name == "echo", "fixture discovery failed")
-                    value = await session.call_tool("echo", {})
-                    check(value.content[0].text == "привет", "UTF-8 framing corrupted")
-                    if scenario == "cancel":
-                        await anyio.sleep(2)
-
-    expected_failure = scenario in {"malformed", "partial", "eof", "blocked", "cancel"}
-    try:
-        anyio.run(run)
-    except Exception:  # noqa: BLE001 - peer scenarios intentionally exercise diverse ordinary failures
-        check(expected_failure, "ordinary peer communication unexpectedly failed")
-    else:
-        check(not expected_failure, "invalid/blocked peer was accepted")
-    check(observation.owner.cleanup_status.complete, "peer owner incomplete")
-    check(
-        b"FOOTMAN_PROVENANCE_" not in observation.stderr_tail,
-        "ordinary peer impersonated provenance",
-    )
-    if scenario == "stderr":
-        check(b"peer diagnostic" in observation.stderr_tail, "stderr lost")
 
 
 def exercise_invalid_request(root, tmp, arguments):
@@ -516,13 +521,24 @@ def exercise_response(root, tmp, failure, status):
 def exercise_production_rejection(root, tmp, option):
     _, config = configuration(tmp)
     result = command(
-        [sys.executable, "-P", "-m", "footman", "--config", str(config), option],
+        [
+            sys.executable,
+            "-P",
+            "-m",
+            "footman",
+            "--config",
+            str(config),
+            option,
+        ],
         cwd=tmp,
         env=clean_environment(),
         timeout_seconds=10,
     )
     check(
-        result["status"] != 0 and not result["stdout"] and result["stderr"],
+        result["status"] == 2
+        and not result["stdout"]
+        and b"unrecognized arguments" in result["stderr"]
+        and option.encode() in result["stderr"],
         "unknown production option reached service",
     )
     check(not (tmp / "results").exists(), "unknown option dispatched")
@@ -623,57 +639,6 @@ def exercise_configuration_lifetime(root, tmp):
     )
 
 
-def exercise_borrowed_stdio(factory):
-    from footman.server import BorrowedText
-
-    class Borrowed:
-        def __init__(self, data=b""):
-            self.inner = factory(data)
-
-        def readline(self):
-            return self.inner.readline()
-
-        def write(self, data):
-            return self.inner.write(data)
-
-        def flush(self):
-            return self.inner.flush()
-
-        def getvalue(self):
-            return self.inner.getvalue()
-
-        def close(self):
-            raise AssertionError("inherited stream was closed")
-
-    async def scenario():
-        reader = Borrowed("привет\n".encode())
-        writer = Borrowed()
-        facade = BorrowedText(reader)
-        check(await anext(facade) == "привет\n", "locale-dependent inherited framing")
-        output = BorrowedText(writer)
-        await output.write("ответ\n")
-        await output.flush()
-        await output.aclose()
-        await output.aclose()
-        check(
-            writer.getvalue() == "ответ\n".encode(), "UTF-8 inherited output corrupted"
-        )
-        error = OSError("borrowed read")
-
-        class Broken(Borrowed):
-            def readline(self):
-                raise error
-
-        try:
-            await anext(BorrowedText(Broken()))
-        except OSError as caught:
-            check(caught is error, "borrowed read failure identity changed")
-        else:
-            raise AssertionError("read failure swallowed")
-
-    anyio.run(scenario)
-
-
 def exercise_diagnostics(root, tmp, scenario):
     w = world(root, tmp)
     if scenario in {"startup", "configuration"}:
@@ -694,7 +659,14 @@ def exercise_diagnostics(root, tmp, scenario):
         w["config"].unlink()
         p.write(w["config"], b"version = 999\n")
         result = command(
-            [sys.executable, "-P", "-m", "footman", "--config", str(w["config"])],
+            [
+                sys.executable,
+                "-P",
+                "-m",
+                "footman",
+                "--config",
+                str(w["config"]),
+            ],
             cwd=w["cwd"],
             env=w["env"],
             timeout_seconds=10,
@@ -741,48 +713,71 @@ def exercise_diagnostics(root, tmp, scenario):
     anyio.run(run)
 
 
-def exercise_supervision(root, tmp, scenario):
-    if scenario == "partial-frame":
-        return exercise_transport_fault(tmp, "partial-frame")
-    if scenario == "eof-timeout":
-        return exercise_transport_fault(tmp, "eof-pending")
-    if scenario == "envelope-expired":
-        # A real child exceeding the original envelope cannot report success.
-        from tests.mcp_transport import TransportObservation, stdio_transport
+def exercise_protocol_timeout(root, tmp):
+    from mcp.shared.exceptions import McpError
 
-        observed = TransportObservation()
+    w = world(root, tmp, extra_fields={"timeout_seconds": 16})
+    directory = install_docker(w, delay=11.5)
 
-        async def expired():
-            async with stdio_transport(
-                [
-                    sys.executable,
-                    "-P",
-                    str(root / "tests/mcp_protocol_child.py"),
-                    "blocked",
-                ],
-                cwd=tmp,
-                env=clean_environment(),
-                timeout_seconds=0.2,
-                observation=observed,
-            ):
-                await anyio.sleep(0.3)
-
-        try:
-            anyio.run(expired)
-        except Exception:  # noqa: BLE001 - timeout may surface through different transport failure types
+    async def run():
+        async with client(w) as (session, observed):
+            tools = (await session.list_tools()).tools
             check(
-                observed.owner.cleanup_status.complete,
-                "expired transport lost child owner",
+                [tool.name for tool in tools] == ["run_privileged_command"],
+                "discovery failed",
             )
-        else:
-            raise AssertionError("exhausted envelope reported success")
-        return
+            try:
+                await session.call_tool("run_privileged_command", {})
+            except McpError as error:
+                check(
+                    error.error.code == 408
+                    and error.error.message.startswith(
+                        "Timed out while waiting for response"
+                    )
+                    and error.error.message.endswith("Waited 10.0 seconds."),
+                    f"not the SDK request timeout: {error}",
+                )
+                check(
+                    observed.owner.returncode is None,
+                    "launcher stopped before SDK timeout",
+                )
+            else:
+                raise AssertionError(
+                    "delayed response did not hit the SDK protocol timeout"
+                )
+        check(
+            not observed.result.timed_out
+            and observed.result.returncode == -signal.SIGTERM,
+            "SDK request timeout was conflated with launcher expiry",
+        )
+
+    anyio.run(run)
+    check(
+        sum(r["operation"] == "command" for r in records(directory)) == 1,
+        "expected one accepted command without retry",
+    )
+
+
+def exercise_supervision(root, tmp, scenario):
     w = world(root, tmp, require_phase=scenario == "concurrent")
     directory = install_docker(w, delay=1.25)
     before = w["repo"].identity()
 
+    async def observe_retained_outcome():
+        while not any(
+            p.load(path)["outcome"] == "succeeded"
+            for path in (tmp / "results").rglob("result.json")
+        ):
+            await anyio.sleep(0.02)
+
     async def run():
-        async with client(w) as (session, observation):
+        after_disconnect = (
+            observe_retained_outcome if scenario == "disconnect" else None
+        )
+        async with client(w, after_disconnect=after_disconnect) as (
+            session,
+            observation,
+        ):
             async with anyio.create_task_group() as group:
 
                 async def invoke(phase):
@@ -808,8 +803,9 @@ def exercise_supervision(root, tmp, scenario):
                             await anyio.sleep(0.02)
                     group.cancel_scope.cancel()
         check(
-            observation.result.returncode == 0 and observation.eof_delivered,
-            "disconnect did not deliver EOF then normal exit",
+            observation.result.returncode == -signal.SIGTERM
+            and observation.owner.cleanup_status.complete,
+            "explicit HTTP service shutdown did not settle",
         )
 
     anyio.run(run)
@@ -1045,7 +1041,7 @@ def exercise_wheel_lifecycle(root, tmp, case, *, admission):
 
     w = world(root, tmp, "wheel", admission=admission)
     input_path = tmp / "lifecycle.json"
-    value = lifecycle_input(tmp, duration=3 if case == "lifetime" else 15)
+    value = lifecycle_input(tmp, duration=20 if case == "lifetime" else 15)
     if case != "direct":
         w["lifecycle_binding"] = dict(value)
     p.write(input_path, p.canonical(value))
@@ -1101,7 +1097,7 @@ def exercise_wheel_lifecycle(root, tmp, case, *, admission):
             )
         return
 
-    report = run_wheel_client(w, wait_seconds=4 if case == "lifetime" else 0)
+    report = run_wheel_client(w, lifetime=case == "lifetime")
     if case == "lifetime":
         check(
             report["exited_before_client_eof"],
@@ -1214,19 +1210,23 @@ def actual_attestation(tmp):
     observed = TransportObservation()
 
     async def run():
-        async with stdio_transport(
+        async with http_transport(
             w["argv"],
+            port=w["port"],
             cwd=w["cwd"],
             env=w["env"],
-            timeout_seconds=10,
+            timeout_seconds=35,
+            grace_seconds=HTTP_STOP_GRACE_SECONDS,
+            stop_policy=HTTP_STOP_POLICY,
             parser=parser,
             observation=observed,
-        ):
-            await anyio.sleep(0.05)
+        ) as streams:
+            async with ClientSession(*streams) as session:
+                await session.initialize()
 
     anyio.run(run)
     check(
-        parser.confirmed and observed.result.returncode == 0,
+        parser.confirmed and observed.result.returncode == -signal.SIGTERM,
         "actual child did not attest cleanly",
     )
     return w, parser
@@ -1248,11 +1248,14 @@ def exercise_evidence_fault(tmp, fault):
         observed = TransportObservation()
 
         async def run():
-            async with stdio_transport(
+            async with http_transport(
                 w["argv"],
+                port=w["port"],
                 cwd=w["cwd"],
                 env=w["env"],
-                timeout_seconds=10,
+                timeout_seconds=7,
+                grace_seconds=2,
+                stop_policy=None,
                 parser=parser,
                 observation=observed,
             ):
@@ -1505,204 +1508,6 @@ def exercise_resource_fault(tmp, branch, fault):
         )
 
 
-def exercise_transport_fault(tmp, fault):
-    from unittest.mock import patch
-
-    from footman import process
-    from tests.mcp_transport import write_frame
-
-    root = Path(__file__).resolve().parents[1]
-    argv = [sys.executable, "-P", str(root / "tests/mcp_protocol_child.py"), "split"]
-    observed = TransportObservation()
-    write_error = (
-        KeyboardInterrupt("partial stdin interruption")
-        if fault == "interruption"
-        else BrokenPipeError("peer input closed")
-        if fault == "broken-pipe"
-        else OSError("partial stdin failure")
-    )
-    close_error = (
-        process.StdinCloseTimeout("pending EOF")
-        if fault == "eof-pending"
-        else OSError("stdin sole close failure")
-    )
-    state = {"streams": 0, "writes": 0, "closes": 0}
-    real_write = os.write
-
-    def launch(args, **kwargs):
-        check(
-            kwargs["stdin_mode"] == "pipe" and kwargs["capture_limit"] == 0,
-            "transport changed managed stdin/output collection contract",
-        )
-        if fault == "handoff":
-
-            def failed():
-                raise write_error
-
-            kwargs["on_launched"] = failed
-        owner = process.OwnedProcess.launch(args, **kwargs)
-        original_stream = owner.stream
-
-        def stream(*args, **kwargs):
-            state["streams"] += 1
-            return original_stream(*args, **kwargs)
-
-        owner.stream = stream
-        if fault in {"partial-frame", "broken-pipe", "operation-close", "interruption"}:
-            original_write = owner.write_stdin
-
-            def write(data, **options):
-                calls = 0
-
-                def os_write(fd, payload):
-                    nonlocal calls
-                    if fd != owner._stdin_fd:
-                        return real_write(fd, payload)
-                    calls += 1
-                    if calls == 1:
-                        return real_write(fd, payload[:2])
-                    raise write_error
-
-                state["writes"] += 1
-                with patch.object(os, "write", os_write):
-                    return original_write(data, **options)
-
-            owner.write_stdin = write
-        if fault in {"operation-close", "sole-close", "independent", "eof-pending"}:
-            original_close = owner.close_stdin
-
-            def close(**options):
-                state["closes"] += 1
-                original_close(**options)
-                raise close_error
-
-            owner.close_stdin = close
-        return owner
-
-    if fault == "interruption":
-        owner = launch(
-            argv,
-            stdin_mode="pipe",
-            deadline_seconds=3,
-            grace_seconds=1,
-            capture_limit=0,
-            popen_kwargs={"cwd": str(tmp), "env": clean_environment()},
-        )
-        try:
-            snapshot, error = write_frame(owner, b'{"incomplete": true}\n', 1)
-            check(
-                error is write_error
-                and snapshot.error is write_error
-                and snapshot.accepted_bytes == 2
-                and snapshot.outcome == "interrupted",
-                "interruption progress/identity was lost or mutated",
-            )
-            check(
-                not hasattr(write_error, "accepted_bytes"),
-                "transport mutated control exception",
-            )
-            try:
-                owner.close_stdin(timeout_seconds=1)
-                owner.stream(lambda *_: None)
-            except BaseException as error:  # noqa: BLE001 - verify cleanup propagates the exact write interruption
-                check(error is write_error, "cleanup replaced write interruption")
-        finally:
-            status = owner.shutdown()
-        check(
-            status.complete and any(f.error is write_error for f in status.failures),
-            "interruption owner/ledger lost",
-        )
-        return
-    expected_failure = fault in {
-        "partial-frame",
-        "broken-pipe",
-        "operation-close",
-        "sole-close",
-        "independent",
-        "handoff",
-        "eof-pending",
-    }
-
-    async def run():
-        async with stdio_transport(
-            argv,
-            cwd=tmp,
-            env=clean_environment(),
-            timeout_seconds=4,
-            observation=observed,
-            launch=launch,
-        ) as streams:
-            async with ClientSession(*streams) as session:
-                with anyio.fail_after(2):
-                    await session.initialize()
-                    if fault == "concurrent":
-                        async with anyio.create_task_group() as group:
-
-                            async def discover():
-                                check(
-                                    (await session.list_tools()).tools[0].name
-                                    == "echo",
-                                    "concurrent protocol responses mixed",
-                                )
-
-                            group.start_soon(discover)
-                            group.start_soon(discover)
-                    else:
-                        await session.list_tools()
-
-    try:
-        anyio.run(run)
-    except Exception:  # noqa: BLE001 - injected transport failures may surface through multiple boundaries
-        check(expected_failure, "normal/repeat/concurrent transport failed")
-    else:
-        check(
-            not expected_failure,
-            "transport reported success after injected operation/EOF failure",
-        )
-    owner = observed.owner
-    check(
-        owner is not None and owner.cleanup_status.complete,
-        "transport discarded pending/acquired owner",
-    )
-    check(state["streams"] == 1, "transport collected child streams more than once")
-    if fault in {"partial-frame", "broken-pipe", "operation-close"}:
-        check(state["writes"] == 1, "failed frame or suffix replayed")
-        snapshot = observed.write_observations[0]
-        check(
-            snapshot.accepted_bytes == 2
-            and snapshot.error is write_error
-            and observed.failure.cause is write_error,
-            "same-thread write observation/cause lost",
-        )
-        check(
-            not snapshot.timed_out
-            and snapshot.outcome == "failed"
-            and any(
-                f.error is write_error
-                and f.phase is process.FailurePhase.COORDINATION
-                and f.stream is None
-                for f in owner.cleanup_status.failures
-            ),
-            "write failure progress/ledger attribution mismatch",
-        )
-    if fault in {"operation-close", "sole-close", "independent", "eof-pending"}:
-        check(
-            observed.eof_error is close_error
-            and state["closes"] == 1
-            and not observed.eof_delivered,
-            "failed/pending EOF fabricated delivery or was retried",
-        )
-    if fault == "handoff":
-        check(
-            any(f.error is write_error for f in owner.cleanup_status.failures),
-            "handoff failure identity absent",
-        )
-    before = dict(state)
-    owner.shutdown()
-    owner.wait_cleanup(0.1)
-    check(state == before, "repeat cleanup renewed transport work/collection")
-
-
 def exercise_build_process_fault(tmp, fault, action=None, after_successes=0):
     from unittest.mock import patch
 
@@ -1814,64 +1619,26 @@ def exercise_build_process_fault(tmp, fault, action=None, after_successes=0):
         )
 
 
-def exercise_terminal_fault(tmp, stream, terminal):
+def exercise_parser_callback_fault(tmp, fault, cleanup_fault):
+    from unittest.mock import patch
+
     from footman.process import OwnedProcess, ProcessStream, StreamOutcome
 
-    observed = TransportObservation()
-
-    def launch(argv, **kwargs):
-        owner = OwnedProcess.launch(argv, **kwargs)
-        original = owner.stream
-
-        def collect(chunk, *, on_stream_end):
-            def end(which, outcome):
-                on_stream_end(
-                    which,
-                    StreamOutcome[terminal]
-                    if which is ProcessStream[stream]
-                    else outcome,
-                )
-
-            return original(chunk, on_stream_end=end)
-
-        owner.stream = collect
-        return owner
-
-    async def run():
-        async with stdio_transport(
-            [
-                sys.executable,
-                "-P",
-                str(Path(__file__).with_name("mcp_protocol_child.py")),
-                "split",
-            ],
-            cwd=tmp,
-            env=clean_environment(),
-            timeout_seconds=4,
-            observation=observed,
-            launch=launch,
-        ) as streams:
-            async with ClientSession(*streams) as session:
-                await session.initialize()
-                await session.list_tools()
-
-    try:
-        anyio.run(run)
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("incomplete output collection became transport success")
-    check(
-        observed.result.returncode == 0
-        and observed.terminals[ProcessStream[stream]] is StreamOutcome[terminal],
-        "status and stream completeness conflated",
-    )
-    check(observed.owner.cleanup_status.complete, "terminal fault lost sole owner")
-
-
-def exercise_parser_callback_fault(tmp, fault):
+    root = Path(__file__).resolve().parents[1]
+    w = world(root, tmp)
     observed = TransportObservation()
     marker = OSError("parser callback failed")
+    shutdown_error = OSError("shutdown failed after settling")
+    original_shutdown = OwnedProcess.shutdown
+    stops = []
+    terminals = []
+
+    def shutdown(owner):
+        stops.append(owner)
+        result = original_shutdown(owner)
+        if cleanup_fault:
+            raise shutdown_error
+        return result
 
     class Parser:
         def feed(self, data):
@@ -1879,38 +1646,49 @@ def exercise_parser_callback_fault(tmp, fault):
                 raise marker
 
         def end(self, outcome):
-            if fault == "end":
-                raise marker
+            terminals.append(outcome)
+            raise marker
 
     async def run():
-        async with stdio_transport(
-            [
-                sys.executable,
-                "-P",
-                str(Path(__file__).with_name("mcp_protocol_child.py")),
-                "stderr",
-            ],
-            cwd=tmp,
-            env=clean_environment(),
-            timeout_seconds=4,
+        async with http_transport(
+            w["argv"],
+            port=w["port"],
+            cwd=w["cwd"],
+            env=w["env"],
+            timeout_seconds=35,
+            grace_seconds=HTTP_STOP_GRACE_SECONDS,
+            stop_policy=HTTP_STOP_POLICY,
             observation=observed,
             parser=Parser(),
         ) as streams:
+            check(fault == "end", "failed feed yielded an HTTP session")
             async with ClientSession(*streams) as session:
                 await session.initialize()
                 await session.list_tools()
 
     try:
-        anyio.run(run)
+        with patch.object(OwnedProcess, "shutdown", shutdown):
+            anyio.run(run)
     except OSError as error:
         check(error is marker, "parser failure identity changed")
+        if cleanup_fault:
+            check(
+                error._transaction_secondary == [shutdown_error],
+                "shutdown failure lost",
+            )
     else:
         raise AssertionError(
             "coordinator diagnostic-only callback hid domain parser failure"
         )
     check(
-        observed.owner.cleanup_status.complete and observed.result.returncode == 0,
-        "parser failure and process exit conflated",
+        terminals == ([StreamOutcome.EOF] if fault == "end" else []),
+        "parser finalized unexpectedly",
+    )
+    check(
+        observed.owner.cleanup_status.complete
+        and stops == [observed.owner]
+        and all(observed.terminals.get(s) is StreamOutcome.EOF for s in ProcessStream),
+        "parser failure prevented complete owner cleanup and drain",
     )
 
 
@@ -2091,7 +1869,7 @@ def exercise_partial_reservation(root, tmp):
     )
 
 
-def exercise_hostile_locale(root, tmp, context):
+def exercise_hostile_locale(root, tmp):
     explicit = {
         "LC_ALL": "C",
         "LANG": "C",
@@ -2101,61 +1879,26 @@ def exercise_hostile_locale(root, tmp, context):
     }
     env = clean_environment()
     env.update(explicit)  # Deliberately AFTER cleaning: normal launches strip PYTHON*.
-    observation = TransportObservation()
     text = "привет — 世界"
-    if context == "service":
-        w = world(root, tmp)
-        w["env"] = dict(env, FOOTMAN_BOOTSTRAP_TEST_DIAGNOSTIC="locale")
+    w = world(root, tmp)
+    w["env"] = dict(env, FOOTMAN_BOOTSTRAP_TEST_DIAGNOSTIC="locale")
 
-        async def run():
-            async with client(w) as (session, observed):
-                check(
-                    (await session.list_tools()).tools[0].name
-                    == "run_privileged_command",
-                    "locale discovery failed",
-                )
-                result = await session.call_tool(
-                    "run_privileged_command", {"phase": text}
-                )
-                check(
-                    result.isError and text in result.content[0].text,
-                    "Unicode validation response did not round-trip",
-                )
-            return observed
+    async def run():
+        async with client(w) as (session, observed):
+            check(
+                (await session.list_tools()).tools[0].name == "run_privileged_command",
+                "locale discovery failed",
+            )
+            result = await session.call_tool("run_privileged_command", {"phase": text})
+            check(
+                result.isError and text in result.content[0].text,
+                "Unicode validation response did not round-trip",
+            )
+        return observed
 
-        observation = anyio.run(run)
-        env = w["env"]
-        check(
-            not (tmp / "results").exists(), "invalid Unicode phase reached reservation"
-        )
-    else:
-
-        async def run():
-            async with stdio_transport(
-                [
-                    sys.executable,
-                    "-P",
-                    str(root / "tests/mcp_protocol_child.py"),
-                    "hostile-locale",
-                ],
-                cwd=tmp,
-                env=env,
-                timeout_seconds=5,
-                observation=observation,
-            ) as streams:
-                async with ClientSession(*streams) as session:
-                    await session.initialize()
-                    check(
-                        (await session.list_tools()).tools[0].name == "echo",
-                        "locale peer discovery failed",
-                    )
-                    result = await session.call_tool("echo", {"text": text})
-                    check(
-                        not result.isError and result.content[0].text == text,
-                        "non-ASCII echo corrupted",
-                    )
-
-        anyio.run(run)
+    observation = anyio.run(run)
+    env = w["env"]
+    check(not (tmp / "results").exists(), "invalid Unicode phase reached reservation")
     check(
         all(env[key] == value for key, value in explicit.items()),
         "launch locale overrides lost",
@@ -2172,13 +1915,11 @@ def exercise_hostile_locale(root, tmp, context):
     )
     reserved = [line for line in stderr.splitlines() if line.startswith(p.PREFIX)]
     check(
-        len(reserved) == int(context == "service"),
+        len(reserved) == 1,
         "locale diagnostics collided with provenance",
     )
     check(
-        observation.failure is None
-        and observation.eof_delivered
-        and observation.owner.cleanup_status.complete,
+        not observation.eof_delivered and observation.owner.cleanup_status.complete,
         "locale transport failed or leaked",
     )
     p.write(
@@ -2186,7 +1927,7 @@ def exercise_hostile_locale(root, tmp, context):
         p.canonical(
             {
                 "environment": {key: env[key] for key in explicit},
-                "context": context,
+                "context": "service",
                 "stderr_base64": __import__("base64").b64encode(stderr).decode(),
                 "return_code": observation.result.returncode,
             }

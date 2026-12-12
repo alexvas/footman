@@ -191,7 +191,9 @@ def test_workspace_admission_wait_charges_original_command_deadline(
     assert caught.value is primary and value.deadline == original_deadline == 220
     assert ends == [220] and clock.monotonic() == 107
     assert len(plans) == 1 and not value.owners
-    assert plans[0]["deadline_seconds"] + plans[0]["grace_seconds"] == 113
+    assert (
+        plans[0]["deadline_monotonic"] + plans[0]["grace_seconds"] == original_deadline
+    )
     assert_released(ops)
     before = list(ops.closed)
     contexts[0].__exit__(None, None, None)

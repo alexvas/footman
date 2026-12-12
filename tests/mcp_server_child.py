@@ -1,12 +1,17 @@
 """Same-child test bootstrap. No subprocess, inherited-handle ownership or sys.path injection."""
 
+import _thread
 import argparse
 import ast
 import hashlib
 import importlib.util
 import os
 import runpy
+import select
+import signal
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -255,6 +260,12 @@ def main():
         expected += ["--lifecycle", args.lifecycle]
     p.require(options == expected, "noncanonical bootstrap argv")
     journal = None
+    watcher = None
+    watcher_started = False
+    stop_watch = threading.Event()
+    watch_ready = threading.Event()
+    watch_failures: list[BaseException] = []
+    previous_term = None
     if args.lifecycle:
         lifecycle = support("mcp_lifecycle")
         if os.environ.get("FOOTMAN_BOOTSTRAP_TEST_FAULT") == "journal":
@@ -267,7 +278,6 @@ def main():
         journal = lifecycle.start(
             args.lifecycle, forbidden=[args.expected_origin, service[1]]
         )
-        sys.stdin = lifecycle.borrowed_input(sys.stdin, journal)
     primary = None
     try:
         if journal is not None:
@@ -284,6 +294,41 @@ def main():
             )
         if os.environ.get("FOOTMAN_BOOTSTRAP_TEST_FAULT") == "after-attestation":
             raise RuntimeError("injected failure after complete attestation")
+        if journal is not None:
+            # The bootstrap owns the control protocol, not inherited stdin.
+            # Uvicorn temporarily handles SIGTERM to drain the HTTP service;
+            # its re-delivery then unwinds this bootstrap through the journal.
+            def orderly_exit(_signal, _frame):
+                raise SystemExit(0)
+
+            previous_term = signal.signal(signal.SIGTERM, orderly_exit)
+            control = sys.stdin.buffer
+            deadline = journal.value["service_deadline_monotonic"]
+
+            def watch_control():
+                # Do not signal the main thread until it has recorded the start.
+                watch_ready.wait()
+                try:
+                    while not stop_watch.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        if select.select([control], [], [], min(remaining, 0.05))[0]:
+                            if not os.read(control.fileno(), 4096):
+                                break
+                except BaseException as error:  # noqa: BLE001 - hand off watcher failure and stop the service
+                    watch_failures.append(error)
+                if not stop_watch.is_set():
+                    try:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    except BaseException as error:  # noqa: BLE001 - fall back to the installed Python signal handler
+                        watch_failures.append(error)
+                        _thread.interrupt_main(signal.SIGTERM)
+
+            watcher = threading.Thread(target=watch_control, name="bootstrap-control")
+            watcher.start()
+            watcher_started = True
+            watch_ready.set()
         sys.argv = [args.entrypoint or "footman", *service]
         if args.module:
             runpy.run_module("footman", run_name="__main__", alter_sys=True)
@@ -293,9 +338,39 @@ def main():
         primary = error
         raise
     finally:
+        stop_watch.set()
+        watch_ready.set()
         if journal is not None:
+            from footman.filesystem.cleanup import CleanupFailures
+
             normal_exit = isinstance(primary, SystemExit) and primary.code in (None, 0)
-            journal.finish(None if normal_exit else primary)
+            failure = None if normal_exit else primary
+            try:
+                failures = CleanupFailures(failure)
+                if watcher_started:
+                    assert watcher is not None
+                    failures.run(watcher.join, ordinary=(Exception,))
+
+                def propagate(error: BaseException) -> None:
+                    raise error
+
+                for error in watch_failures:
+                    failures.run(
+                        lambda error=error: propagate(error), ordinary=(Exception,)
+                    )
+                if previous_term is not None:
+                    failures.run(
+                        lambda: signal.signal(signal.SIGTERM, previous_term),
+                        ordinary=(Exception,),
+                    )
+                selected = failures.complete()
+                if selected is not None:
+                    raise selected
+            except BaseException as error:
+                failure = error
+                raise
+            finally:
+                journal.finish(failure)
 
 
 if __name__ == "__main__":

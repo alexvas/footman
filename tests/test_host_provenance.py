@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import shutil
+import signal
 import sys
 import zipfile
 from pathlib import Path
@@ -412,7 +413,7 @@ from host_tests.provenance import verified_session
 
 context = json.loads(CONTEXT)
 fault = FAULT
-original_transport = transport.stdio_transport
+original_transport = transport.http_transport
 
 def injected(*args, **kwargs):
     manifest = p.load(Path(context['expected_origin_path']))
@@ -462,7 +463,7 @@ def injected(*args, **kwargs):
                 assert __import__('hashlib').sha256(p.read(Path(module['expected_path']))).hexdigest() == module['sha256']
     return original_transport(*args, **kwargs)
 
-transport.stdio_transport = injected
+transport.http_transport = injected
 
 async def scenario(observed):
     async with verified_session(context, Path(CONFIG), observed) as session:
@@ -497,7 +498,7 @@ def test_probe():
             'acquired': observed.owner is not None,
             'cleanup_complete': None if observed.owner is None else observed.owner.cleanup_status.complete,
             'returncode': None if observed.result is None else observed.result.returncode,
-            'eof': observed.eof_delivered,
+            'eof': all(observed.terminals.get(stream) is transport.StreamOutcome.EOF for stream in transport.ProcessStream),
             'stderr': bytes(observed.stderr_tail).decode('utf-8', 'replace'),
         }))
     if primary is not None:
@@ -550,9 +551,11 @@ def test_probe():
         assert retained["argv"][:2] == [str(value.python), "-P"]
         assert "--lifecycle" not in retained["argv"]
         assert "SHADOW_SOURCE_EXECUTED" not in observed["stderr"]
-        assert observed["eof"] and observed["returncode"] == 0
+        assert observed["eof"] and observed["returncode"] == -signal.SIGTERM
     elif fault in {"child-after-attestation", "assertion-mutated-during"}:
-        assert (observed["returncode"] != 0) == (fault == "child-after-attestation")
+        assert observed["returncode"] == (
+            1 if fault == "child-after-attestation" else -signal.SIGTERM
+        )
         assert evidence.is_file(), result
     else:
         assert not evidence.exists(), result
@@ -592,10 +595,10 @@ def test_command_execution_and_cleanup_fit_original_envelope(
         value._command(["synthetic"])
     assert len(observed) == 1 and not value.owners
     plan = observed[0]
-    assert plan["deadline_seconds"] + plan["grace_seconds"] == remaining
+    assert plan["deadline_monotonic"] + plan["grace_seconds"] == value.deadline
     assert 0 < plan["grace_seconds"] <= 5
     if remaining > 10:
-        assert plan["deadline_seconds"] > remaining - 10
+        assert plan["deadline_monotonic"] > value.deadline - 10
 
 
 def test_missing_python_prerequisite_is_a_real_failure(
@@ -796,7 +799,7 @@ def test_persisted_set_validation_is_not_satisfied_by_malformed_evidence(
     elif fault == "extra":
         payload["unexpected"] = 1
     elif fault == "wrong-argv":
-        payload["argv"].insert(-3, "--lifecycle")
+        payload["argv"].insert(-5, "--lifecycle")
     elif fault == "digest":
         payload["wheel_sha256"] = "0" * 64
     elif fault == "source":

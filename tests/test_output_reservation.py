@@ -41,6 +41,7 @@ def config(tmp_path):
     return validate_configuration(
         {
             "version": 1,
+            "port": 8765,
             "repository": "repository",
             "container_start_argv": [
                 "docker",

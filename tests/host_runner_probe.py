@@ -10,6 +10,7 @@ import hashlib
 import os
 import shlex
 import sys
+import tomllib
 import uuid
 from pathlib import Path
 
@@ -311,6 +312,8 @@ def run():
         environment["FOOTMAN_STUB_IMAGE_MAP"] = str(records / "images-after.json")
     if fault == "child-after-attestation":
         environment["FOOTMAN_BOOTSTRAP_TEST_FAULT"] = "after-attestation"
+    port = tomllib.loads(p.read(config).decode())["port"]
+    p.require(type(port) is int and 1 <= port <= 65535, "invalid configured port")
     argv = [
         sys.executable,
         "-P",
@@ -321,7 +324,7 @@ def run():
         context["server_script"],
         "--",
         "--config",
-        os.environ["FOOTMAN_HOST_CONTRACT_CONFIG"],
+        str(config),
     ]
     evidence = Path(context["provenance_evidence_path"])
     p.require("--lifecycle" not in argv, "host service used nested-relocated argv")
@@ -329,11 +332,14 @@ def run():
     primary = None
 
     async def scenario():
-        async with transport.stdio_transport(
+        async with transport.http_transport(
             argv,
+            port=port,
             cwd=context["neutral_cwd"],
             env=environment,
-            timeout_seconds=20,
+            timeout_seconds=35,
+            grace_seconds=transport.HTTP_STOP_GRACE_SECONDS,
+            stop_policy=transport.HTTP_STOP_POLICY,
             parser=parser,
             observation=observation,
         ) as streams:

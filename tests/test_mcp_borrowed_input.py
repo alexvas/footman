@@ -1,117 +1,170 @@
-"""Real SDK cancellation must settle without EOF on inherited input."""
+"""Independent bootstrap control-input deadline."""
 
-import os
+import sys
 import threading
-import time
+from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
 
 import anyio
 import pytest
-from mcp import types
-from mcp.server.stdio import stdio_server
-from mcp.shared.message import SessionMessage
 
-from footman.filesystem.descriptors import OwnedDescriptor
-from footman.filesystem.operations import PosixDescriptorOps
-from footman.server import BorrowedText
+from tests import mcp_lifecycle
+from tests import mcp_server_child as child
 
 
-@pytest.mark.parametrize("lifecycle", [False, True])
-@pytest.mark.parametrize("partial", [b"", b"partial frame", b"\xc3"])
-@pytest.mark.sleepy
-def test_sdk_stdout_failure_joins_reader_with_stdin_still_open(
-    partial, lifecycle, monkeypatch
+@pytest.mark.parametrize(
+    "boundary", ["start", "join", "interrupted-join", "select", "read", "signal"]
+)
+def test_control_watcher_failure_still_restores_signal_and_finishes_journal(
+    monkeypatch, tmp_path, boundary
 ):
-    ops = PosixDescriptorOps()
-    read_fd, write_fd = os.pipe()
-    reader = OwnedDescriptor(ops, read_fd, label="test inherited input")
-    writer = OwnedDescriptor(ops, write_fd, label="test client input")
-    released = threading.Event()
-    entered = threading.Event()
+    calls = []
+    failure = (
+        KeyboardInterrupt("join")
+        if boundary == "interrupted-join"
+        else RuntimeError(boundary)
+    )
+    previous = object()
+    watcher_fault = boundary in {"select", "read", "signal"}
+    control = SimpleNamespace(fileno=lambda: 123)
+    stop_requested = threading.Event()
+    handler = None
 
-    class Input(BorrowedText):
-        def _readline(self, fd):
-            entered.set()
-            return super()._readline(fd)
+    def request_stop(signum):
+        assert signum == child.signal.SIGTERM
+        stop_requested.set()
 
-    class Output:
-        async def write(self, text):
-            raise OSError("stdout failure")
+    def kill(pid, signum):
+        calls.append("kill")
+        if boundary == "signal":
+            raise failure
+        request_stop(signum)
 
-        async def flush(self):
-            raise AssertionError("flush after failed write")
+    def fallback(signum):
+        calls.append("fallback")
+        request_stop(signum)
 
-    def rescue():
-        # Keep a broken implementation from hanging the test runner. This is
-        # not success: the assertion below requires cleanup before this fires.
-        released.set()
-        os.write(writer.fd, b"\n")
+    def poll(*args):
+        if boundary == "select":
+            raise failure
+        return ([control], [], [])
 
-    timer = threading.Timer(2, rescue)
-    try:
-        if partial:
-            os.write(writer.fd, partial)
-        stream = os.fdopen(reader.fd, "rb", closefd=False)
-        try:
-            deadline = time.monotonic() + 30
-            if lifecycle:
-                from tests import mcp_lifecycle
+    def read(*args):
+        if boundary == "read":
+            raise failure
+        return b""
 
-                actual_reader = mcp_lifecycle.DeadlineReader
+    def set_signal(signum, new_handler):
+        nonlocal handler
+        assert signum == child.signal.SIGTERM
+        calls.append("restore" if new_handler is previous else "install")
+        handler = new_handler
+        return previous
 
-                class LifecycleReader(actual_reader):
-                    def readline(self):
-                        entered.set()
-                        return super().readline()
+    class Watcher:
+        def __init__(self, *, target, name):
+            self.thread = threading.Thread(target=target, name=name, daemon=True)
 
-                monkeypatch.setattr(mcp_lifecycle, "DeadlineReader", LifecycleReader)
-                inherited = mcp_lifecycle.borrowed_input(
-                    SimpleNamespace(buffer=stream),
-                    SimpleNamespace(value={"service_deadline_monotonic": deadline}),
-                )
-                borrowed = BorrowedText(inherited.buffer)
-            else:
-                borrowed = Input(stream)
+        def start(self):
+            calls.append("start")
+            if boundary == "start":
+                raise failure
+            if watcher_fault:
+                self.thread.start()
 
-            async def exercise():
-                async with stdio_server(
-                    stdin=cast(anyio.AsyncFile[str], borrowed),
-                    stdout=cast(anyio.AsyncFile[str], Output()),
-                ) as (_, outgoing):
-                    while not entered.is_set():
-                        await anyio.sleep(0.001)
-                    # Allow several empty polls before provoking SDK failure.
-                    await anyio.sleep(0.12)
-                    await outgoing.send(
-                        SessionMessage(
-                            types.JSONRPCMessage(
-                                types.JSONRPCNotification(jsonrpc="2.0", method="test")
-                            )
-                        )
-                    )
-                    await anyio.sleep_forever()
+        def join(self):
+            calls.append("join")
+            assert stopped.is_set()
+            if not watcher_fault:
+                raise failure
+            self.thread.join(timeout=2)
+            assert not self.thread.is_alive()
 
-            timer.start()
-            with pytest.raises(ExceptionGroup, match="unhandled errors") as caught:
-                anyio.run(exercise)
-            assert "stdout failure" in repr(caught.value)
-            assert not released.is_set(), "cleanup waited for the blocked input reader"
-            assert not stream.closed
-            assert not borrowed.eof_seen
-            if lifecycle:
-                assert inherited.buffer.deadline == deadline
-                assert time.monotonic() < deadline
-            os.fstat(writer.fd)
-        finally:
-            timer.cancel()
-            timer.join()
-            stream.close()  # closefd=False: the descriptor owner alone releases.
-    finally:
-        try:
-            reader.close()
-        finally:
-            writer.close()
+    def run_path(*args, **kwargs):
+        calls.append("service")
+        if watcher_fault:
+            assert ready.is_set()
+            assert stop_requested.wait(2), "watcher did not request service stop"
+            handler(child.signal.SIGTERM, None)
+        raise SystemExit(0)
+
+    stopped = child.threading.Event()
+    ready = child.threading.Event()
+    events = iter((stopped, ready))
+    provenance = SimpleNamespace(
+        require=lambda condition, message: None,
+        load=lambda path: {"context": "wheel", "entrypoint": {}},
+        manifest_set=lambda manifest: None,
+        verify=lambda manifest: (),
+        emit=lambda entries, stream: None,
+    )
+    journal = mcp_lifecycle.Journal({"service_deadline_monotonic": 100})
+    journal.owner = SimpleNamespace(close=lambda: calls.append("close-journal"))
+    journal.parent = SimpleNamespace(close=lambda: calls.append("close-parent"))
+    monkeypatch.setattr(
+        mcp_lifecycle.Journal, "publish", lambda self, state: calls.append(state)
+    )
+    modules = {
+        "mcp_provenance": provenance,
+        "mcp_lifecycle": SimpleNamespace(start=lambda *a, **kw: journal),
+    }
+    monkeypatch.setattr(child, "support", modules.__getitem__)
+    monkeypatch.setattr(child, "validate_launcher", lambda *a: None)
+    monkeypatch.setattr(child, "publication_gate", lambda *a: None)
+    monkeypatch.setattr(child, "install_test_faults", lambda: None)
+    monkeypatch.setattr(
+        child, "threading", SimpleNamespace(Thread=Watcher, Event=lambda: next(events))
+    )
+    monkeypatch.setattr(
+        child,
+        "signal",
+        SimpleNamespace(SIGTERM=child.signal.SIGTERM, signal=set_signal),
+    )
+    monkeypatch.setattr(child, "runpy", SimpleNamespace(run_path=run_path))
+    monkeypatch.setattr(child, "time", SimpleNamespace(monotonic=lambda: 99))
+    monkeypatch.setattr(child, "select", SimpleNamespace(select=poll))
+    monkeypatch.setattr(
+        child, "os", SimpleNamespace(environ={}, read=read, kill=kill, getpid=lambda: 1)
+    )
+    monkeypatch.setattr(child, "_thread", SimpleNamespace(interrupt_main=fallback))
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=control))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bootstrap",
+            "--expected-origin",
+            str(tmp_path / "origin"),
+            "--entrypoint",
+            str(Path(sys.prefix) / "bin/footman"),
+            "--lifecycle",
+            str(tmp_path / "lifecycle"),
+            "--",
+            "--config",
+            str(tmp_path / "config"),
+        ],
+    )
+
+    with pytest.raises(type(failure)) as caught:
+        child.main()
+    assert caught.value is failure
+    service = [] if boundary == "start" else ["service"]
+    if watcher_fault:
+        service.append("kill")
+        if boundary == "signal":
+            service.append("fallback")
+    if boundary != "start":
+        service.append("join")
+    assert calls == [
+        "install",
+        "start",
+        *service,
+        "restore",
+        "close-journal",
+        "close-parent",
+    ]
+    assert journal.finished
+    assert stopped.is_set()
 
 
 def test_lifecycle_polling_keeps_original_deadline(monkeypatch):

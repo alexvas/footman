@@ -27,6 +27,7 @@ from tests import acceptance_build_support as build
 from tests import mcp_contract_support as primitives
 from tests import mcp_provenance as p
 from tests.mcp_attribution_support import dist_identity
+from tests.mcp_transport import loopback_port
 
 SUPPORT = (
     *p.SUPPORT_FILES,
@@ -360,7 +361,7 @@ def prepare_case(worker, tmp, *, mutable=False):
     actual = dict(example)
     for name in ("repository", "snapshot_directory", "output_dir"):
         actual[name] = relocated_paths[name]
-    actual.update(timeout_seconds=10, cleanup_grace_seconds=2)
+    actual.update(port=loopback_port(), timeout_seconds=10, cleanup_grace_seconds=2)
     if not (actual["container_start_argv"] == example["container_start_argv"]):
         raise AssertionError(
             "verification failed: actual['container_start_argv'] == example['container_start_argv']"
@@ -442,7 +443,7 @@ def prepare_case(worker, tmp, *, mutable=False):
         "journal_path": lifecycle["journal_path"],
         "lifecycle_binding": lifecycle,
         "calls": [{}, {"phase": "relocated_2"}],
-        "transport_deadline_monotonic": launched + 65,
+        "transport_deadline_monotonic": lifecycle["service_deadline_monotonic"] + 15,
     }
     request_path = tmp / "request.json"
     p.write(request_path, p.canonical(request))
@@ -464,6 +465,7 @@ def prepare_case(worker, tmp, *, mutable=False):
         "docker_wrapper_bytes_base64": base64.b64encode(wrapper.encode()).decode(),
         "docker_wrapper_sha256": hashlib.sha256(wrapper.encode()).hexdigest(),
         "request": request,
+        "outer_deadline_monotonic": launched + 90,
         "request_path": request_path,
         "env": env,
         "neutral": neutral,
@@ -591,7 +593,7 @@ def run_resources(scratch):
 
 
 def reconcile(case, *, no_launch=False, observed_incarnation=None):
-    deadline = case["request"]["transport_deadline_monotonic"]
+    deadline = case["outer_deadline_monotonic"]
     record = journal(case)
     journal_record = record
     if record is None and observed_incarnation is not None:
@@ -730,8 +732,8 @@ def run_helper(case):
     stream_calls = 0
     with OwnedProcess.launch(
         case["argv"],
-        deadline_seconds=case["request"]["transport_deadline_monotonic"]
-        - time.monotonic(),
+        # Leave time for the helper wrapper's own cleanup and reconciliation.
+        deadline_monotonic=case["outer_deadline_monotonic"] - 7,
         grace_seconds=2,
         capture_limit=0,
         popen_kwargs={"cwd": str(case["neutral"]), "env": case["env"]},
@@ -751,8 +753,10 @@ def run_helper(case):
         )
     accepted = False
     value = None
-    if result.returncode == 0 and all(
-        outcomes.get(s.name) == "EOF" for s in ProcessStream
+    if (
+        not result.timed_out
+        and result.returncode == 0
+        and all(outcomes.get(s.name) == "EOF" for s in ProcessStream)
     ):
         try:
             raw = bytes(data[ProcessStream.STDOUT])
@@ -792,6 +796,7 @@ def run_helper(case):
         "helper_attempted": True,
         "result": value,
         "helper_status": result.returncode,
+        "helper_wrapper_expired": result.timed_out,
         "helper_stream_calls": stream_calls,
         "helper_stream_outcomes": outcomes,
         "helper_stdout_base64": base64.b64encode(data[ProcessStream.STDOUT]).decode(),
@@ -1133,7 +1138,7 @@ def loss_collection(case, collect):
     thread = None
     owner = OwnedProcess.launch(
         case["argv"],
-        deadline_seconds=70,
+        deadline_monotonic=case["outer_deadline_monotonic"] - 7,
         grace_seconds=2,
         capture_limit=0,
         popen_kwargs={"cwd": str(case["neutral"]), "env": case["env"]},
@@ -1332,13 +1337,9 @@ def exercise_loss(worker, tmp, stage):
                 # service/settlement budget. The actual fixture is already absent.
                 probe = {
                     **case,
-                    "request": {
-                        **case["request"],
-                        "transport_deadline_monotonic": min(
-                            case["request"]["transport_deadline_monotonic"],
-                            time.monotonic() + 0.02,
-                        ),
-                    },
+                    "outer_deadline_monotonic": min(
+                        case["outer_deadline_monotonic"], time.monotonic() + 0.02
+                    ),
                 }
                 with patch(
                     __name__ + ".incarnation", return_value="R"
@@ -1433,8 +1434,13 @@ def exercise_request_rejection(root, tmp, fault):
         "journal_path": binding["journal_path"],
         "lifecycle_binding": dict(binding),
         "calls": [],
-        "transport_deadline_monotonic": now + 65,
+        "transport_deadline_monotonic": now + 75,
     }
+    p.write(tmp / "lifecycle.json", p.canonical(binding))
+    p.write(request, p.canonical(value))
+    client.validate_request(p, request, support)
+    request.unlink()
+    (tmp / "lifecycle.json").unlink()
     if fault == "missing":
         value.pop("config_path")
     elif fault == "unknown":
@@ -1495,7 +1501,7 @@ def exercise_request_rejection(root, tmp, fault):
 
     with (
         patch.object(OwnedProcess, "launch", factory),
-        patch.object(mcp_transport, "stdio_transport", factory),
+        patch.object(mcp_transport, "http_transport", factory),
         patch.object(client, "load_support", return_value=p),
         patch.object(
             sys,

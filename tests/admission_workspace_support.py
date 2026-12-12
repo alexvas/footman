@@ -197,7 +197,8 @@ def run_case(tmp_path, tmp_path_factory, monkeypatch, admission, bound, case):
                     assert caught.value is primary and value.deadline == original == 220
                     assert len(plans) == 1 and not value.owners
                     assert (
-                        plans[0]["deadline_seconds"] + plans[0]["grace_seconds"] == 113
+                        plans[0]["deadline_monotonic"] + plans[0]["grace_seconds"]
+                        == original
                     )
                     assert clock is not None and clock.monotonic() == 107 and busy
                     assert ends == [220, 220]

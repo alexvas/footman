@@ -1,18 +1,21 @@
-"""Stdio MCP integration; inherited OS streams remain runtime-owned."""
+"""Loopback HTTP MCP integration and retained dispatch results."""
 
 from __future__ import annotations
 
 import json
 import logging
-import os
-import select
 import sys
-from typing import Any, BinaryIO, cast
+from collections.abc import Callable, Coroutine
+from typing import Any
 
 import anyio
+import uvicorn
 from mcp import types
 from mcp.server.lowlevel import Server
-from mcp.server.stdio import stdio_server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
+from starlette.routing import Route
 
 from footman.configuration import ConfiguredApplication, validate_request
 from footman.filesystem.cleanup import CleanupFailures
@@ -21,7 +24,7 @@ from footman.results import PublicationError, RetainedRun, _error
 
 TOOL_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {"phase": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"}},
+    "properties": {"phase": {"type": "string", "pattern": "^[A-Za-z0-9_-]{3,20}$"}},
     "additionalProperties": False,
 }
 
@@ -34,93 +37,6 @@ def diagnostic(message: str) -> str:
 class DiagnosticFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         return diagnostic(super().format(record))
-
-
-class BorrowedText:
-    """UTF-8 async facade with no handle acquisition or release authority."""
-
-    def __init__(self, buffer: BinaryIO) -> None:
-        self.buffer = buffer
-        self.eof_seen = False
-        self._pending = bytearray()
-
-    def __aiter__(self) -> BorrowedText:
-        return self
-
-    async def __anext__(self) -> str:
-        try:
-            fd = self.buffer.fileno()
-        except OSError, AttributeError:
-            # Non-descriptor adapters (including test deadline readers) retain
-            # their own read semantics. Actual inherited input uses polling.
-            data = await anyio.to_thread.run_sync(self.buffer.readline)
-        else:
-            data = await anyio.to_thread.run_sync(self._readline, fd)
-        if not data:
-            self.eof_seen = True
-            raise StopAsyncIteration
-        return data.decode("utf-8")
-
-    def _readline(self, fd: int) -> bytes:
-        # No acquisition, flag changes or release: the runtime owns fd. Poll
-        # before raw reads so buffered readline cannot wait for a missing LF.
-        # Keep the worker joined; cancellation is observed within one poll.
-        while True:
-            anyio.from_thread.check_cancelled()
-            newline = self._pending.find(b"\n")
-            if newline >= 0:
-                data = bytes(self._pending[: newline + 1])
-                del self._pending[: newline + 1]
-                return data
-            if not select.select([fd], [], [], 0.05)[0]:
-                continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                data = bytes(self._pending)
-                self._pending.clear()
-                return data
-            self._pending.extend(chunk)
-
-    async def write(self, text: str) -> None:
-        data = text.encode("utf-8")
-
-        try:
-            fd = self.buffer.fileno()
-        except OSError, AttributeError:
-            fd = None
-
-        def perform() -> None:
-            remaining = memoryview(data)
-            while remaining:
-                anyio.from_thread.check_cancelled()
-                if fd is None:
-                    written = self.buffer.write(remaining)
-                else:
-                    # Sole protocol writer; a writable pipe can accept up to
-                    # PIPE_BUF bytes without blocking. Never alter inherited
-                    # descriptor flags or enqueue bytes in a buffered stream.
-                    if not select.select([], [fd], [], 0.05)[1]:
-                        continue
-                    written = os.write(fd, remaining[: select.PIPE_BUF])
-                if written is None or written <= 0:
-                    raise OSError("inherited protocol stdout made no progress")
-                remaining = remaining[written:]
-
-        await anyio.to_thread.run_sync(perform)
-
-    async def flush(self) -> None:
-        try:
-            self.buffer.fileno()
-        except OSError, AttributeError:
-            await anyio.to_thread.run_sync(self.buffer.flush)
-        else:
-            # Descriptor writes above are unbuffered; there is nothing owned
-            # by this facade to flush. Do not flush a borrowed runtime buffer.
-            await anyio.lowlevel.checkpoint()
-
-    async def aclose(self) -> None:
-        # Scoped SDK/memory tasks are closed by their own contexts, not here.
-        return None
 
 
 def execute(
@@ -208,23 +124,51 @@ def create_server(application: ConfiguredApplication) -> Server:
     return server
 
 
-async def run(application: ConfiguredApplication) -> None:
-    server = create_server(application)
-    borrowed_input = BorrowedText(sys.stdin.buffer)
-    stdin = cast(anyio.AsyncFile[str], borrowed_input)
-    stdout = cast(anyio.AsyncFile[str], BorrowedText(sys.stdout.buffer))
-    try:
-        async with stdio_server(stdin=stdin, stdout=stdout) as (incoming, outgoing):
-            await server.run(incoming, outgoing, server.create_initialization_options())
-    except* anyio.ClosedResourceError, anyio.BrokenResourceError:
-        # The SDK may finish a shielded accepted request after its session's
-        # response memory stream has closed. EOF is independently observed;
-        # unrelated failures and process-control interruptions still propagate.
-        if not borrowed_input.eof_seen:
-            raise
+HTTP_DRAIN_TIMEOUT_SECONDS = 5
 
 
-def serve(application: ConfiguredApplication) -> int:
+async def run_http(application: ConfiguredApplication, port: int) -> None:
+    manager = StreamableHTTPSessionManager(
+        create_server(application),
+        security_settings=TransportSecuritySettings(
+            enable_dns_rebinding_protection=False
+        ),
+    )
+
+    class MCPEndpoint:
+        async def __call__(self, scope, receive, send) -> None:
+            await manager.handle_request(scope, receive, send)
+
+    app = Starlette(
+        routes=[Route("/mcp", MCPEndpoint())],
+        lifespan=lambda _app: manager.run(),
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            log_config=None,
+            log_level="info",
+            access_log=False,
+            proxy_headers=False,
+            ws="none",
+            lifespan="on",
+            timeout_graceful_shutdown=HTTP_DRAIN_TIMEOUT_SECONDS,
+        )
+    )
+    await server.serve()
+    if not server.started:
+        raise RuntimeError("HTTP service did not start")
+
+
+def serve_http(application: ConfiguredApplication, port: int) -> int:
+    return _serve(run_http, application, port)
+
+
+def _serve[**P](
+    runner: Callable[P, Coroutine[Any, Any, None]], *args: P.args, **kwargs: P.kwargs
+) -> int:
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(DiagnosticFormatter("%(levelname)s: %(message)s"))
     root = logging.getLogger()
@@ -232,7 +176,11 @@ def serve(application: ConfiguredApplication) -> int:
     root.handlers = [handler]
     primary: BaseException | None = None
     try:
-        anyio.run(run, application)
+
+        async def invoke() -> None:
+            await runner(*args, **kwargs)
+
+        anyio.run(invoke)
     except BaseException as error:  # noqa: BLE001 - retain interruption while restoring logging and closing handler
         primary = error
     finally:

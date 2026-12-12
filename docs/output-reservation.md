@@ -22,9 +22,10 @@ they contain braces. Relative templates resolve against the operator TOML's
 directory, never the client's cwd. See [configuration.md](configuration.md) and
 [the example](../examples/footman.toml).
 
-A phase is required when its placeholder occurs, and must be a nonempty
-`[A-Za-z0-9_-]+` string. It only organizes output, never selects a command. A
-supplied phase is retained as metadata even when the template does not use it.
+A phase is required when its placeholder occurs. If supplied, it must match
+`[A-Za-z0-9_-]{3,20}` (3–20 ASCII characters). It organizes output and never
+selects a command. A supplied phase is retained as metadata even when the
+template does not use it.
 
 Shared parents may already exist; their modes are not changed. Missing parents
 are created with mode `0700`. The final run directory is created exclusively

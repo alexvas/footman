@@ -1,5 +1,7 @@
 # Operator-owned configuration, loaded once at startup; restart after edits.
 version = 1
+# Required IPv4 loopback listener port; changes apply on restart.
+port = 8765
 # Relative host paths resolve against THIS FILE's directory, never caller cwd.
 repository = "repository"
 snapshot_directory = "snapshots"
@@ -7,6 +9,7 @@ snapshot_directory = "snapshots"
 # {utc_datetime} is recommended for repeat use, but collisions still fail.
 # Static results/once or results/{phase} are valid: existing destinations
 # make subsequent runs fail; no overwrite, renaming or automatic retry.
+# A {phase} placeholder requires a 3–20 character ASCII phase label.
 output_dir = "results/{phase}/{utc_datetime}"
 
 # Prepare the image yourself. It must supply the command, a long-running main

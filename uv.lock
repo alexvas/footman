@@ -197,6 +197,8 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.optional-dependencies]
@@ -213,7 +215,9 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = "==8.4.2" },
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = "==3.8.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.17.1" },
+    { name = "starlette", specifier = "==1.10.0" },
     { name = "ty", marker = "extra == 'dev'", specifier = "==0.0.73" },
+    { name = "uvicorn", specifier = "==0.54.0" },
 ]
 provides-extras = ["dev"]
 

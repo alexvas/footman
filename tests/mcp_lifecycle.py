@@ -172,13 +172,6 @@ def start(path, *, forbidden=()):
     return journal
 
 
-class BorrowedInput:
-    def __init__(self, original, journal):
-        self.buffer = DeadlineReader(
-            original.buffer, journal.value["service_deadline_monotonic"]
-        )
-
-
 class DeadlineReader:
     def __init__(self, borrowed, deadline):
         self.borrowed = borrowed
@@ -208,7 +201,3 @@ class DeadlineReader:
         line, _, rest = self.pending.partition(b"\n")
         self.pending[:] = rest
         return bytes(line) + b"\n"
-
-
-def borrowed_input(original, journal):
-    return BorrowedInput(original, journal)

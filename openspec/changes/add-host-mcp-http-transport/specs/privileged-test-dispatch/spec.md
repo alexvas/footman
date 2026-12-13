@@ -667,6 +667,7 @@ flowchart TD
 #### Scenario: One fixed reconciliation deadline
 - **WHEN** Footman holds admission and is about to inspect resources at startup or before admitted dispatch
 - **THEN** it starts one fixed five-second monotonic allowance, with no TOML setting, shared by enumeration, ownership checks, removal, absence confirmation and local helper settlement; no resource or helper starts a fresh allowance
+- **AND** enforcement is cooperative and best effort: an in-flight filesystem call is not forcibly interrupted. A dedicated traversal mutex serializes directory scans, and lock acquisition uses the remaining allowance. On expiry, report failed reconciliation, start no further cleanup work in that pass, and proceed to startup or dispatch without retaining admission because of the failure
 - **AND** this allowance neither consumes the admitted run's `timeout_seconds` nor extends any prior run's cleanup budget. Queued requests' `admission_timeout_seconds` continue to elapse while the mutex is held
 
 #### Scenario: Reconciliation cannot remove a prior resource

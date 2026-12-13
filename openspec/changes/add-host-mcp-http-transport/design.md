@@ -180,16 +180,20 @@ flowchart TD
     N --> W
     W -->|Admission deadline expires| T[Publish admission timeout without Docker]
     W -->|Acquired| S[Capture snapshot]
-    S --> C[Run configured command]
-    C --> K[Observe cleanup within existing bounds]
-    K -->|Cleanup unresolved at cutoff| B[Publish unresolved-resource report without awaiting settlement]
+    S --> D[Attempt Docker startup]
+    D -->|Startup succeeds| C[Run configured command]
+    D -->|Startup fails and creation remains unproven| F[Attempt publication of startup failure and preserve pending ownership]
+    F -->|Local execution and cleanup helpers settle| U[Release mutex without awaiting container absence]
+    D -->|Other startup failure| K[Observe cleanup within existing bounds]
+    C --> K
+    K -->|Known container removal unconfirmed at cutoff| B[Publish unresolved-resource report without awaiting settlement]
     B --> H[Keep mutex with existing cleanup owner and continuation]
     K -->|Cleanup settled| O[Publish outcome]
-    O --> U[Release mutex]
-    H -->|Cleanup later confirmed| U
+    O --> X[Release mutex]
+    H -->|Container absence and helper settlement confirmed| X
 ```
 
-The diagram expands the admitted execution path and the two admission outcomes. Validation or reservation failure stops before the mutex. An admitted failure still follows the applicable cleanup and publication paths; the publication node includes reporting publication failure, not just successful writes. If removal cannot be confirmed by the cleanup cutoff, publish the unresolved-resource report within the existing bounds and make the result available to the first caller without waiting for later cleanup settlement. Publication can finish while admission remains closed. Later cleanup confirmation permits release after the publication attempt has finished; it does not rewrite the report. Neither result delivery nor client disconnect controls mutex release. The unresolved branch does not renew the cleanup budget.
+The diagram expands the admitted execution path and the two admission outcomes. Validation or reservation failure stops before the mutex. An admitted failure still follows the applicable cleanup and publication paths; the publication node includes reporting publication failure, not just successful writes. If removal of a known container cannot be confirmed by the cleanup cutoff, publish the unresolved-resource report within the existing bounds and make the result available to the first caller without waiting for later cleanup settlement. Publication can finish while admission remains closed. Later confirmation of container absence and settlement of the existing cleanup and execution helper owners permits release after the publication attempt has finished. A retained snapshot alone does not block admission: it remains on disk, is not counted as deleted, and is not removed by the late admission-release path; a later admitted run may reconcile it before dispatch. Late settlement does not rewrite the report. Neither result delivery nor client disconnect controls mutex release. The unresolved branch does not renew the cleanup budget.
 
 The operator sets the admission wait budget with the optional top-level TOML key `admission_timeout_seconds`, alongside `timeout_seconds` and `cleanup_grace_seconds`. Approved default:
 
@@ -199,7 +203,74 @@ admission_timeout_seconds = 300
 
 The setting must be finite and strictly positive. Omitting `admission_timeout_seconds` applies the approved 300-second default to otherwise valid configurations that supply the required `port`. This default does not allow pre-change configurations to start unchanged. It does not change the execution or cleanup allowances.
 
-Progress announces a reserved run, not admission to Docker or a published result. Start the admission budget when waiting begins; it is not part of the execution budget and is not renewed. If it expires, do not capture a snapshot or invoke Docker for that run; publish an admission-timeout outcome with `return_code: null` in the reserved directory. Do not release the mutex while cleanup of an admitted run is unresolved: retain the active cleanup owner and continuation, and let waiters reach their own deadlines. Client disconnect does not release the mutex, cancel a queued wait, or replay accepted work. Reservation and early progress do not guarantee a launch: if admission stays closed through a disconnected waiter’s original deadline, retain its `admission_timed_out` report without snapshot capture or Docker activity, and do not dispatch it when admission later reopens.
+Progress announces a reserved run, not admission to Docker or a published result. Start the admission budget when waiting begins; it is not part of the execution budget and is not renewed. If it expires, do not capture a snapshot or invoke Docker for that run; publish an admission-timeout outcome with `return_code: null` in the reserved directory. If removal of a known container is unconfirmed, retain the mutex with the active cleanup owner and continuation, and let waiters reach their own deadlines. After failed startup with creation unproven, release admission after the publication attempt and local helper settlement, without waiting for proof of container absence. Client disconnect does not release the mutex, cancel a queued wait, or replay accepted work. Reservation and early progress do not guarantee a launch: if admission stays closed through a disconnected waiter’s original deadline, retain its `admission_timed_out` report without snapshot capture or Docker activity, and do not dispatch it when admission later reopens.
+
+### Reconcile orphaned resources and previous-run leftovers
+
+```mermaid
+flowchart TD
+    A[Server startup before accepting requests] --> M[Acquire server admission mutex]
+    M --> R[Bounded resource reconciliation]
+    B[Incoming request] --> L{Admission acquired?}
+    L -->|Deadline expired| T[Publish admission timeout without reconciliation]
+    L -->|Yes, hold mutex| R
+    R --> I{Valid ownership on this OS and verified resource identity?}
+    I -->|No| N[Leave untouched]
+    I -->|Yes| C{Different boot, confirmed inactive PID,<br/>or current server's settled previous run?}
+    C -->|No or uncertain| N
+    C -->|Yes| P{Container creation settled or never submitted?}
+    P -->|Unproven| W
+    P -->|Yes| D{Associated container absence confirmed?}
+    D -->|Not yet| E[Attempt container removal and confirm absence]
+    E -->|Confirmed absent| S[Remove verified snapshot if present]
+    D -->|Yes, including snapshot-only leftovers| S
+    E -->|Failed or unconfirmed| W[Keep associated snapshot and emit diagnostics]
+    S -->|Removal failed| W
+    S -->|Done| F{More candidates within allowance?}
+    N --> F
+    W --> F
+    F -->|Yes| I
+    F -->|No| G{Entry point}
+    G -->|Startup| U[Release server admission mutex]
+    U --> H[Start accepting requests]
+    G -->|Admitted request| J[Dispatch new run under the same mutex]
+```
+
+If the reconciliation allowance expires, report incomplete reconciliation and take the same exit to startup or dispatch; do not start further cleanup work. Prior reports remain unchanged on every path.
+
+Deploy one Footman server per host; MCP clients may run in separate containers. All Docker launch, presence checks and removal for Footman resources must use the same local daemon and data store, including across Footman restarts. Restarting `dockerd` with its data store preserved is supported; changing the daemon or replacing its store while any Footman resources still require cleanup is unsupported. The operator is responsible for this deployment invariant. Before switching daemons or replacing the store, stop accepting new runs and finish cleanup against the original daemon and store. If the original store is already unavailable, keep Footman stopped for the affected deployment until the operator resolves the outstanding resources manually; preserve the old snapshots and ownership records in the meantime. Neither an unchanged socket path nor an empty query proves continuity. Footman does not detect daemon or store replacement and has no operator mismatch flag. The server identifies each resource owner by the stable OS installation UUID, the OS boot UUID, and the head Footman server PID. Add a per-run UUIDv7 encoded in lowercase Crockford Base32. Put the composite ID on containers as Docker labels and in Footman-controlled metadata outside each snapshot directory. Keep the output/report identity distinct from the resource ownership ID. No PID namespace identifier or process start timestamp is needed under this deployment contract; reuse of a PID in the same boot is not distinguished.
+
+At container creation, insert exactly one Footman-owned `--label=io.footman.resource-owner=<composite-id>` as the last Docker option immediately before `--`. Substitute the configured image ID literally and preserve every operator option and command argument verbatim and in order. Startup validates the operator template before any injection: ordinary operator labels are allowed, the reserved key is rejected whether or not a value is supplied, and `--label-file` is rejected because its contents could bypass reserved-key validation. The label uses the same composite ID as the external snapshot metadata; no host snapshot path is added to the launch argv.
+
+Create each snapshot directory exclusively relative to the verified snapshot root. Through the owned directory capability, record its device/inode and install an exclusive random identity marker in the snapshot directory outside the exported Git tree (do not copy it into the container). First write and sync the marker file, then sync the snapshot directory to persist the marker entry and sync the snapshot parent to persist the snapshot directory entry. If any of these directories were newly created, also sync the parents needed to make their paths durable, from the new entries up to an already durable ancestor. Only then atomically publish `snapshot-owner.json` beside `result.json` in the reserved run output directory: sync the temporary record before rename, then sync the containing directory and the parents needed to persist any newly created output path entries. This separate ownership record binds the verified snapshot root, exact child name, device/inode, marker and composite run ID. Docker launch is authorized only after both durability sequences succeed. A visible record after an interrupted publication is not proof that launch was authorized; later removal still requires independently verifying the entire binding and container absence. Only a complete, validated publication authorizes later deletion. A crash before directory creation grants no deletion authority; a crash after creation but before durable publication can leave an unverified directory, which later passes diagnose and preserve rather than adopt. A failed publication stops this run before Docker launch; in-process rollback uses only the original live owner and existing cleanup budget.
+
+For example, suppose `/srv/footman/snapshots` and `/srv/footman/results` already exist durably, but the two `run-a` directories are new:
+
+1. Create `snapshots/run-a` exclusively. Write and sync its identity marker, then sync `snapshots/run-a` and `snapshots`, in that order.
+2. Write and sync a temporary ownership record in `results/run-a`. Rename it to `snapshot-owner.json`, then sync `results/run-a` and `results`, in that order.
+3. Only after those syncs succeed may Footman launch Docker. If it crashes after the rename but before the last sync, Docker launch was not authorized. On restart, if the record is missing or does not match the live snapshot and marker, preserve the snapshot and diagnose it. If the full binding survived, it may be reconciled only after independently confirming container absence.
+
+For relocated and host acceptance, use a bounded test-only observation point after durable ownership publication and before normal cleanup can retire the record (the pre-launch boundary suffices). The acceptance observer reads the actual `snapshot-owner.json` and independently verifies the directory and marker without following symlinks. Retain the checked record and observed identity in separate acceptance evidence bound to the exact run. Compare that evidence to the independently observed Docker launch argv and require the exact ownership label and placement; neither the argv nor the final report supplies the expected ownership value. The observer does not take cleanup ownership, suppress retirement, require extra production fields, or change the operator command. Missing or inconsistent evidence fails acceptance.
+
+Persist a monotonic `container` state in `snapshot-owner.json` using the same durable publication mechanism:
+
+| `container.state` | `container.id` | Evidence and transition |
+| --- | --- | --- |
+| `not_submitted` | `null` | Initial publication. Docker launch is not authorized. |
+| `creation_pending` | `null` | Durably publish before submitting the run's only `docker run`. The request may not have been sent, may still be in flight, or may already have produced a container. |
+| `created` | Full 64-character lowercase hexadecimal Docker ID | Durably publish only after verifying on the daemon that exactly one container matches the ownership label and matches the bound ID. This establishes creation, not current presence or removal. |
+
+Recovery may advance `creation_pending` to `created` using the same exact-label and full-ID verification, including a container that appears after an empty query. An empty query, multiple matches, client exit or timeout, launch error, or old PID absence cannot settle creation or reset it to `not_submitted`. If the server crashes after publishing `creation_pending` but before submission, or Docker rejects the launch and no container can be verified, the state may remain pending indefinitely. Preserve the snapshot and record and diagnose without blocking unrelated dispatch or replaying the old run. After `created`, independently confirm absence of the saved container ID and settlement of known cleanup owners before deleting the associated snapshot or retiring the record.
+
+Report Docker startup failure in `result.json` with the available startup exit status and diagnostics, independently of creation state. If the live owner proves the Docker client process never started, it may roll back using its original owner and budget without resetting the durable state. Otherwise, if creation remains pending after startup failure, preserve the snapshot and record and diagnose. Release admission after the result publication attempt and settlement of all existing execution and cleanup helpers; unproven creation alone after failed startup does not keep admission closed. Subsequent reconciliation may check for late creation without replaying the run. This exception does not release admission while a known container's absence or local helper settlement remains unconfirmed.
+
+For later deletion, reopen through verified directory capabilities without following symlinks, match the root, direct child, device/inode and marker, and use the verified capability for removal rather than reopening an unchecked path. A missing directory is already absent; a replacement, incomplete record or missing/mismatched marker is not owned for deletion. Find `snapshot-owner.json` by scanning from the current configured results root without following symlinks and within the reconciliation allowance. Discovery is best effort: if the results root changed or the record disappeared, diagnose and preserve a snapshot that cannot be attributed. On normal run finalization or during a later reconciliation pass, retire the ownership record only after confirming snapshot and associated container absence and settlement of their cleanup owners. Interruption after removal but before record retirement leaves a record that a later pass can recheck without deleting a replacement. If absence is unconfirmed or record retirement fails, report the diagnostic and leave the record in place. Never alter `result.json` on account of record retirement or late cleanup.
+
+Only consider attributable Footman resources with valid metadata on the same OS installation. A different boot identifies an orphan regardless of PID. On the current boot, a different PID identifies an orphan only if the process is confirmed inactive. The current server PID with a different run UUID identifies a previous-run leftover, provided no existing cleanup owner still uses the resource. A live or unobservable owner, invalid metadata, or an unverified snapshot directory identity is not permission to delete. `snapshot_deleted: false` is a historical observation, not authorization to delete a path.
+
+At startup acquire the server admission mutex before inspecting or cleaning up resources, and release it after reconciliation before accepting requests. Reconcile again under the same mutex before each admitted run creates a snapshot or invokes Docker for its own dispatch. No reconciliation is performed by a request that expires waiting for admission. Each reconciliation pass has one fixed five-second monotonic allowance, starting after acquisition of the admission mutex and immediately before inspection. The allowance is shared by enumeration, ownership checks, removal, absence confirmation and local helper settlement; it is not renewed per resource and has no TOML setting. It neither consumes the admitted run's `timeout_seconds` nor extends an earlier run's cleanup budget or takes over an active continuation. Other requests' `admission_timeout_seconds` continue to elapse while reconciliation holds the mutex. For an attributable container and snapshot belonging to the same old run, confirm container absence before deleting the snapshot. If removal or confirmation fails, retain the associated snapshot, emit explicit diagnostics and continue serving or dispatching. A snapshot-only failure is likewise diagnostic, not a dispatch veto. Do not rewrite prior reports.
+
+If a reconciliation helper is still unsettled at cutoff, keep its original owner and continuation in a server-owned registry keyed by the exact resource identities involved (including the associated snapshot when relevant). Publish that retention before releasing the reconciliation scope. The five-second cutoff ends waiting, not ownership: do not restart cleanup, renew a deadline, signal or reap outside the owner, or allow later passes to start conflicting operations on those resources. Later passes observe the existing owner and skip and diagnose pending identities; after verified settlement they may reconcile any remaining resource using fresh identity and absence checks, without retrying releases on the old owner. Unrelated dispatch may continue. On server shutdown, retain and report incomplete settlement using the existing lifecycle policy; do not claim cleanup from process exit alone. The registry is process-local: after a crash or restart the new server does not inherit helper ownership, and the old PID's absence does not prove Docker finished a removal. Under the startup admission mutex, revalidate an attributable orphan against its exact container ID and ownership label. If that container is still present, the new pass may request removal of that exact ID within its own reconciliation allowance. Independently confirm absence before deleting any associated snapshot. On failure or uncertainty, preserve the snapshot, diagnose, and continue. This is resource reconciliation, not replay of the old request or configured command.
 
 ## Client timeouts and manual acceptance
 
@@ -217,7 +288,7 @@ sequenceDiagram
         T-->>F: Command outcome
         F->>F: Publish settled or unresolved outcome at cleanup cutoff or earlier
         F-->>A: MCP tool result
-        Note over F: If cleanup is unresolved, admission stays closed after the reply.
+        Note over F: If removal of the launched container is unconfirmed, admission stays closed after the reply.
     else Client deadline expires after container launch
         Note over A,F: Client stops waiting. No automatic retry.
         T-->>F: Command outcome or server-side timeout

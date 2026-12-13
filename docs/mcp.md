@@ -81,6 +81,21 @@ already have executed, and disconnect is not evidence of cleanup. Catastrophic
 process or host loss is not recoverable supervision; retained evidence can help
 an operator reconcile known resources.
 
+## Opt in to early run progress
+
+Supply an MCP request `_meta.progressToken`, or use `progress_callback` with
+Python's MCP `ClientSession.call_tool` to have the SDK request and route it.
+After reserving the result directory, before Docker activity, Footman attempts
+one matching `notifications/progress` with `progress: 0` and no `total`. Its
+`message` is JSON with `run_id`, `utc_datetime`, and `output_dir`. Use those
+fields to correlate the reserved host directory with the final `resultPath`
+and retained report. The host path does not grant access to its contents.
+
+This announcement confirms reservation only, not command start, success, or
+cleanup. It is not a heartbeat, and delivery is not guaranteed. A failed send
+does not stop accepted work. Calls without a token or without a successful
+reservation do not get an announcement.
+
 ## Verification boundary
 
 The Docker-free [Phase-9 suite](testing.md#phase-9-mcp-transport-and-server-suite)

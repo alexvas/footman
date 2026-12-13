@@ -19,7 +19,7 @@ from starlette.routing import Route
 
 from footman.configuration import ConfiguredApplication, validate_request
 from footman.filesystem.cleanup import CleanupFailures
-from footman.output import OutputError, reserve_request
+from footman.output import OutputError, OutputReservation, reserve_request
 from footman.results import PublicationError, RetainedRun, _error
 
 TOOL_SCHEMA: dict[str, Any] = {
@@ -40,7 +40,9 @@ class DiagnosticFormatter(logging.Formatter):
 
 
 def execute(
-    application: ConfiguredApplication, arguments: dict[str, Any]
+    application: ConfiguredApplication,
+    arguments: dict[str, Any],
+    announce: Callable[[OutputReservation], None] | None = None,
 ) -> dict[str, Any]:
     validate_request(application.config, arguments)
     try:
@@ -64,6 +66,8 @@ def execute(
             },
         }
     try:
+        if announce is not None:
+            announce(output)
         run = RetainedRun(application.config, output)
     except BaseException as error:  # noqa: BLE001 - release reserved output before reporting or propagating failure
         failures = CleanupFailures(error)
@@ -113,8 +117,41 @@ def create_server(application: ConfiguredApplication) -> Server:
         validate_request(application.config, arguments)
         # Accepted work outlives request cancellation and client EOF. The worker
         # retains all run owners and its configured action/cleanup deadlines.
+        context = server.request_context
+        token = None if context.meta is None else context.meta.progressToken
+
+        async def send_progress(output: OutputReservation) -> None:
+            if token is None:
+                return
+            message = json.dumps(
+                {
+                    "run_id": output.identity.run_id,
+                    "utc_datetime": output.identity.utc_datetime,
+                    "output_dir": str(output.directory),
+                }
+            )
+            # Best effort: transport backpressure must not hold the run.
+            with anyio.move_on_after(0.25):
+                await context.session.send_progress_notification(
+                    token,
+                    0,
+                    message=message,
+                    related_request_id=str(context.request_id),
+                )
+
+        def announce(output: OutputReservation) -> None:
+            try:
+                anyio.from_thread.run(send_progress, output)
+            except Exception:
+                # Failed delivery does not own accepted work.
+                logging.getLogger(__name__).debug(
+                    "Run progress delivery failed", exc_info=True
+                )
+
         with anyio.CancelScope(shield=True):
-            response = await anyio.to_thread.run_sync(execute, application, arguments)
+            response = await anyio.to_thread.run_sync(
+                execute, application, arguments, announce if token is not None else None
+            )
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(response))],
             structuredContent=response,

@@ -157,6 +157,50 @@ def install_run_observation(p, directory):
     RunSupervisor.execute = observe_run
 
 
+def install_progress_observation(p, destination):
+    from anyio import BrokenResourceError, sleep_forever
+    from mcp.server.session import ServerSession
+
+    from footman import server
+    from footman.container import ContainerExecution
+
+    reserve = server.reserve_request
+    send = ServerSession.send_progress_notification
+    docker = ContainerExecution._run
+    sequence = 0
+
+    def record(event, **fields):
+        nonlocal sequence
+        p.write_observation(
+            destination / f"{sequence:04d}.json",
+            p.canonical({"event": event, **fields}),
+        )
+        sequence += 1
+
+    def observe_reservation(*args, **kwargs):
+        output = reserve(*args, **kwargs)
+        record("reserved", directory=str(output.directory))
+        return output
+
+    async def observe_send(self, token, progress, **kwargs):
+        record("send", token=token, progress=progress, **kwargs)
+        mode = os.environ.get("FOOTMAN_BOOTSTRAP_TEST_FAULT")
+        if mode == "progress-delivery":
+            raise BrokenResourceError
+        if mode == "progress-stalled":
+            await sleep_forever()
+        await send(self, token, progress, **kwargs)
+        record("send-completed")
+
+    def observe_docker(self, *args, **kwargs):
+        record("docker")
+        return docker(self, *args, **kwargs)
+
+    server.reserve_request = observe_reservation
+    ServerSession.send_progress_notification = observe_send
+    ContainerExecution._run = observe_docker
+
+
 def install_test_faults():
     """Fixed, test-bootstrap-only fault selectors; never a production option."""
     mode = os.environ.get("FOOTMAN_BOOTSTRAP_TEST_FAULT")
@@ -379,6 +423,8 @@ def main():
             install_test_faults()
         if directory := os.environ.get("FOOTMAN_BOOTSTRAP_TEST_RUN_OBSERVATIONS"):
             install_run_observation(p, Path(directory))
+        if destination := os.environ.get("FOOTMAN_BOOTSTRAP_TEST_PROGRESS_OBSERVATION"):
+            install_progress_observation(p, Path(destination))
         p.emit(entries, sys.stderr.buffer)
         if journal is not None:
             publication_gate(

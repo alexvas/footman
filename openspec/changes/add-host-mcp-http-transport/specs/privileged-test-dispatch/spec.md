@@ -642,9 +642,13 @@ flowchart TD
 
 #### Scenario: Bind snapshot deletion authority before Docker launch
 - **WHEN** a run exclusively creates its snapshot directory beneath the verified snapshot root
-- **THEN** Footman installs an exclusive random directory identity marker outside the exported tree. It syncs the marker, snapshot directory and snapshot parent in that order, including any additional parents needed to persist newly created path entries
-- **AND** only then atomically publishes `snapshot-owner.json` beside `result.json`, binding the verified root, direct child name, device/inode, marker and composite run ID. It syncs the record before rename and syncs the containing directory and any parents needed to persist newly created output path entries before authorizing Docker launch
+- **THEN** the direct child name in `<snapshot_directory>/<run_id>` identifies the run. Footman syncs the snapshot directory and snapshot parent in that order, including any additional parents needed to persist newly created path entries
+- **AND** only then atomically publishes `snapshot-owner.json` beside `result.json`, binding the verified root, direct child name, device/inode and composite run ID. It syncs the record before rename and syncs the containing directory and any parents needed to persist newly created output path entries before authorizing Docker launch
 - **AND** a later pass uses no-follow directory capabilities to verify this binding and remove only the verified directory. A missing directory counts as absent; a replacement or an incomplete or mismatched binding is diagnosed and not adopted or removed
+
+#### Scenario: Scope the replacement-directory guarantee
+- **WHEN** Footman reconciles a snapshot after interruption
+- **THEN** the guarantee against deleting a replacement directory applies only if Footman alone manages the snapshot root and no external process recreates a directory at a retired run path. Device and inode matching does not establish continuity outside this deployment contract
 
 #### Scenario: Discover and retire snapshot ownership records
 - **WHEN** Footman reconciles resources
@@ -653,12 +657,12 @@ flowchart TD
 
 #### Scenario: Verify launch ownership before record retirement
 - **WHEN** relocated or host acceptance exercises dispatch
-- **THEN** a bounded test-only observer captures the actual durably published `snapshot-owner.json` before cleanup can retire it, verifies its binding against the live directory and marker without following symlinks, and retains the checked record and observed identity separately for that run
+- **THEN** a bounded test-only observer captures the actual durably published `snapshot-owner.json` before cleanup can retire it, verifies its binding against the live directory without following symlinks, and retains the checked record and observed identity separately for that run
 - **AND** acceptance compares the independently observed Docker launch argv to that evidence for exact label value and placement, not to a value derived from the final report or launch argv. Missing or inconsistent evidence fails acceptance without suppressing retirement or changing the operator command
 
 #### Scenario: Snapshot ownership publication is interrupted
-- **WHEN** the service fails or crashes before the marker and snapshot path are durable, or before the external ownership record and its path are durably published
-- **THEN** no Docker launch is authorized. Later passes preserve and diagnose any unverified directory; any immediate rollback uses the original live owner and existing cleanup budget. If removal succeeds before record retirement, a subsequent pass verifies absence and does not remove a replacement
+- **WHEN** the service fails or crashes before the snapshot path is durable, or before the external ownership record and its path are durably published
+- **THEN** no Docker launch is authorized. Later passes preserve and diagnose any unverified directory; any immediate rollback uses the original live owner and existing cleanup budget. If removal succeeds before record retirement, a subsequent pass verifies absence without deleting a replacement within the supported deployment contract
 
 #### Scenario: One fixed reconciliation deadline
 - **WHEN** Footman holds admission and is about to inspect resources at startup or before admitted dispatch

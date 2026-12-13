@@ -640,6 +640,11 @@ flowchart TD
 - **THEN** it performs bounded reconciliation of attributable resources on the same OS installation: a different boot is orphaned regardless of PID, a different PID on the same boot is orphaned only if confirmed inactive, and the current PID and boot with a different run UUID identify a previous-run leftover provided no active cleanup owner still uses it
 - **AND** inspection and cleanup both occur under that mutex, with startup releasing it before accepting requests. Footman does not delete foreign, ambiguously owned or unverified resources; a snapshot report flag or recorded path alone does not prove directory identity
 
+#### Scenario: Resolve host identity before accepting HTTP requests
+- **WHEN** Footman constructs the HTTP server
+- **THEN** it resolves the installation UUID, boot UUID and head server PID through an internal provider. The production default uses `/etc/machine-id`, `/proc/sys/kernel/random/boot_id` and the current process PID. Missing or invalid identity fails startup with a diagnostic
+- **AND** the test bootstrap may inject stable test UUIDs and its actual PID without changing system files. The provider is not configurable through CLI flags, TOML or environment variables
+
 #### Scenario: Bind snapshot deletion authority before Docker launch
 - **WHEN** a run exclusively creates its snapshot directory beneath the verified snapshot root
 - **THEN** the direct child name in `<snapshot_directory>/<run_id>` identifies the run. Footman syncs the snapshot directory and snapshot parent in that order, including any additional parents needed to persist newly created path entries

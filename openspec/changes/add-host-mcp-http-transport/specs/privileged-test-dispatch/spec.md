@@ -566,11 +566,14 @@ flowchart TD
     D -->|Startup succeeds| C[Run configured command]
     D -->|Startup fails and creation remains unproven| F[Attempt publication of startup failure and preserve pending ownership]
     F -->|Local execution and cleanup helpers settle| U[Release mutex without awaiting container absence]
-    D -->|Other startup failure| K[Observe cleanup within existing bounds]
+    D -->|Verified ID and label but durable created publication fails| E[Skip configured command and preserve snapshot and ownership record]
+    E --> A[Original owner attempts removal by exact ID within existing budget]
+    A --> K[Observe cleanup within existing bounds]
+    D -->|Other startup failure| K
     C --> K
     K -->|Known container removal unconfirmed at cutoff| B[Publish unresolved-resource report without awaiting settlement]
     B --> H[Keep mutex with existing cleanup owner and continuation]
-    K -->|Cleanup settled| O[Publish outcome]
+    K -->|Helpers settled and any known container confirmed absent| O[Attempt result publication]
     O --> X[Release mutex]
     H -->|Container absence and helper settlement confirmed| X
 ```
@@ -680,6 +683,16 @@ flowchart TD
 - **WHEN** Docker startup fails and creation remains `creation_pending`
 - **THEN** Footman records the startup failure, available startup exit status and diagnostics in `result.json`, independently of creation state. It preserves the snapshot and ownership record; a live owner that proves the Docker client never started may instead roll back within the original cleanup budget without resetting the durable state
 - **AND** Footman reopens admission after attempting result publication and confirming all existing execution and cleanup helpers have settled, without waiting for proof of container absence. This exception does not apply to a known container whose absence is unconfirmed. Later reconciliation may discover a late container but MUST NOT replay the failed run
+
+#### Scenario: Durable creation publication fails after live container verification
+- **WHEN** Footman verifies the full container ID and exact ownership label but fails to durably publish `created`
+- **THEN** it does not start the configured command, reports the publication failure, and preserves the snapshot and ownership record. The original live owner attempts removal by the verified exact ID within the existing cleanup budget without rewriting the record to `creation_pending`
+- **AND** Footman reopens admission only after the result publication attempt, independent confirmation of container absence, and local helper settlement. Failure before `os.replace` leaves `creation_pending`; an empty recovery query preserves the snapshot and record with diagnostics
+
+#### Scenario: Revalidate a visible creation record after an interrupted sync
+- **WHEN** directory sync fails after `os.replace` and a later pass sees a visible `created` record
+- **THEN** reconciliation securely reopens it, verifies the full snapshot binding and saved full ID, and syncs the verified record and containing directory before deleting the snapshot or retiring the record. If the saved container is present, reconciliation verifies its exact ownership label before attempting removal
+- **AND** reconciliation independently confirms absence of the saved ID and settlement of known cleanup owners before deleting the snapshot or retiring the record. On mismatch, uncertainty, or sync failure it preserves both artifacts and diagnoses within the existing allowance
 
 #### Scenario: Restart while Docker creation may still be pending
 - **WHEN** a server restarts with `creation_pending`, including a crash before submission after persisting that state

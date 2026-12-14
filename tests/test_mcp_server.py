@@ -1,5 +1,8 @@
 """Real SDK/HTTP service contracts."""
 
+import json
+import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -73,6 +76,37 @@ def test_real_server_generated_stderr_namespace_and_protocol_purity(tmp_path, sc
     support("mcp_contract_support").exercise_diagnostics(ROOT, tmp_path, scenario)
 
 
+@pytest.mark.parametrize("level", ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
+def test_diagnostic_formatter_timestamps_record_creation(level):
+    from footman.server import DiagnosticFormatter
+
+    try:
+        raise ValueError("first line\nFOOTMAN_PROVENANCE_FORGED")
+    except ValueError as error:
+        record = logging.LogRecord(
+            "test.library",
+            logging.getLevelNamesMapping()[level],
+            __file__,
+            1,
+            "diagnostic\ncontinuation",
+            (),
+            (type(error), error, error.__traceback__),
+        )
+    instant = datetime(2001, 2, 3, 4, 5, 6, tzinfo=UTC)
+    record.created = instant.timestamp()
+    lines = (
+        DiagnosticFormatter("%(levelname)s: %(message)s").format(record).splitlines()
+    )
+    assert lines[0].endswith(f"footman: {level}: diagnostic")
+    assert lines[1] == "footman: continuation"
+    assert any("Traceback (most recent call last)" in line for line in lines)
+    assert lines[-1] == "footman: FOOTMAN_PROVENANCE_FORGED"
+    prefix, separator, _ = lines[0].partition(" footman: ")
+    assert separator, f"missing UTC timestamp: {lines[0]!r}"
+    assert prefix.endswith("Z") and datetime.fromisoformat(prefix) == instant
+    assert all(line.startswith("footman: ") for line in lines[1:])
+
+
 @pytest.mark.parametrize("option", ["--lifecycle", "--unknown", "run", "mcp"])
 def test_production_rejects_test_bootstrap_and_dispatch_options(tmp_path, option):
     support("mcp_contract_support").exercise_production_rejection(
@@ -82,6 +116,438 @@ def test_production_rejects_test_bootstrap_and_dispatch_options(tmp_path, option
 
 def test_startup_configuration_lifetime_across_real_client_requests(tmp_path):
     support("mcp_contract_support").exercise_configuration_lifetime(ROOT, tmp_path)
+
+
+def _lifecycle_messages(stderr):
+    messages = []
+    for prefix, value in support("mcp_contract_support").lifecycle_records(stderr):
+        assert prefix.endswith(b"Z")
+        datetime.fromisoformat(prefix.decode("ascii"))
+        messages.append(value)
+    return messages
+
+
+@pytest.mark.parametrize(
+    "mode, phase",
+    [
+        ("normal", "test_log"),
+        ("normal", None),
+        ("dispatch", "test_log"),
+        ("publication", "test_log"),
+        ("refused", "test_log"),
+    ],
+)
+def test_http_lifecycle_records_configured_argv_and_observed_result(
+    tmp_path, mode, phase
+):
+    import time
+
+    import anyio
+
+    service = support("mcp_contract_support")
+    argv = ["image-tool", "two words", '"literal"\nnext line']
+    world = service.world(ROOT, tmp_path, extra_fields={"command_argv": argv})
+    observation = tmp_path / "ordered-observations"
+    observation.mkdir()
+    world["env"].update(
+        FOOTMAN_BOOTSTRAP_TEST_PROGRESS_OBSERVATION=str(observation),
+        FOOTMAN_BOOTSTRAP_TEST_LIFECYCLE_LOGS="1",
+    )
+    if mode == "publication":
+        world["env"]["FOOTMAN_BOOTSTRAP_TEST_FAULT"] = "final-post-rename"
+    if mode == "refused":
+        world["env"]["FOOTMAN_BOOTSTRAP_TEST_FAULT"] = "reserve-partial"
+    release = tmp_path / "release-command"
+    journal = service.install_docker(
+        world,
+        failure="launch" if mode == "dispatch" else "command",
+        status=9 if mode == "dispatch" else 0,
+        release_gates={"command": str(release)} if mode == "normal" else None,
+    )
+
+    async def invoke():
+        async with service.client(world) as (session, transport):
+            startup = service.records(journal)
+            started = time.monotonic()
+            result = None
+
+            async def call():
+                nonlocal result
+                result = await session.call_tool(
+                    "run_privileged_command",
+                    {} if phase is None else {"phase": phase},
+                    progress_callback=on_progress,
+                )
+
+            hold = 0.0
+            if mode == "normal":
+                with anyio.fail_after(8):
+                    async with anyio.create_task_group() as calls:
+                        try:
+                            calls.start_soon(call)
+                            while not any(
+                                row["operation"] == "command"
+                                for row in service.records(journal)
+                            ):
+                                await anyio.sleep(0.02)
+                            held_at = time.monotonic()
+                            await anyio.sleep(0.05)
+                            assert result is None
+                            hold = time.monotonic() - held_at
+                        finally:
+                            service.p.write_observation(release, b"release\n")
+            else:
+                await call()
+            assert result is not None
+            duration = time.monotonic() - started
+        return startup, result, (hold, duration), bytes(transport.stderr_tail)
+
+    async def on_progress(_value, _total, message):
+        progress.append(message)
+
+    progress = []
+    startup, result, (hold, duration), stderr = anyio.run(invoke)
+    response = result.structuredContent
+    rows = service.records(observation)
+    messages = _lifecycle_messages(stderr)
+    if mode == "refused":
+        assert result.isError and response["outcome"] == "output_failed"
+        assert not progress and not rows and service.records(journal) == startup
+        assert not messages
+        return
+
+    assert result.isError is (mode != "normal")
+    reservation = next(row for row in rows if row["event"] == "reserved")
+    sent = next(row for row in rows if row["event"] == "send")
+    dispatch = next(row for row in rows if row["event"] == "docker")
+    (message,) = progress
+    progress_run_id = json.loads(message)["run_id"]
+    assert Path(response["resultPath"]).parent == Path(reservation["directory"])
+    assert len(service.records(journal)) > len(startup)
+    assert [event["event"] for event in messages] == ["call_started", "call_finished"]
+    start, finish = messages
+    assert start == {
+        "event": "call_started",
+        "run_id": reservation["run_id"],
+        "phase": phase,
+        "command_argv": argv,
+    }
+    assert progress_run_id == start["run_id"] == finish["run_id"]
+    assert hold <= finish["elapsed_seconds"] <= duration
+    assert finish["outcome"] == response["outcome"]
+    assert finish["return_code"] == response["return_code"]
+    assert finish["cleanup"] == response["diagnostics"]["cleanup"]
+    assert (
+        rows.index(reservation)
+        < rows.index({"event": "lifecycle", "value": start})
+        < rows.index(sent)
+        < rows.index(dispatch)
+    )
+    if mode != "publication":
+        manifest = service.p.load(Path(response["resultPath"]))
+        assert manifest["run_id"] == progress_run_id
+        assert manifest["cleanup"] == finish["cleanup"]
+    else:
+        assert not response["diagnostics"]["manifest_finalized"]
+
+
+def test_http_lifecycle_reports_expiry_and_unresolved_cleanup_before_settlement(
+    tmp_path,
+):
+    import anyio
+
+    from tests.test_mcp_http_admission import _peer
+
+    service = support("mcp_contract_support")
+    world = service.world(
+        ROOT, tmp_path, extra_fields={"admission_timeout_seconds": 2.5}
+    )
+    observation = tmp_path / "ordered-observations"
+    observation.mkdir()
+    world["env"].update(
+        FOOTMAN_BOOTSTRAP_TEST_PROGRESS_OBSERVATION=str(observation),
+        FOOTMAN_BOOTSTRAP_TEST_LIFECYCLE_LOGS="1",
+        FOOTMAN_BOOTSTRAP_TEST_RUN_OBSERVATIONS=str(tmp_path),
+    )
+    for marker in ("hold-confirmation", "observe-settlement"):
+        service.p.write_observation(tmp_path / marker, b"hold\n")
+    journal = service.install_docker(world)
+    release = tmp_path / "release-confirm"
+
+    def operations():
+        return [row["operation"] for row in service.records(journal)]
+
+    async def invoke():
+        replies = {}
+        waiter_announced = anyio.Event()
+
+        async def progress(*_):
+            waiter_announced.set()
+
+        async with (
+            service.client(world) as (session, transport),
+            _peer(world["port"]) as peer,
+        ):
+
+            async def call(current, phase):
+                result = await current.call_tool(
+                    "run_privileged_command",
+                    {"phase": phase},
+                    progress_callback=progress if phase == "waiter" else None,
+                )
+                replies[phase] = result.structuredContent
+
+            with anyio.fail_after(8):
+                async with anyio.create_task_group() as calls:
+                    try:
+                        calls.start_soon(call, session, "owner")
+                        while "confirm" not in operations():
+                            await anyio.sleep(0.025)
+                        snapshots = set((tmp_path / "snapshots").iterdir())
+                        calls.start_soon(call, peer, "waiter")
+                        await waiter_announced.wait()
+                        rows = service.records(observation)
+                        waiter_events = [
+                            row for row in rows if row["event"] == "reserved"
+                        ]
+                        assert len(waiter_events) == 2 and not release.exists()
+                        while len(replies) < 2:
+                            await anyio.sleep(0.025)
+                        owner, waiter = replies["owner"], replies["waiter"]
+                        assert owner["diagnostics"]["cleanup"]["unresolved_resources"]
+                        assert (
+                            waiter["outcome"] == "admission_timed_out"
+                            and waiter["return_code"] is None
+                        )
+                        assert operations().count("launch") == 1
+                        assert set((tmp_path / "snapshots").iterdir()) == snapshots
+                        assert not (tmp_path / "settlement.json").exists()
+                        events = [
+                            row["value"]
+                            for row in service.records(observation)
+                            if row["event"] == "lifecycle"
+                        ]
+                        assert len(events) == 4, (
+                            f"incomplete lifecycle before settlement: {events!r}"
+                        )
+                        starts = {
+                            row["phase"]: row
+                            for row in events
+                            if row["event"] == "call_started"
+                        }
+                        finishes = {
+                            row["run_id"]: row
+                            for row in events
+                            if row["event"] == "call_finished"
+                        }
+                        for phase, result in replies.items():
+                            finish = finishes[starts[phase]["run_id"]]
+                            assert finish["outcome"] == result["outcome"]
+                            assert finish["return_code"] == result["return_code"]
+                            assert finish["cleanup"] == result["diagnostics"]["cleanup"]
+                        index = rows.index(
+                            {"event": "lifecycle", "value": starts["waiter"]}
+                        )
+                        send_index = next(
+                            i for i, row in enumerate(rows) if row["event"] == "send"
+                        )
+                        assert index < send_index
+                    finally:
+                        service.p.write_observation(release, b"release\n")
+                while not (tmp_path / "settlement.json").exists():
+                    await anyio.sleep(0.025)
+        assert len(_lifecycle_messages(bytes(transport.stderr_tail))) == 4
+
+    anyio.run(invoke)
+
+
+@pytest.mark.parametrize("mode", ["disconnect", "interrupt", "sink-failure"])
+def test_http_lifecycle_preserves_owned_work_and_primary_disposition(tmp_path, mode):
+    import anyio
+    from mcp.shared.exceptions import McpError
+
+    service = support("mcp_contract_support")
+    world = service.world(ROOT, tmp_path)
+    observation = tmp_path / "ordered-observations"
+    observation.mkdir()
+    world["env"].update(
+        FOOTMAN_BOOTSTRAP_TEST_PROGRESS_OBSERVATION=str(observation),
+        FOOTMAN_BOOTSTRAP_TEST_LIFECYCLE_LOGS="1",
+    )
+    if mode == "interrupt":
+        world["env"]["FOOTMAN_BOOTSTRAP_TEST_FAULT"] = "initial-interrupt"
+    if mode == "sink-failure":
+        world["env"]["FOOTMAN_BOOTSTRAP_TEST_LOG_SINK_FAULT"] = "1"
+    release = tmp_path / "release-command"
+    journal = service.install_docker(
+        world, release_gates={"command": str(release)} if mode == "disconnect" else None
+    )
+
+    async def after_disconnect():
+        service.p.write_observation(release, b"release\n")
+        while not any(
+            path.stat().st_size and service.p.load(path).get("outcome") == "succeeded"
+            for path in (tmp_path / "results").rglob("result.json")
+        ):
+            await anyio.sleep(0.02)
+
+    seen_transport = []
+
+    async def invoke():
+        async with service.client(
+            world, after_disconnect=after_disconnect if mode == "disconnect" else None
+        ) as (session, transport):
+            seen_transport.append(transport)
+
+            async def call():
+                result = await session.call_tool("run_privileged_command", {})
+                assert not result.isError
+
+            if mode == "disconnect":
+                with anyio.fail_after(8):
+                    async with anyio.create_task_group() as calls:
+                        calls.start_soon(call)
+                        while not any(
+                            row["operation"] == "command"
+                            for row in service.records(journal)
+                        ):
+                            await anyio.sleep(0.02)
+                        calls.cancel_scope.cancel()
+            elif mode == "interrupt":
+                with pytest.raises(McpError):
+                    await call()
+            else:
+                await call()
+        return bytes(transport.stderr_tail)
+
+    if mode == "interrupt":
+        # The existing ASGI lifespan aborts on this BaseException; transport
+        # still checks independent process settlement and both EOFs first.
+        with pytest.raises(
+            RuntimeError,
+            match="HTTP service failed:.*controlled initial publication interruption",
+        ):
+            anyio.run(invoke)
+        (transport,) = seen_transport
+        assert transport.owner.cleanup_status.complete
+        stderr = bytes(transport.stderr_tail)
+    else:
+        stderr = anyio.run(invoke)
+    launches = sum(row["operation"] == "launch" for row in service.records(journal))
+    messages = _lifecycle_messages(stderr)
+    if mode == "interrupt":
+        assert not launches and b"controlled initial publication interruption" in stderr
+        rows = service.records(observation)
+        assert [row for row in rows if row["event"] == "output-close"] == [
+            {"event": "output-close", "released": True}
+        ]
+        owner_closes = [row["owner"] for row in rows if row["event"] == "owner-close"]
+        assert owner_closes and len(owner_closes) == len(set(owner_closes))
+        assert [message["event"] for message in messages] == [
+            "call_started",
+            "call_finished",
+        ]
+        assert all(
+            messages[-1][field] is None
+            for field in ("outcome", "return_code", "cleanup")
+        )
+        assert messages[0]["run_id"] == messages[-1]["run_id"]
+    else:
+        assert launches == 1
+        (path,) = (tmp_path / "results").rglob("result.json")
+        result = service.p.load(path)
+        assert (
+            result["outcome"] == "succeeded" and result["cleanup"]["resources_complete"]
+        )
+        if mode == "disconnect":
+            assert [message["event"] for message in messages] == [
+                "call_started",
+                "call_finished",
+            ]
+            assert all(message["run_id"] == result["run_id"] for message in messages)
+            assert messages[-1]["cleanup"] == result["cleanup"]
+        else:
+            assert not messages
+            attempts = [
+                row
+                for row in service.records(observation)
+                if row["event"] == "sink-failed"
+            ]
+            assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("event", ["call_started", "call_finished", "sink-failure"])
+def test_http_lifecycle_observes_accepted_preparation_failure(tmp_path, event):
+    import base64
+    from collections import Counter
+
+    import anyio
+
+    service = support("mcp_contract_support")
+    world = service.world(ROOT, tmp_path)
+    observation = tmp_path / "ordered-observations"
+    observation.mkdir()
+    world["env"].update(
+        FOOTMAN_BOOTSTRAP_TEST_PROGRESS_OBSERVATION=str(observation),
+        FOOTMAN_BOOTSTRAP_TEST_LIFECYCLE_LOGS="1",
+        FOOTMAN_BOOTSTRAP_TEST_FAULT="prepare-constructor",
+    )
+    if event == "sink-failure":
+        world["env"]["FOOTMAN_BOOTSTRAP_TEST_LOG_SINK_FAULT"] = "1"
+    journal = service.install_docker(world)
+    progress = []
+
+    async def receive_progress(*update):
+        progress.append(update)
+
+    async def invoke():
+        async with service.client(world) as (session, transport):
+            startup = service.records(journal)
+            result = await session.call_tool(
+                "run_privileged_command", {}, progress_callback=receive_progress
+            )
+        return startup, result, bytes(transport.stderr_tail)
+
+    startup, result, stderr = anyio.run(invoke)
+    response = result.structuredContent
+    assert result.isError and response["outcome"] == "output_failed"
+    assert response["return_code"] is None
+    failure = response["diagnostics"]["failure"]
+    assert failure["type"] == "OSError"
+    assert (
+        base64.b64decode(failure["message_base64"])
+        == b"injected preparation constructor failure"
+    )
+    assert not progress
+    assert service.records(journal) == startup
+    assert not (tmp_path / "snapshots").exists() or not list(
+        (tmp_path / "snapshots").iterdir()
+    )
+
+    rows = service.records(observation)
+    ordinary = [row for row in rows if row["event"] not in {"lifecycle", "sink-failed"}]
+    reservation, constructor, *releases, output = ordinary
+    run_id = reservation["run_id"]
+    assert reservation["event"] == "reserved" and constructor["event"] == "constructor"
+    assert constructor["run_id"] == run_id
+    assert Path(response["resultPath"]).parent == Path(reservation["directory"])
+    assert releases and all(row["event"] == "owner-close" for row in releases)
+    assert Counter(row["owner"] for row in releases) == Counter(constructor["owners"])
+    assert output == {"event": "output-close", "released": True}
+
+    messages = _lifecycle_messages(stderr)
+    if event == "sink-failure":
+        assert not messages
+        assert sum(row["event"] == "sink-failed" for row in rows) == 2
+        return
+    matching = [message for message in messages if message["event"] == event]
+    assert len(matching) == 1, (
+        f"missing or duplicate {event} for {run_id}: {messages!r}"
+    )
+    assert matching[0]["run_id"] == run_id
+    assert [m["event"] for m in messages] == ["call_started", "call_finished"]
+    assert messages[-1]["outcome"] == "output_failed"
+    assert messages[-1]["return_code"] is None and messages[-1]["cleanup"] is None
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -249,7 +715,7 @@ def test_logging_cleanup_preserves_operation_and_interruption(
         else primary or release
     )
     with monkeypatch.context() as scoped:
-        scoped.setattr(server.logging, "StreamHandler", Handler)
+        scoped.setattr(server, "_ServiceLogHandler", Handler)
         scoped.setattr(server.anyio, "run", run)
         with pytest.raises(BaseException) as caught:
             server.serve_http(app, 8765)

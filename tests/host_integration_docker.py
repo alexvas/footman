@@ -23,6 +23,7 @@ def main(directory, argv, *, observed_uid=0):
     status, stdout, stderr = 0, b"", b""
     selected = None
     state = None
+    changed = False
     if argv == ["--version"]:
         stdout = b"Docker CLI simulation (not host proof)\n"
     elif argv[:2] == ["image", "inspect"]:
@@ -53,6 +54,7 @@ def main(directory, argv, *, observed_uid=0):
             "copied": None,
             "owner": options[0].removeprefix(label_prefix) if options else None,
         }
+        changed = True
         stdout = (selected + "\n").encode()
     elif argv[:2] == ["container", "inspect"]:
         selected = argv[-1]
@@ -96,6 +98,7 @@ def main(directory, argv, *, observed_uid=0):
         selected = argv[2]
         state = p.load(root / (selected + ".json"))
         state["active"] = False
+        changed = True
         stdout = (selected + "\n").encode()
     elif argv[:1] == ["cp"]:
         source, target = argv[1:]
@@ -106,6 +109,7 @@ def main(directory, argv, *, observed_uid=0):
             "copy operands changed",
         )
         source = Path(source[:-2])
+        changed = True
         state["copied"] = {
             "payload": base64.b64encode(p.read(source / "payload")).decode(),
             "binary": base64.b64encode(p.read(source / "binary")).decode(),
@@ -129,6 +133,7 @@ def main(directory, argv, *, observed_uid=0):
                 )
             else:
                 state["destination"] = destination
+                changed = True
         else:
             destination, selected, command = argv[4], argv[5], argv[6:]
             state = p.load(root / (selected + ".json"))
@@ -190,11 +195,17 @@ def main(directory, argv, *, observed_uid=0):
                 status = int(arguments[-1])
     else:
         raise AssertionError("unexpected Docker CLI: " + repr(argv))
-    if selected is not None and state is not None:
+    if changed:
+        assert selected is not None and state is not None
         path = root / (selected + ".json")
-        if path.exists():
-            path.unlink()  # Only this recorded simulation state, never a host resource.
-        p.write(path, p.canonical(state))
+        # Other simulated CLI processes enumerate these records concurrently.
+        # Publish the complete new state without removing the previous version.
+        temporary = root / f".{selected}.{uuid.uuid4().hex}.tmp"
+        try:
+            p.write(temporary, p.canonical(state))
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
     record.update(status=status, stdout_hex=stdout.hex(), stderr_hex=stderr.hex())
     p.write(root / (uuid.uuid4().hex + ".event"), p.canonical(record))
     sys.stdout.buffer.write(stdout)

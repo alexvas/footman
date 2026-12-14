@@ -182,6 +182,9 @@ def install_run_observation(p, directory):
 
 
 def install_progress_observation(p, destination):
+    import json
+    import logging
+
     from anyio import BrokenResourceError, sleep_forever
     from mcp.server.session import ServerSession
 
@@ -192,18 +195,100 @@ def install_progress_observation(p, destination):
     send = ServerSession.send_progress_notification
     docker = ContainerExecution._run
     sequence = 0
+    order = threading.Lock()
 
     def record(event, **fields):
         nonlocal sequence
-        p.write_observation(
-            destination / f"{sequence:04d}.json",
-            p.canonical({"event": event, **fields}),
-        )
-        sequence += 1
+        with order:
+            p.write_observation(
+                destination / f"{sequence:04d}.json",
+                p.canonical({"event": event, **fields}),
+            )
+            sequence += 1
+
+    lifecycle_logs = os.environ.get("FOOTMAN_BOOTSTRAP_TEST_LIFECYCLE_LOGS") == "1"
+    if lifecycle_logs:
+        emit = logging.StreamHandler.emit
+
+        def observe_emit(self, entry):
+            emit(self, entry)
+            message = entry.getMessage()
+            if message.startswith("{"):
+                try:
+                    value = json.loads(message)
+                except ValueError:
+                    return
+                if value.get("event") in {"call_started", "call_finished"}:
+                    record("lifecycle", value=value)
+
+        logging.StreamHandler.emit = observe_emit
+
+        if os.environ.get("FOOTMAN_BOOTSTRAP_TEST_LOG_SINK_FAULT") == "1":
+            stderr = sys.stderr
+
+            class FaultingSink:
+                def write(self, message):
+                    if any(
+                        f'"{event}"' in message
+                        for event in ("call_started", "call_finished")
+                    ):
+                        record("sink-failed")
+                        raise OSError("test lifecycle log sink failed")
+                    return stderr.write(message)
+
+                def __getattr__(self, name):
+                    return getattr(stderr, name)
+
+            sys.stderr = FaultingSink()
+
+    fault = os.environ.get("FOOTMAN_BOOTSTRAP_TEST_FAULT")
+    target = None
+    owners = {}
+    if fault in {"prepare-constructor", "initial-interrupt"}:
+        from footman.filesystem.descriptors import OwnedDescriptor
+        from footman.output import OutputReservation
+
+        construct = server.RetainedRun.__init__
+        output_close = OutputReservation.close
+        owner_close = OwnedDescriptor.close
+
+        def fail_construction(self, config, output, **kwargs):
+            if output is not target:
+                return construct(self, config, output, **kwargs)
+            record("constructor", run_id=output.identity.run_id, owners=list(owners))
+            raise OSError("injected preparation constructor failure")
+
+        def observe_owner_close(self):
+            if id(self) in owners:
+                record("owner-close", owner=id(self))
+            return owner_close(self)
+
+        def observe_output_close(self, *args, **kwargs):
+            result = output_close(self, *args, **kwargs)
+            if self is target:
+                record(
+                    "output-close",
+                    released=all(o.released for o in self._files.values())
+                    and all(d.released for d in self._directories),
+                )
+            return result
+
+        if fault == "prepare-constructor":
+            server.RetainedRun.__init__ = fail_construction
+        OutputReservation.close = observe_output_close
+        OwnedDescriptor.close = observe_owner_close
 
     def observe_reservation(*args, **kwargs):
+        nonlocal target
         output = reserve(*args, **kwargs)
-        record("reserved", directory=str(output.directory))
+        if target is None and fault in {"prepare-constructor", "initial-interrupt"}:
+            target = output
+            owned = [*output._files.values(), *output._directories]
+            owners.update(
+                (id(owner), owner.label) for owner in owned if not owner.released
+            )
+        fields = {"run_id": output.identity.run_id} if lifecycle_logs else {}
+        record("reserved", directory=str(output.directory), **fields)
         return output
 
     async def observe_send(self, token, progress, **kwargs):
@@ -506,12 +591,13 @@ def install_test_faults():
             return original_open(name, flags, *args, **kwargs)
 
         output.os.open = open_file
-    elif mode in {"initial", "checkpoint", "final-post-rename"}:
+    elif mode in {"initial", "initial-interrupt", "checkpoint", "final-post-rename"}:
         from unittest.mock import patch
 
         from footman import results
 
-        name = "initial" if mode == "initial" else "_publish"
+        initial = mode in {"initial", "initial-interrupt"}
+        name = "initial" if initial else "_publish"
         original = getattr(results.Manifest, name)
         fired = False
 
@@ -519,18 +605,22 @@ def install_test_faults():
             nonlocal fired
             final = bool(args and "outcome" in args[0])
             eligible = (
-                mode == "initial"
+                initial
                 or (mode == "checkpoint" and not final)
                 or (mode == "final-post-rename" and final)
             )
             if fired or not eligible:
                 return original(self, *args)
             fired = True
-            error = OSError("injected " + mode + " publication failure")
+            error = (
+                BaseException("controlled initial publication interruption")
+                if mode == "initial-interrupt"
+                else OSError("injected " + mode + " publication failure")
+            )
             real_sync = results.os.fsync
             target = (
                 self.output.files["result.json"].fd
-                if mode == "initial"
+                if initial
                 else self.output._directories[-1].fd
             )
 

@@ -406,15 +406,29 @@ def exercise_discovery(root, tmp, context, *, admission):
     )
 
 
+def lifecycle_records(stderr):
+    for line in stderr.splitlines():
+        prefix, separator, payload = line.partition(b"footman: INFO: ")
+        if separator and payload.startswith(b"{"):
+            value = json.loads(payload)
+            if isinstance(value, dict) and value.get("event") in {
+                "call_started",
+                "call_finished",
+            }:
+                yield prefix.rstrip(), value
+
+
 def exercise_invalid_request(root, tmp, arguments):
     w = world(root, tmp, require_phase=True)
 
     async def scenario():
-        async with client(w) as (session, _):
+        async with client(w) as (session, transport):
             result = await session.call_tool("run_privileged_command", arguments)
             check(result.isError, "invalid tool arguments accepted")
+        return bytes(transport.stderr_tail)
 
-    anyio.run(scenario)
+    events = list(lifecycle_records(anyio.run(scenario)))
+    check(not events, f"invalid arguments emitted lifecycle records: {events!r}")
     check(
         not (tmp / "results").exists() and not (tmp / "snapshots").exists(),
         "invalid arguments acquired resources",
@@ -727,6 +741,28 @@ def exercise_diagnostics(root, tmp, scenario):
                 ),
                 "generated multiline diagnostic control did not execute",
             )
+            from datetime import datetime
+
+            for message in (
+                b"INFO: Uvicorn running on",
+                b"WARNING: ordinary generated diagnostic",
+                *(
+                    (b"ERROR: generated multiline exception",)
+                    if scenario == "multiline"
+                    else ()
+                ),
+            ):
+                matches = [line for line in lines if b"footman: " + message in line]
+                check(
+                    len(matches) == 1,
+                    f"expected one diagnostic for {message!r}: {matches!r}",
+                )
+                prefix, separator, _ = matches[0].partition(b" footman: ")
+                check(
+                    bool(separator) and prefix.endswith(b"Z"),
+                    f"missing UTC timestamp: {matches[0]!r}",
+                )
+                datetime.fromisoformat(prefix.decode("ascii"))
 
     anyio.run(run)
 

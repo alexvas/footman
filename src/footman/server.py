@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Coroutine
+from datetime import UTC, datetime
 from typing import Any
 
 import anyio
@@ -42,7 +43,16 @@ def diagnostic(message: str) -> str:
 
 class DiagnosticFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        return diagnostic(super().format(record))
+        stamp = datetime.fromtimestamp(record.created, UTC).isoformat()
+        return f"{stamp.removesuffix('+00:00')}Z {diagnostic(super().format(record))}"
+
+
+class _ServiceLogHandler(logging.StreamHandler):
+    def handleError(self, record: logging.LogRecord) -> None:
+        # The default error path writes the failing message to stderr again.
+        # Do not retry or expose a second copy of sensitive lifecycle records.
+        if record.name != _CALL_LOG.name:
+            super().handleError(record)
 
 
 class _Admission:
@@ -115,12 +125,55 @@ class _Admission:
 
 
 _ADMISSION = _Admission()
+_CALL_LOG = logging.getLogger(f"{__name__}.lifecycle")
+_CALL_LOG.setLevel(logging.INFO)
+
+
+class _CallLog:
+    """Observe reservation and HTTP completion without owning the run."""
+
+    def __init__(self, command_argv: tuple[str, ...]) -> None:
+        self.command_argv = command_argv
+        self.accepted: tuple[str, float] | None = None
+
+    @staticmethod
+    def _emit(**fields: Any) -> None:
+        try:
+            _CALL_LOG.info("%s", json.dumps(fields))
+        except Exception:  # noqa: BLE001 - diagnostics cannot replace call disposition
+            pass
+
+    def start(self, output: OutputReservation) -> None:
+        run_id = output.identity.run_id
+        self.accepted = (run_id, time.monotonic())
+        self._emit(
+            event="call_started",
+            run_id=run_id,
+            phase=output.phase,
+            command_argv=self.command_argv,
+        )
+
+    def finish(self, response: dict[str, Any] | None) -> None:
+        if self.accepted is None:
+            return
+        run_id, started = self.accepted
+        self.accepted = None
+        observed = response or {}
+        self._emit(
+            event="call_finished",
+            run_id=run_id,
+            elapsed_seconds=max(0.0, time.monotonic() - started),
+            outcome=observed.get("outcome"),
+            return_code=observed.get("return_code"),
+            cleanup=observed.get("diagnostics", {}).get("cleanup"),
+        )
 
 
 def _prepare_run(
     application: ConfiguredApplication,
     arguments: dict[str, Any],
     reconciler: Reconciler | None,
+    call_log: _CallLog | None = None,
 ) -> RetainedRun | dict[str, Any]:
     validate_request(application.config, arguments)
     try:
@@ -144,6 +197,8 @@ def _prepare_run(
             },
         }
     try:
+        if call_log is not None:
+            call_log.start(output)
         run = RetainedRun(application.config, output)
         if reconciler is not None:
             run.resource_owner = reconciler.host.owner().encode()
@@ -263,43 +318,51 @@ def create_server(
                     related_request_id=str(context.request_id),
                 )
 
-        with anyio.CancelScope(shield=True):
+        call_log = _CallLog(application.config.command_argv)
+        response: dict[str, Any] | None = None
+
+        async def process_call() -> dict[str, Any]:
             run = await anyio.to_thread.run_sync(
-                _prepare_run, application, arguments, reconciler
+                _prepare_run, application, arguments, reconciler, call_log
             )
             if isinstance(run, dict):
-                response = run
-            else:
+                return run
+            try:
                 try:
-                    try:
-                        await send_progress(run.output)
-                    except Exception:
-                        # Failed delivery does not own accepted work.
-                        logging.getLogger(__name__).debug(
-                            "Run progress delivery failed", exc_info=True
-                        )
-                    admitted = await _ADMISSION.acquire_async(
-                        run, application.config.admission_timeout_seconds
+                    await send_progress(run.output)
+                except Exception:
+                    # Failed delivery does not own accepted work.
+                    logging.getLogger(__name__).debug(
+                        "Run progress delivery failed", exc_info=True
                     )
-                except BaseException as error:  # noqa: BLE001 - release reserved output
-                    response = await anyio.to_thread.run_sync(
-                        _fail_prepared_run, run.output, error
-                    )
-                else:
-                    # Admission already limits dispatch to one owner. Keep its
-                    # long-running worker separate from reservation/publication.
-                    response = await anyio.to_thread.run_sync(
-                        _finish_run,
-                        run,
-                        admitted,
-                        reconciler,
-                        limiter=anyio.CapacityLimiter(1) if admitted else None,
-                    )
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=json.dumps(response))],
-            structuredContent=response,
-            isError=response["outcome"] != "succeeded",
-        )
+                admitted = await _ADMISSION.acquire_async(
+                    run, application.config.admission_timeout_seconds
+                )
+            except BaseException as error:  # noqa: BLE001 - release reserved output
+                return await anyio.to_thread.run_sync(
+                    _fail_prepared_run, run.output, error
+                )
+            # Admission already limits dispatch to one owner. Keep its
+            # long-running worker separate from reservation/publication.
+            return await anyio.to_thread.run_sync(
+                _finish_run,
+                run,
+                admitted,
+                reconciler,
+                limiter=anyio.CapacityLimiter(1) if admitted else None,
+            )
+
+        try:
+            with anyio.CancelScope(shield=True):
+                response = await process_call()
+            assert response is not None  # This shield has no cancellation of its own.
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=json.dumps(response))],
+                structuredContent=response,
+                isError=response["outcome"] != "succeeded",
+            )
+        finally:
+            call_log.finish(response)
 
     return server
 
@@ -416,7 +479,7 @@ def serve_http(application: ConfiguredApplication, port: int) -> int:
 def _serve[**P](
     runner: Callable[P, Coroutine[Any, Any, None]], *args: P.args, **kwargs: P.kwargs
 ) -> int:
-    handler = logging.StreamHandler(sys.stderr)
+    handler = _ServiceLogHandler(sys.stderr)
     handler.setFormatter(DiagnosticFormatter("%(levelname)s: %(message)s"))
     root = logging.getLogger()
     previous = root.handlers[:]

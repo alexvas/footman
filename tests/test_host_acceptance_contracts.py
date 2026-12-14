@@ -27,6 +27,35 @@ from tests.test_python_check_lifecycle import scannable as scannable
 from tests.wheel_attribution_cases import CASES
 
 
+def test_simulated_docker_state_is_visible_during_updates(
+    tmp_path, monkeypatch, capsys
+):
+    from tests import host_integration_docker as docker
+
+    identity = "a" * 64
+    path = tmp_path / f"{identity}.json"
+    original = {"active": True, "destination": None, "copied": None, "owner": "owner"}
+    p.write(path, p.canonical(original))
+    write = p.write
+    updates = []
+
+    def observe_write(target, data):
+        if target.suffix != ".event":
+            updates.append(target)
+            assert p.load(path) == original
+        write(target, data)
+        if target.suffix != ".event":
+            assert p.load(path) == original
+
+    monkeypatch.setattr(p, "write", observe_write)
+    assert docker.main(tmp_path, ["container", "inspect", identity]) == 0
+    assert not updates
+    assert docker.main(tmp_path, ["rm", "-f", identity]) == 0
+    assert len(updates) == 1 and not updates[0].exists()
+    assert p.load(path) == {**original, "active": False}
+    assert capsys.readouterr().out.splitlines()[-1] == identity
+
+
 def test_acceptance_shared_profile_read_allows_foreign_owner(tmp_path):
     import hashlib
     import sys

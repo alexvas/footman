@@ -18,7 +18,29 @@ deployment boundary.
 
 There are no `run` or `mcp` subcommands, general host-command tool, or request-level
 configuration selector. MCP traffic does not use inherited stdio. Generated
-diagnostics go to stderr.
+diagnostics go to stderr. Every emitted service log record starts with its
+ISO 8601 UTC creation timestamp (`Z`), followed by `footman:`, the level and
+message. Multiline records carry the timestamp only on the first line. Direct
+stderr writes outside logging, retained subprocess streams and MCP messages do
+not receive this timestamp.
+
+## Accepted-call logs
+
+A successfully reserved MCP call emits a `call_started` INFO record before
+progress, admission, or dispatch. Its JSON message contains the reserved run
+ID, the phase (or `null`), and the full configured command argument array.
+Arguments are deliberately **not redacted**. Avoid passing secrets in argv,
+restrict access to service stderr, and limit its retention accordingly.
+
+When server-side processing returns or unwinds under Footman's control,
+`call_finished` uses the same run ID and reports monotonic elapsed seconds, the
+observed outcome, the command return code (or `null`), and the observed cleanup
+state (or `null` when unavailable). Unresolved cleanup is not settled cleanup.
+A refused call that never reserved output emits neither event. Abrupt process
+termination may leave a start without a finish; it proves neither the call's
+outcome nor cleanup. These records do not measure client receipt. For Pi timing,
+use the last matching progress notification and final tool result observed by
+Pi, not the server timestamps.
 
 ## Tool arguments
 

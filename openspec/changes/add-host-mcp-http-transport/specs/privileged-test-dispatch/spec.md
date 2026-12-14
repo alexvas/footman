@@ -693,6 +693,17 @@ flowchart TD
 - **AND** a call already started may finish after the deadline; Footman diagnoses expiry and starts no further cleanup in that pass
 - **AND** if removal fails, including with `RecursionError`, Footman diagnoses the failure, retains any ownership record, does not report the snapshot as deleted or restore partially deleted contents, and continues startup or admitted dispatch without rewriting the previous result
 
+#### Scenario: Continue reconciliation after an isolated candidate failure
+- **WHEN** snapshot removal fails or an individual results entry disappears between listing and inspection
+- **THEN** Footman diagnoses and skips the affected candidate, retains the ownership record on removal failure, and continues checking independent candidates in the same pass while the original allowance remains
+- **AND** a vanished entry does not authorize deletion of an unmatched snapshot, a record retired by this pass is not inspected again, and no new deletion starts after the deadline
+
+#### Scenario: Remove the current run's snapshot during finalization
+- **WHEN** a live run is eligible to remove its snapshot after verifying the root binding and satisfying the applicable container absence, helper settlement, and retention checks
+- **THEN** Footman removes the verified snapshot tree with one `shutil.rmtree` call. If a cleanup deadline applies, Footman checks it immediately before the call, does not start after expiry, and does not interrupt a call already in progress
+- **AND** if the call returns after cutoff, Footman diagnoses the overrun without renewing the budget
+- **AND** if removal fails, including with `RecursionError`, Footman diagnoses the failure, continues independent finalization and publishes the result without claiming snapshot deletion. It preserves any existing ownership record and remaining snapshot contents, with no rollback or retry in that finalization. Snapshot removal does not delete the results directory or its logs and report
+
 #### Scenario: A reconciliation helper is unsettled at cutoff
 - **WHEN** the five-second allowance ends while a helper still owns cleanup work
 - **THEN** Footman retains the same owner and continuation before leaving reconciliation, indexed by the affected resource identities, and allows unrelated dispatch to proceed. It does not signal, reap or release outside that owner or renew the cutoff

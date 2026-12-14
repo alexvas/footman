@@ -660,6 +660,14 @@ flowchart TD
 - **THEN** it looks for `snapshot-owner.json` beneath the current configured results root without following symlinks and within the shared five-second allowance. Discovery is best effort: a changed results root or missing record is not authority to delete an unattributed snapshot; Footman preserves it and emits a diagnostic
 - **AND** run finalization or later reconciliation removes the record only after confirming snapshot and associated container absence and settlement of their cleanup owners. If those conditions are unconfirmed or removal fails, Footman leaves the record and emits a diagnostic. This does not rewrite `result.json`
 
+#### Scenario: Diagnose ownership record retirement failure
+- **WHEN** the snapshot and associated container are confirmed absent and their cleanup owners have settled, but ownership record retirement fails
+- **THEN** Footman diagnoses the failure and continues without changing `result.json`. If unlink fails, the record remains. If unlink succeeds but the containing directory sync fails, report unconfirmed retirement durability without recreating the record
+
+#### Scenario: Preserve a labeled container without a matching ownership record
+- **WHEN** a reconciliation pass discovers a Footman-labeled container but cannot match it to an ownership record under the current results root
+- **THEN** Footman preserves the container and emits a diagnostic even if the label identifies an orphan, then continues startup or dispatch
+
 #### Scenario: Verify launch ownership before record retirement
 - **WHEN** relocated or host acceptance exercises dispatch
 - **THEN** a bounded test-only observer captures the actual durably published `snapshot-owner.json` before cleanup can retire it, verifies its binding against the live directory without following symlinks, and retains the checked record and observed identity separately for that run
@@ -678,6 +686,12 @@ flowchart TD
 #### Scenario: Reconciliation cannot remove a prior resource
 - **WHEN** removal fails, container absence cannot be confirmed, or the reconciliation allowance expires
 - **THEN** Footman emits explicit diagnostics and continues startup or the new dispatch. It does not remove an associated snapshot while container absence is unconfirmed, extend the previous cleanup deadline, take over an active cleanup continuation, or rewrite a prior report
+
+#### Scenario: Snapshot removal crosses the reconciliation deadline or fails
+- **WHEN** Footman is ready to delete a snapshot after verifying its root binding and satisfying the applicable container absence and helper settlement conditions
+- **THEN** it uses `shutil.rmtree` for the snapshot tree and checks the reconciliation deadline immediately before each call, not between individual deletions within that call
+- **AND** a call already started may finish after the deadline; Footman diagnoses expiry and starts no further cleanup in that pass
+- **AND** if removal fails, including with `RecursionError`, Footman diagnoses the failure, retains any ownership record, does not report the snapshot as deleted or restore partially deleted contents, and continues startup or admitted dispatch without rewriting the previous result
 
 #### Scenario: A reconciliation helper is unsettled at cutoff
 - **WHEN** the five-second allowance ends while a helper still owns cleanup work

@@ -50,6 +50,30 @@ def settings(tmp_path):
     }
 
 
+@pytest.mark.parametrize("configured", [None, 0.25, 300])
+def test_admission_timeout_loads_with_default_and_explicit_values(
+    settings, tmp_path, configured
+):
+    if configured is not None:
+        settings["admission_timeout_seconds"] = configured
+    configuration = configuration_module().load_configuration(
+        save(tmp_path / "operator.toml", settings)
+    )
+    assert configuration.admission_timeout_seconds == (
+        300 if configured is None else configured
+    )
+
+
+@pytest.mark.parametrize("invalid", [0, -1, True, "2", float("inf"), float("nan")])
+def test_admission_timeout_rejects_invalid_values(settings, tmp_path, invalid):
+    configuration = configuration_module()
+    settings["admission_timeout_seconds"] = invalid
+    with pytest.raises(
+        configuration.ConfigurationError, match="admission_timeout_seconds"
+    ):
+        validate(settings, tmp_path)
+
+
 def save(path, settings):
     text = "\n".join(f"{key} = {json.dumps(value)}" for key, value in settings.items())
     write_bytes(path, text.encode())

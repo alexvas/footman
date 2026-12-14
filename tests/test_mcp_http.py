@@ -317,6 +317,66 @@ def _argv(tmp_path, *, port=None, extra_fields=None):
     return [sys.executable, "-P", "-m", "footman", "--config", str(config)]
 
 
+@pytest.mark.parametrize("failure", [None, OSError("bind failed"), KeyboardInterrupt()])
+def test_loopback_listener_has_one_release_authority(monkeypatch, failure):
+    from footman import server
+
+    calls = []
+
+    class Candidate:
+        def setsockopt(self, *_args):
+            calls.append("options")
+
+        def bind(self, address):
+            calls.append(address)
+            if failure is not None:
+                raise failure
+
+        def listen(self):
+            calls.append("listen")
+
+        def close(self):
+            calls.append("close")
+            raise OSError("release failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server.socket, "socket", lambda *_args: Candidate())
+        if failure is None:
+            owner = server.loopback_listener(0)
+            with pytest.raises(OSError, match="release failed"):
+                owner.close()
+            owner.close()
+        else:
+            with pytest.raises(type(failure)) as raised:
+                server.loopback_listener(0)
+            if isinstance(failure, OSError):
+                assert raised.value.__cause__ is failure
+            else:
+                assert raised.value is failure
+    assert calls == [
+        "options",
+        ("127.0.0.1", 0),
+        *(["listen"] if failure is None else []),
+        "close",
+    ]
+
+
+def _identity_cli(argv):
+    """Run the CLI without provenance bootstrap, injecting only host identity."""
+    code = """
+import os, runpy, sys, uuid
+from footman import server
+from footman.identity import HostIdentity
+create = server.create_server
+server.create_server = lambda app: create(
+    app, identity_provider=lambda: HostIdentity(uuid.UUID(int=1), uuid.UUID(int=2), os.getpid())
+)
+runpy.run_module('footman', run_name='__main__', alter_sys=True)
+"""
+    assert argv[2:4] == ["-m", "footman"]
+    return [*argv[:2], "-c", code, *argv[4:]]
+
+
 def test_startup_rejects_cli_port_before_loading_legacy_configuration(tmp_path):
     with _refusal_child(
         [*_argv(tmp_path), "--port", str(transport.loopback_port())]
@@ -386,7 +446,7 @@ def test_direct_http_discovery_does_not_authorize_verified_evidence(tmp_path):
 
     async def discover():
         async with transport.http_transport(
-            argv,
+            _identity_cli(argv),
             port=port,
             cwd=tmp_path,
             env=service.clean_environment(),
@@ -427,7 +487,7 @@ def test_startup_serves_http_without_using_stdin_for_protocol_or_lifetime(tmp_pa
 
     argv = _argv(tmp_path, port=port)
     port = service.configured_port(Path(argv[-1]))
-    with _ordinary_child(argv, stdin_mode="pipe") as child:
+    with _ordinary_child(_identity_cli(argv), stdin_mode="pipe") as child:
         anyio.run(initialize)
         child.write_stdin(
             b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":'
@@ -445,7 +505,9 @@ def test_startup_occupied_loopback_port_refuses_without_fallback(tmp_path):
         blocker.stream.bind(("127.0.0.1", 0))
         blocker.stream.listen()
         port = blocker.stream.getsockname()[1]
-        with _refusal_child(_argv(tmp_path, port=port), stdin_mode="pipe") as child:
+        with _refusal_child(
+            _identity_cli(_argv(tmp_path, port=port)), stdin_mode="pipe"
+        ) as child:
             result = child.capture()
     assert result.returncode != 0
     assert not result.stdout
@@ -479,14 +541,16 @@ def test_phase_validation_at_http_boundary(tmp_path, phase, require_phase, accep
             return await session.call_tool("run_privileged_command", arguments)
 
     with _ordinary_child(
-        [
-            sys.executable,
-            "-P",
-            "-m",
-            "footman",
-            "--config",
-            str(world["config"]),
-        ],
+        _identity_cli(
+            [
+                sys.executable,
+                "-P",
+                "-m",
+                "footman",
+                "--config",
+                str(world["config"]),
+            ]
+        ),
         popen_kwargs={"cwd": world["cwd"], "env": world["env"]},
     ):
         result = anyio.run(request)
@@ -503,4 +567,4 @@ def test_phase_validation_at_http_boundary(tmp_path, phase, require_phase, accep
     assert result.isError and result.structuredContent is None, result
     assert not (tmp_path / "results").exists()
     assert not (tmp_path / "snapshots").exists()
-    assert not service.records(journal)
+    assert [row["operation"] for row in service.records(journal)] == ["discover"]

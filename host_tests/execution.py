@@ -21,6 +21,7 @@ from footman.filesystem.cleanup import CleanupFailures
 from footman.filesystem.descriptors import DirectoryDescriptor
 from footman.filesystem.operations import PosixDescriptorOps
 from footman.process import OwnedProcess, ProcessStream, StreamOutcome
+from footman.server import loopback_listener
 from host_tests.provenance import verified_session
 from tests import host_acceptance_assertions as assertions
 from tests import mcp_provenance as p
@@ -311,6 +312,7 @@ class HostFlow:
 
     def execute(self, scenario: dict[str, Any]) -> dict[str, Any]:
         context = dict(self.context)
+        context["docker_argv_observation"] = str(scenario["case"] / "docker-argv")
         if self.services:
             context["provenance_evidence_path"] = str(
                 scenario["case"] / "provenance.json"
@@ -319,18 +321,34 @@ class HostFlow:
         self.services.append(observation)
 
         async def call() -> Any:
-            async with verified_session(
-                context, scenario["config"], observation, dispatch=True
-            ) as session:
-                tools = (await session.list_tools()).tools
-                assertions.require(
-                    [t.name for t in tools] == ["run_privileged_command"],
-                    "unexpected MCP tools",
+            with loopback_listener(0) as listener:
+                config = scenario["config"]
+                settings = tomllib.loads(p.read(config).decode())
+                settings["port"] = listener.stream.getsockname()[1]
+                listening_config = config.with_name("listener-" + config.name)
+                p.write(
+                    listening_config,
+                    "".join(
+                        f"{key} = {json.dumps(value)}\n"
+                        for key, value in settings.items()
+                    ).encode(),
                 )
-                return await session.call_tool(
-                    "run_privileged_command",
-                    {} if scenario["phase"] is None else {"phase": scenario["phase"]},
-                )
+                context["listener_fd"] = listener.stream.fileno()
+                context["listener_handoff"] = listener.close
+                async with verified_session(
+                    context, listening_config, observation, dispatch=True
+                ) as session:
+                    tools = (await session.list_tools()).tools
+                    assertions.require(
+                        [t.name for t in tools] == ["run_privileged_command"],
+                        "unexpected MCP tools",
+                    )
+                    return await session.call_tool(
+                        "run_privileged_command",
+                        {}
+                        if scenario["phase"] is None
+                        else {"phase": scenario["phase"]},
+                    )
 
         primary = None
         result = None
@@ -458,6 +476,20 @@ class HostFlow:
             self.context["configured_image_id"] if arg == "{image_id}" else arg
             for arg in settings["container_start_argv"]
         ]
+        journal = scenario["case"] / "docker-argv"
+        run_id = observed["manifest"]["run_id"]
+        binding = p.load(journal / f"{run_id}-owner.json")
+        assertions.require(
+            binding["snapshot_name"] == run_id,
+            "snapshot ownership evidence run mismatch",
+        )
+        launch.insert(
+            launch.index("--"), f"--label=io.footman.resource-owner={binding['owner']}"
+        )
+        actual = [p.load(path) for path in journal.glob("*-docker-run.json")]
+        assertions.require(
+            actual == [launch[1:]], "independently observed Docker argv mismatch"
+        )
         assertions.require(
             observed["manifest"]["startup"]["argv"] == launch,
             "configured launch argv mismatch",

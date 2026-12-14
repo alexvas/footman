@@ -699,6 +699,20 @@ See [Test-bootstrap stderr provenance](#test-bootstrap-stderr-provenance) for
 the reserved stderr namespace these tests use and the diagnostic collision
 guard they prove.
 
+### HTTP admission and recovery
+
+Run `python -m pytest -q tests/test_mcp_http_admission.py tests/test_mcp_http_progress.py tests/test_mcp_http_lifecycle.py`.
+The HTTP bootstrap supplies a test host identity; the persistent Docker fixture
+simulates a local store and does not verify a real daemon. The host dispatch and
+host assertion fixtures reserve a loopback listener on an ephemeral port before
+launch. They pass the inherited descriptor to the test bootstrap and release
+only the parent's copy after child acquisition. The server uses that listener
+without binding the port again. Direct production startup still binds the
+configured port and fails if it is occupied. Tests can set the
+optional `admission_timeout_seconds` below its 300-second default. In deployments,
+budget the client timeout for admission waiting plus execution, cleanup and
+publication, and do not retry automatically on timeout or disconnect.
+
 ## Standalone Linux proc-observer regression suite
 
 Register and run the observer repair separately, with the same Linux/POSIX and

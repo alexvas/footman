@@ -240,7 +240,16 @@ def world(root, tmp, context="development", **options):
 
 
 @asynccontextmanager
-async def client(w, *, timeout=35, after_disconnect=None):
+async def client(w, *, timeout=35, after_disconnect=None, listener=None):
+    env = w["env"]
+    listener_fd = None
+    if listener is not None:
+        listener_fd = listener.stream.fileno()
+        env = env | {"FOOTMAN_BOOTSTRAP_TEST_LISTENER_FD": str(listener_fd)}
+
+    async def release_parent_listener():
+        listener.close()
+
     _, entries = p.manifest_set(w["manifest"])
     parser = p.AttestationParser(entries)
     observation = TransportObservation()
@@ -248,13 +257,15 @@ async def client(w, *, timeout=35, after_disconnect=None):
         w["argv"],
         port=w["port"],
         cwd=w["cwd"],
-        env=w["env"],
+        env=env,
         timeout_seconds=timeout,
         grace_seconds=HTTP_STOP_GRACE_SECONDS,
         stop_policy=HTTP_STOP_POLICY,
         parser=parser,
         observation=observation,
         after_disconnect=after_disconnect,
+        listener_fd=listener_fd,
+        after_acquire=release_parent_listener if listener is not None else None,
     ) as streams:
         protocol_seconds = min(10, timeout)
         async with ClientSession(
@@ -410,7 +421,12 @@ def exercise_invalid_request(root, tmp, arguments):
     )
 
 
-def install_docker(w, *, failure="command", status=0, delay=0, release_gates=None):
+def install_docker(
+    w, *, failure="command", status=0, delay=0, release_gates=None, store=None
+):
+    if store is None:
+        store = w["tmp"] / "docker-store"
+        store.mkdir(mode=0o700)
     directory = w["tmp"] / "docker-tools"
     directory.mkdir(mode=0o700)
     record = w["tmp"] / "docker-records"
@@ -428,6 +444,7 @@ def install_docker(w, *, failure="command", status=0, delay=0, release_gates=Non
                 "status": status,
                 "delay": delay,
                 "release_gates": release_gates or {},
+                "store": str(store) if store is not None else None,
             }
         ),
     )
@@ -1844,7 +1861,8 @@ def exercise_partial_reservation(root, tmp):
                 "original storage diagnostic lost",
             )
             check(
-                not (tmp / "snapshots").exists() and not records(directory),
+                not (tmp / "snapshots").exists()
+                and [row["operation"] for row in records(directory)] == ["discover"],
                 "storage failure reached snapshot/Docker",
             )
             second = await session.call_tool(

@@ -1432,11 +1432,14 @@ def simulated_host_run(request, tmp_path_factory):
     """Actual MCP/manifest observations, explicitly with a scripted Docker CLI."""
     import anyio
 
+    from footman.server import loopback_listener
     from tests import mcp_contract_support as service
 
     tmp = tmp_path_factory.mktemp("host-assertion-simulation")
     phase, status = request.param
-    world = service.world(h.ROOT, tmp)
+    listener = loopback_listener(0)
+    request.addfinalizer(listener.close)
+    world = service.world(h.ROOT, tmp, port=listener.stream.getsockname()[1])
     repo = world["repo"]
     tree = repo.git("write-tree").stdout.decode().strip()
     staged_bytes = repo.git("show", tree + ":payload").stdout
@@ -1446,7 +1449,7 @@ def simulated_host_run(request, tmp_path_factory):
     observed = {}
 
     async def scenario():
-        async with service.client(world) as (session, _):
+        async with service.client(world, listener=listener) as (session, _):
             result = await session.call_tool(
                 "run_privileged_command", {} if phase is None else {"phase": phase}
             )
@@ -1460,7 +1463,10 @@ def simulated_host_run(request, tmp_path_factory):
     manifest = p.load(value["resultPath"])
     calls = service.records(directory)
     assert [item["operation"] for item in calls] == [
+        "discover",
+        "discover",
         "launch",
+        "verify-ownership",
         "inspect",
         "mkdir",
         "copy",
@@ -2498,8 +2504,21 @@ def test_runner_preserves_literal_configured_image_and_diagnostic_observed_ident
         if name.endswith("-call.json")
     ]
     launch = [item["argv"] for item in calls if item["argv"][0] == "run"]
+    ownership = p.load(
+        records / "service-stub-records" / f"{retained['run_id']}-owner.json"
+    )
+    assert ownership["snapshot_name"] == retained["run_id"]
     assert launch == [
-        ["run", "--detach=true", "--pull=never", "--", image, "sleep", "infinity"]
+        [
+            "run",
+            "--detach=true",
+            "--pull=never",
+            f"--label=io.footman.resource-owner={ownership['owner']}",
+            "--",
+            image,
+            "sleep",
+            "infinity",
+        ]
     ]
 
 
@@ -9704,7 +9723,11 @@ def test_host_copy_assertions_pin_native_manifest_identity(simulated_host_run, f
     if fault == "image":
         manifest["configured_image_id"] = "a" * 12
     elif fault == "inspection":
-        manifest["infrastructure_operations"][0]["argv"][-1] = "f" * 64
+        next(
+            op
+            for op in manifest["infrastructure_operations"]
+            if op["name"] == "inspect"
+        )["argv"][-1] = "f" * 64
     elif fault == "mkdir":
         manifest["infrastructure_operations"][1]["argv"].insert(-1, "-p")
     elif fault == "copy":
@@ -9751,7 +9774,11 @@ def test_host_copy_assertions_require_observed_inspection_image(
             "observed-unrelated": unrelated,
         }[fault]
     else:
-        output = manifest["infrastructure_operations"][0]["stdout"]
+        output = next(
+            op
+            for op in manifest["infrastructure_operations"]
+            if op["name"] == "inspect"
+        )["stdout"]
         fields = base64.b64decode(output["excerpt_base64"]).rstrip(b"\n").split(b"|")
         assert len(fields) == 3 and fields[2] == observed.encode()
         if fault == "inspection-missing":
@@ -9868,17 +9895,37 @@ def test_host_producer_success_pipeline_retains_separate_sessions(
                     ],
                 )
                 settings = tomllib.loads(p.read(scenario["config"]).decode())
-                manifest["startup"]["argv"] = [
+                prefix = "--label=io.footman.resource-owner="
+                label = next(
+                    arg for arg in manifest["startup"]["argv"] if arg.startswith(prefix)
+                )
+                launch = [
                     context["configured_image_id"] if arg == "{image_id}" else arg
                     for arg in settings["container_start_argv"]
                 ]
+                launch.insert(launch.index("--"), label)
+                manifest["startup"]["argv"] = launch
+                journal = Path(selected["docker_argv_observation"])
+                journal.mkdir(mode=0o700)
+                p.write(
+                    journal / f"{manifest['run_id']}-owner.json",
+                    p.canonical(
+                        {
+                            "snapshot_name": manifest["run_id"],
+                            "owner": label.removeprefix(prefix),
+                        }
+                    ),
+                )
+                p.write(journal / "synthetic-docker-run.json", p.canonical(launch[1:]))
                 manifest["snapshot"].update(
                     tree_id=scenario["tree"],
                     path=str(directory / "never-acquired-snapshot"),
                 )
-                operations = manifest["infrastructure_operations"]
-                operations[1]["argv"][-1] = destination
-                operations[2]["argv"] = [
+                operations = {
+                    op["name"]: op for op in manifest["infrastructure_operations"]
+                }
+                operations["mkdir"]["argv"][-1] = destination
+                operations["cp"]["argv"] = [
                     "docker",
                     "cp",
                     manifest["snapshot"]["path"] + "/.",
@@ -9915,8 +9962,8 @@ def test_host_producer_success_pipeline_retains_separate_sessions(
                         docker_command_argv=[],
                     )
                     value.update(return_code=None, outcome="dispatch_failed")
-                    operations[1]["return_code"] = 1
-                    operations[2].update(argv=[], return_code=None)
+                    operations["mkdir"]["return_code"] = 1
+                    operations["cp"].update(argv=[], return_code=None)
                     streams.update(stdout=b"", stderr=b"")
                 for stream, field in (
                     ("stdout", "stdoutPath"),

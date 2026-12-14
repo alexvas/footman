@@ -21,6 +21,53 @@ from tests.test_output_reservation import FILES, config
 __all__ = ["config", "source"]
 
 
+@pytest.mark.parametrize("boundary", ["capture", "export"])
+def test_git_cleanup_holds_admission_after_failure_publication(
+    config, monkeypatch, boundary
+):
+    from footman import server
+    from footman.configuration import ConfiguredApplication
+    from footman.snapshot import SnapshotError, SnapshotReservation
+
+    application = ConfiguredApplication(
+        dataclasses.replace(config, admission_timeout_seconds=0.05)
+    )
+    helper = SimpleNamespace(cleanup_status=SimpleNamespace(complete=False))
+    dispatches = []
+
+    def fail_with_helper(snapshot, _argument):
+        dispatches.append(snapshot.path)
+        if len(dispatches) == 1:
+            snapshot._processes.append(helper)
+            raise SnapshotError("Git operation failed while helper was settling")
+        raise SnapshotError("fresh run reached Git")
+
+    monkeypatch.setattr(server, "_ADMISSION", server._Admission())
+    if boundary == "export":
+        monkeypatch.setattr(SnapshotReservation, "capture", lambda *_: None)
+    monkeypatch.setattr(SnapshotReservation, boundary, fail_with_helper)
+
+    first = server.execute(application, {"phase": "owner"})
+    first_path = Path(first["resultPath"])
+    failure_report = first_path.read_bytes()
+    cleanup = json.loads(failure_report)["cleanup"]
+    assert first["outcome"] == "dispatch_failed"
+    assert cleanup["resources_complete"] is False
+    assert cleanup["snapshot_deleted"] is False
+    assert dispatches[0].is_dir()
+
+    waiter = server.execute(application, {"phase": "waiter"})
+    assert waiter["outcome"] == "admission_timed_out"
+    assert len(dispatches) == 1
+
+    helper.cleanup_status.complete = True
+    fresh = server.execute(application, {"phase": "fresh"})
+    assert fresh["outcome"] == "dispatch_failed"
+    assert len(dispatches) == 2
+    assert dispatches[0].is_dir()
+    assert first_path.read_bytes() == failure_report
+
+
 def api():
     import footman
 

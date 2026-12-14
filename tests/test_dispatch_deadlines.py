@@ -369,9 +369,9 @@ def test_real_timeout_is_stage_independent(tmp_path, source):
         )
         for attempt in attempts:
             if attempt.phase == "working":
-                expected_grace = (cfg.cleanup_grace_seconds / 10) * (
-                    6 if attempt.argv == expected_working[-1] else 1
-                )
+                expected_grace = cfg.cleanup_grace_seconds / 10
+                if attempt.argv == expected_working[-1]:
+                    expected_grace += cfg.cleanup_grace_seconds / 2
                 assert attempt.grace_seconds == expected_grace
         for phase, sequence in sequences.items():
             sequence.assert_owners_settled()

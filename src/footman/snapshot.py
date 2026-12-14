@@ -11,6 +11,7 @@ import errno
 import hashlib
 import os
 import re
+import shutil
 import stat
 import threading
 import time
@@ -344,11 +345,10 @@ class SnapshotReservation:
         return self._root
 
     def remove(self, *, deadline: float | None = None) -> None:
-        """Delete only this live reservation; caller confirms external absence.
+        """Remove the verified tree once; caller confirms external absence.
 
-        One attempt, including failed/interrupted removal. No chmod, following
-        links, ambient recursion or reopening after an ambiguous close. Retained
-        export capabilities remain owned by close(), independently of deletion.
+        The deadline gates the entire operation, not its individual deletions.
+        Retained export capabilities remain owned by close().
         """
         with self._lock:
             if self._removal_attempted:
@@ -360,22 +360,31 @@ class SnapshotReservation:
                 parent = self._directories[self._directories.index(root) - 1]
                 self._validate_cleanup_directory(parent, self.path.parent)
                 self._same_cleanup_child(parent, self.path.name, root)
-                self._remove_contents(root, self.path)
-                self._validate_cleanup_directory(parent, self.path.parent)
-                self._same_cleanup_child(parent, self.path.name, root)
-                parent.remove_child_directory(self.path.name)
+                if not shutil.rmtree.avoids_symlink_attacks:
+                    raise SnapshotError("safe snapshot tree removal is unavailable")
+                self._check_removal_deadline()
+                try:
+                    shutil.rmtree(self.path.name, dir_fd=parent.fd)
+                except RecursionError as error:
+                    raise SnapshotError(
+                        "snapshot tree removal exceeded the recursion limit"
+                    ) from error
+                self._check_removal_deadline()
             except BaseException as error:
                 self.removal_failure = error
                 raise
 
-    def _validate_cleanup_directory(
-        self, directory: DirectoryDescriptor, path: Path
-    ) -> None:
+    def _check_removal_deadline(self) -> None:
         if (
             self._removal_deadline is not None
             and time.monotonic() >= self._removal_deadline
         ):
             raise SnapshotError("snapshot cleanup allowance exhausted")
+
+    def _validate_cleanup_directory(
+        self, directory: DirectoryDescriptor, path: Path
+    ) -> None:
+        self._check_removal_deadline()
         if Path(os.readlink(f"/proc/self/fd/{directory.fd}")) != path:
             raise SnapshotError("cleanup capability moved from reserved path")
         if self._ops.fstat(directory.fd).st_uid != os.geteuid():
@@ -386,27 +395,10 @@ class SnapshotReservation:
     ) -> None:
         actual = parent.stat_child(name)
         opened = self._ops.fstat(child.fd)
+        if actual.st_uid != os.geteuid() or opened.st_uid != os.geteuid():
+            raise SnapshotError("cleanup directory owner validation failed")
         if (actual.st_dev, actual.st_ino) != (opened.st_dev, opened.st_ino):
             raise SnapshotError("cleanup entry identity changed")
-
-    def _remove_contents(self, directory: DirectoryDescriptor, path: Path) -> None:
-        self._validate_cleanup_directory(directory, path)
-        for name in directory.list_names():
-            self._validate_cleanup_directory(directory, path)
-            entry = directory.stat_child(name)
-            if entry.st_uid != os.geteuid():
-                raise SnapshotError("cleanup entry owner validation failed")
-            if stat.S_ISDIR(entry.st_mode):
-                with directory.open_directory(name) as child:
-                    self._same_cleanup_child(directory, name, child)
-                    self._remove_contents(child, path / name)
-                    self._validate_cleanup_directory(directory, path)
-                    self._same_cleanup_child(directory, name, child)
-                    directory.remove_child_directory(name)
-            else:
-                # Includes symlinks: unlink the entry, never its target.
-                self._validate_cleanup_directory(directory, path)
-                directory.unlink_child(name)
 
     def _new_file(self, parent: DirectoryDescriptor, name: str) -> OwnedDescriptor:
         base = parent.child_basename(name)
@@ -586,6 +578,20 @@ class SnapshotReservation:
                         raise SnapshotError("symlink target traverses a non-directory")
                     resolved.append(part)
 
+    def durable_binding(self) -> tuple[int, int]:
+        """Persist the reserved directory path and return its live identity."""
+        with self._lock:
+            root = self._leaf()
+            stat = os.fstat(root.fd)
+            # Existing parents can belong to a prior, interrupted reservation.
+            # Sync the entire held path rather than assuming they are durable.
+            for directory in reversed(
+                self._directories[: self._directories.index(root) + 1]
+            ):
+                os.fsync(directory.fd)
+            self._leaf()
+            return stat.st_dev, stat.st_ino
+
     def copy_source(self) -> Path:
         """Borrow the validated canonical source only after complete export."""
         with self._lock:
@@ -655,6 +661,41 @@ class SnapshotReservation:
             except DescriptorError as error:
                 raise SnapshotError("unsafe snapshot export directory") from error
             self._export_complete = True
+
+
+def reopen_snapshot(
+    root: Path, run_id: str, device: int, inode: int
+) -> SnapshotReservation | None:
+    """Acquire only a snapshot that matches an independently saved binding."""
+    if _RUN_ID.fullmatch(run_id) is None or not root.is_absolute():
+        raise SnapshotError("invalid saved snapshot path")
+    snapshot = SnapshotReservation(root / run_id, timeout_seconds=5, grace_seconds=1)
+    try:
+        parent = DirectoryDescriptor.open_secure_path(
+            snapshot._ops, root, label="saved snapshot root"
+        )
+        snapshot._directories.append(parent)
+        try:
+            leaf = parent.open_directory(run_id)
+        except DescriptorError as error:
+            if (
+                not isinstance(error.cause, FileNotFoundError)
+                or error.stage != "open-descriptor"
+            ):
+                raise
+        else:
+            snapshot._directories.append(leaf)
+            snapshot._root = leaf
+            snapshot._leaf()
+            actual = snapshot._ops.fstat(leaf.fd)
+            if (actual.st_dev, actual.st_ino) != (device, inode):
+                raise SnapshotError("saved snapshot device/inode mismatch")
+            return snapshot
+    except BaseException as error:
+        snapshot.close(error)
+        raise
+    snapshot.close()
+    return None
 
 
 def reserve_snapshot(

@@ -54,8 +54,9 @@ class Flow:
             for mapping in (value["value"],value["manifest"]):
                 mapping.update(outcome="dispatch_failed",return_code=None)
             value["manifest"]["docker_command_argv"]=[]
-            value["manifest"]["infrastructure_operations"][1]["return_code"]=1
-            value["manifest"]["infrastructure_operations"][2].update(argv=[],return_code=None)
+            operations={row["name"]:row for row in value["manifest"]["infrastructure_operations"]}
+            operations["mkdir"]["return_code"]=1
+            operations["cp"].update(argv=[],return_code=None)
             value["streams"].update(stdout=b"",stderr=b"")
         return value
     def verify(self,scenario,observed):

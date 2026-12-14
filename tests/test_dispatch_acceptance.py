@@ -1100,8 +1100,15 @@ def test_relocated_managed_stop_during_accepted_work(
     assert len(outcomes) == 1
     assert outcomes[0]["outcome"] == "succeeded"
     assert outcomes[0]["cleanup"]["confirmed_absent"]
-    for operation in (["run"], ["rm"], ["container", "ls"]):
+    for operation in (["run"], ["rm"]):
         assert sum(row[: len(operation)] == operation for row in calls()) == 1
+    assert (
+        sum(
+            row[:2] == ["container", "ls"] and any(arg.startswith("id=") for arg in row)
+            for row in calls()
+        )
+        == 1
+    )
 
 
 @pytest.mark.sleepy
@@ -1684,6 +1691,9 @@ def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status):
     provenance.write(repo.path / "untracked", b"not an input\n")
     initial = repo.identity()
     records = service.install_docker(world, status=status, delay=1)
+    ownership = tmp_path / "ownership-observation"
+    ownership.mkdir()
+    world["env"]["FOOTMAN_BOOTSTRAP_TEST_OWNERSHIP_OBSERVATION"] = str(ownership)
     observed = {}
 
     async def scenario():
@@ -1761,7 +1771,10 @@ def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status):
     assert manifest["phase"] == phase
     assert manifest["output_directory"] == str(expected_path)
     assert [call["operation"] for call in calls] == [
+        "discover",
+        "discover",
         "launch",
+        "verify-ownership",
         "inspect",
         "mkdir",
         "copy",
@@ -1769,16 +1782,19 @@ def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status):
         "remove",
         "confirm",
     ]
-    assert calls[4]["argv"] == expected_argv
-    assert calls[3]["argv"] == [
+    assert calls[7]["argv"] == expected_argv
+    assert calls[6]["argv"] == [
         "cp",
         str(observed["source"]) + "/.",
         identity + ":/workspace/source/",
     ]
-    assert calls[0]["argv"] == [
+    evidence = provenance.load(ownership / f"{manifest['run_id']}-owner.json")
+    assert evidence["snapshot_name"] == manifest["run_id"]
+    assert calls[2]["argv"] == [
         "run",
         "--detach=true",
         "--pull=never",
+        f"--label=io.footman.resource-owner={evidence['owner']}",
         "--",
         "d9e853e87e55",
         "sleep",

@@ -96,6 +96,28 @@ cleanup. It is not a heartbeat, and delivery is not guaranteed. A failed send
 does not stop accepted work. Calls without a token or without a successful
 reservation do not get an announcement.
 
+## Admission and recovery
+
+Only one accepted run dispatches at a time across HTTP sessions. The optional
+`admission_timeout_seconds` setting defaults to 300 seconds. Budget the client
+result timeout for admission waiting, execution, cleanup and publication. A run
+that exhausts its admission allowance returns `admission_timed_out` with a null
+return code; it creates no snapshot and submits no Docker work. Do not retry
+automatically after a timeout or disconnect.
+
+Run one Footman server per host. Footman requires valid `/etc/machine-id` and
+`/proc/sys/kernel/random/boot_id` values at startup. Let Footman alone manage its
+snapshot root, and never recreate a directory at a retired run path; only under
+those conditions does reconciliation guarantee it will not delete a replacement.
+
+Keep the same local Docker daemon and data store for launch, presence checks and
+removal, including after Footman restarts. Restarting Docker with its store
+preserved is supported. Before switching daemons or replacing the store, stop
+accepting new runs and finish cleanup on the original daemon and store. If the
+original store is no longer available, keep Footman stopped for the affected
+deployment and preserve the snapshots and ownership records for manual resolution.
+An unchanged socket path or an empty query does not establish store continuity.
+
 ## Verification boundary
 
 The Docker-free [Phase-9 suite](testing.md#phase-9-mcp-transport-and-server-suite)

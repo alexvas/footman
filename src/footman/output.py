@@ -116,6 +116,14 @@ class OutputReservation:
         """Borrowed descriptors only; ownership never leaves this reservation."""
         return MappingProxyType(self._views)
 
+    def sync_publication_parents(self) -> None:
+        """Sync ancestor entries after a record is durable in the leaf."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("output directory handles have been released")
+            for directory in reversed(self._directories[:-1]):
+                os.fsync(directory.fd)
+
     def close_files(self) -> None:
         """Settle all retained file owners before final manifest publication.
 

@@ -49,6 +49,9 @@ command_argv = ["cargo", "test", "--locked"]
 # Finite numbers, 0 < timeout <= 86400; 0 < cleanup grace <= 300 (seconds).
 timeout_seconds = 3600
 cleanup_grace_seconds = 10
+# Optional (default 300): maximum time waiting for the server-wide dispatch slot.
+# Budget the client result timeout for waiting plus execution, cleanup and publication.
+admission_timeout_seconds = 300
 # All five result files are sensitive: command/startup output, raw infrastructure
 # excerpts and generated messages may contain credentials/environment secrets.
 # There is no content redaction; Base64 offers no secrecy. Restrict access and

@@ -303,7 +303,7 @@ def test_action_continuation_start_failure_is_terminal_and_retained(monkeypatch)
     observation = action.observe()
     assert observation.done and observation.cleanup_complete
     assert observation.failures[0].error is error
-    assert observation.failures[0].kind is FailureKind.UNEXPECTED
+    assert observation.failures[0].kind is FailureKind.ORDINARY
     action.start(StopContext("repeat", 0, time.monotonic() + 100))
     action.cancel(time.monotonic() + 100)
     assert calls == [] and not action.confirmed_absent
@@ -394,11 +394,12 @@ def test_done_does_not_mean_helper_settlement():
     assert calls == before
 
 
-@pytest.mark.parametrize(
-    "fault", ["permission", "owner", "interrupt", "close", "operation-close"]
-)
+@pytest.mark.parametrize("fault", ["permission", "owner", "interrupt", "recursion"])
 def test_dev_snapshot_permission_retention(tmp_path, source, monkeypatch, fault):
     api()
+    from types import SimpleNamespace
+
+    from footman import snapshot
     from footman.filesystem.descriptors import DirectoryDescriptor
 
     sentinel = tmp_path / "sentinel"
@@ -410,57 +411,45 @@ def test_dev_snapshot_permission_retention(tmp_path, source, monkeypatch, fault)
         if fault == "interrupt"
         else PermissionError(errno.EACCES, "denied")
     )
-    close_error = OSError("close")
-    released = []
-    original_close = DirectoryDescriptor.close
-    original_list = DirectoryDescriptor.list_names
+    calls = []
     original_stat = DirectoryDescriptor.stat_child
 
-    def list_names(self):
-        if capability_path(self) == source.path and fault in (
-            "permission",
-            "interrupt",
-            "operation-close",
-        ):
-            raise error
-        return original_list(self)
+    def remove_tree(name, *, dir_fd):
+        calls.append(name)
+        assert os.readlink(f"/proc/self/fd/{dir_fd}") == str(source.path.parent)
+        if fault == "recursion":
+            raise RecursionError("tree too deep")
+        raise error
 
     def stat_child(self, name, **kwargs):
         result = original_stat(self, name, **kwargs)
-        if capability_path(self) == source.path and fault == "owner":
+        if (
+            capability_path(self) == source.path.parent
+            and name == source.path.name
+            and fault == "owner"
+        ):
             fields = list(result)
             fields[4] = os.geteuid() + 1
             return os.stat_result(fields)
         return result
 
-    def close(self):
-        path = None if self.released else capability_path(self)
-        if not self.released:
-            released.append(self.fd)
-        original_close(self)
-        if (
-            path is not None
-            and path.parent == source.path
-            and fault in ("close", "operation-close")
-        ):
-            raise close_error
-
-    monkeypatch.setattr(DirectoryDescriptor, "list_names", list_names)
+    remove_tree.avoids_symlink_attacks = True
+    monkeypatch.setattr(snapshot, "shutil", SimpleNamespace(rmtree=remove_tree))
     monkeypatch.setattr(DirectoryDescriptor, "stat_child", stat_child)
-    monkeypatch.setattr(DirectoryDescriptor, "close", close)
-    if fault in ("close", "operation-close"):
-        (source.path / "directory").mkdir()
     with pytest.raises(BaseException) as caught:
         source.remove()
-    if fault in ("interrupt", "permission", "operation-close"):
+    if fault in ("interrupt", "permission"):
         assert caught.value is error
-    elif fault == "close":
-        assert caught.value is close_error
+    elif fault == "recursion":
+        assert isinstance(caught.value, snapshot.SnapshotError)
+        assert isinstance(caught.value.__cause__, RecursionError)
+    else:
+        assert "owner validation failed" in str(caught.value)
+    assert source.removal_failure is caught.value
     assert source.path.exists()
     assert read_bytes(sentinel / "keep") == b"untouched"
-    before = list(released)
     source.remove()  # once-only failed attempt, not a blind retry
-    assert released == before
+    assert calls == ([] if fault == "owner" else [source.path.name])
 
 
 def capability_path(capability):
@@ -469,31 +458,48 @@ def capability_path(capability):
     return Path(os.readlink(f"/proc/self/fd/{capability.fd}"))
 
 
-def test_snapshot_cleanup_consumes_only_remaining_allowance(source, monkeypatch):
+@pytest.mark.parametrize("expiry", ["before", "in-flight"])
+def test_snapshot_cleanup_consumes_only_remaining_allowance(
+    source, monkeypatch, expiry
+):
     api()
-    import footman.snapshot as snapshot
-    from footman.filesystem.descriptors import DirectoryDescriptor
+    from types import SimpleNamespace
 
-    original = DirectoryDescriptor.list_names
+    import footman.snapshot as snapshot
+
+    original = snapshot.SnapshotReservation._same_cleanup_child
+    real_rmtree = snapshot.shutil.rmtree
+    calls = []
     clock = ManualClock(origin=100)
     deadline = clock.monotonic() + 0.001
     real_monotonic = time.monotonic
 
-    def delayed_listing(self):
-        names = original(self)
-        clock.advance(0.002, label="snapshot cleanup directory listing")
-        return names
+    def validate(self, parent, name, child):
+        original(self, parent, name, child)
+        if expiry == "before":
+            clock.advance(0.002, label="snapshot cleanup identity check")
 
-    monkeypatch.setattr(DirectoryDescriptor, "list_names", delayed_listing)
+    def remove_tree(name, *, dir_fd):
+        calls.append(name)
+        clock.advance(0.002, label="snapshot cleanup tree removal")
+        real_rmtree(name, dir_fd=dir_fd)
+
+    remove_tree.avoids_symlink_attacks = real_rmtree.avoids_symlink_attacks
+    monkeypatch.setattr(snapshot, "shutil", SimpleNamespace(rmtree=remove_tree))
+    monkeypatch.setattr(snapshot.SnapshotReservation, "_same_cleanup_child", validate)
     with module_clock(snapshot, clock):
         assert time.monotonic is real_monotonic
         with pytest.raises(Exception, match="allowance"):
             source.remove(deadline=deadline)
     assert clock.elapsed() == 0.002
-    assert read_bytes(source.path / "payload") == b"staged\n"
     assert source.removal_failure is not None
     source.remove()
-    assert source.path.exists()
+    if expiry == "before":
+        assert read_bytes(source.path / "payload") == b"staged\n"
+        assert not calls
+    else:
+        assert not source.path.exists()
+        assert calls == [source.path.name]
 
 
 def test_snapshot_move_fails_without_mutating_sentinel(tmp_path, source):
@@ -512,56 +518,68 @@ def test_snapshot_move_fails_without_mutating_sentinel(tmp_path, source):
 
 def test_snapshot_concurrent_cleanup_is_one_attempt(source, monkeypatch):
     api()
-    from footman.filesystem.descriptors import DirectoryDescriptor
+    from types import SimpleNamespace
 
-    child = source.path / "concurrent-child"
-    child.mkdir()
-    opens = []
-    original = DirectoryDescriptor.open_directory
+    from footman import snapshot
 
-    def opening(self, name, **kwargs):
-        if name == "concurrent-child":
-            opens.append(name)
-        return original(self, name, **kwargs)
+    (source.path / "concurrent-child").mkdir()
+    calls = []
+    real_rmtree = snapshot.shutil.rmtree
 
-    monkeypatch.setattr(DirectoryDescriptor, "open_directory", opening)
+    def remove_tree(name, *, dir_fd):
+        calls.append(name)
+        real_rmtree(name, dir_fd=dir_fd)
+
+    remove_tree.avoids_symlink_attacks = real_rmtree.avoids_symlink_attacks
+    monkeypatch.setattr(snapshot, "shutil", SimpleNamespace(rmtree=remove_tree))
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(lambda _: source.remove(), range(8)))
-    assert opens == ["concurrent-child"]
+    assert calls == [source.path.name]
     assert not source.path.exists()
 
 
-def test_snapshot_cleanup_operation_plus_close_preserves_authority(source, monkeypatch):
+@pytest.mark.parametrize("removal_fails", [False, True])
+def test_snapshot_cleanup_operation_plus_close_preserves_authority(
+    source, monkeypatch, removal_fails
+):
     api()
+    from types import SimpleNamespace
+
+    from footman import snapshot
     from footman.filesystem.descriptors import DirectoryDescriptor
 
-    child = source.path / "directory"
-    child.mkdir()
-    operation = OSError("list failed")
+    operation = OSError("tree removal failed")
     close = OSError("close failed")
-    original_list = DirectoryDescriptor.list_names
     original_close = DirectoryDescriptor.close
+    directories = tuple(source._directories)
+    root = source._leaf()
     releases = []
 
-    def listing(self):
-        if capability_path(self) == child:
-            raise operation
-        return original_list(self)
+    def remove_tree(*_args, **_kwargs):
+        raise operation
 
     def closing(self):
-        selected = not self.released and capability_path(self) == child
-        if selected:
-            releases.append(self.fd)
+        if not self.released:
+            releases.append(self)
         original_close(self)
-        if selected:
+        if self is root:
             raise close
 
-    monkeypatch.setattr(DirectoryDescriptor, "list_names", listing)
     monkeypatch.setattr(DirectoryDescriptor, "close", closing)
-    with pytest.raises(OSError) as caught:
-        source.remove()
-    assert caught.value is operation
-    assert close in getattr(operation, "_transaction_secondary", [])
-    assert len(releases) == 1
+    if removal_fails:
+        remove_tree.avoids_symlink_attacks = True
+        monkeypatch.setattr(snapshot, "shutil", SimpleNamespace(rmtree=remove_tree))
+        with pytest.raises(OSError) as caught:
+            with source:
+                source.remove()
+        assert caught.value is operation
+        assert close in getattr(operation, "_transaction_secondary", [])
+    else:
+        with pytest.raises(OSError) as caught:
+            with source:
+                source.remove()
+        assert caught.value is close
+    assert releases == list(reversed(directories))
+    source.close()
     source.remove()
-    assert len(releases) == 1
+    assert releases == list(reversed(directories))

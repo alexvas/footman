@@ -23,6 +23,8 @@ from footman.filesystem.operations import PosixDescriptorOps
 
 MAX_TIMEOUT_SECONDS = 86400
 MAX_CLEANUP_GRACE_SECONDS = 300
+DEFAULT_ADMISSION_TIMEOUT_SECONDS = 300.0
+RESOURCE_OWNER_LABEL = "io.footman.resource-owner"
 _REQUIRED = frozenset(
     {
         "version",
@@ -70,6 +72,7 @@ class Configuration:
     output_suffix: tuple[str, ...]
     timeout_seconds: float
     cleanup_grace_seconds: float
+    admission_timeout_seconds: float = DEFAULT_ADMISSION_TIMEOUT_SECONDS
 
     @property
     def requires_phase(self) -> bool:
@@ -104,6 +107,7 @@ class Configuration:
             "output_suffix": self.output_suffix,
             "timeout_seconds": self.timeout_seconds,
             "cleanup_grace_seconds": self.cleanup_grace_seconds,
+            "admission_timeout_seconds": self.admission_timeout_seconds,
         }
         encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
         return "sha256:" + hashlib.sha256(encoded).hexdigest()
@@ -149,6 +153,20 @@ def _seconds(value: object, field: str, maximum: int) -> float:
     return float(value)
 
 
+def _admission_seconds(value: object) -> float:
+    if isinstance(value, (float, int)) and not isinstance(value, bool):
+        try:
+            seconds = float(value)
+        except OverflowError:
+            pass
+        else:
+            if seconds > 0 and math.isfinite(seconds):
+                return seconds
+    raise ConfigurationError(
+        "configuration admission_timeout_seconds must be finite and > 0"
+    )
+
+
 def _host_path(value: object, field: str, base: Path) -> Path:
     path = Path(_string(value, field))
     try:
@@ -179,7 +197,13 @@ def validate_launch_template(launch: tuple[str, ...]) -> None:
             f"configuration {field} requires -- before {{image_id}}"
         ) from error
     for option in launch[4:delimiter]:
-        name, separator, _ = option.partition("=")
+        name, separator, value = option.partition("=")
+        if name == "--label-file" or (
+            name == "--label" and value.partition("=")[0] == RESOURCE_OWNER_LABEL
+        ):
+            raise ConfigurationError(
+                f"configuration {field} reserves {RESOURCE_OWNER_LABEL} and rejects --label-file"
+            )
         if (
             not separator
             or not name.startswith("--")
@@ -200,7 +224,7 @@ def validate_launch_template(launch: tuple[str, ...]) -> None:
 
 def validate_configuration(data: Mapping[str, object], path: Path) -> Configuration:
     """Validate schema and canonical existing ancestors without creating resources."""
-    unknown = data.keys() - (_REQUIRED | {"user"})
+    unknown = data.keys() - (_REQUIRED | {"user", "admission_timeout_seconds"})
     missing = _REQUIRED - data.keys()
     if unknown or missing:
         raise ConfigurationError(
@@ -307,6 +331,9 @@ def validate_configuration(data: Mapping[str, object], path: Path) -> Configurat
             data["cleanup_grace_seconds"],
             "cleanup_grace_seconds",
             MAX_CLEANUP_GRACE_SECONDS,
+        ),
+        admission_timeout_seconds=_admission_seconds(
+            data.get("admission_timeout_seconds", DEFAULT_ADMISSION_TIMEOUT_SECONDS)
         ),
     )
 

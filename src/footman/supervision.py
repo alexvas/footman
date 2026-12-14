@@ -55,6 +55,7 @@ class ContainerCleanup:
         self, identity: str | None, *, launch: Callable[..., Any] = OwnedProcess.launch
     ) -> None:
         self.identity = identity
+        self.not_submitted = False
         self._launch = launch
         self.operations = [InfrastructureOperation(n) for n in ("rm", "confirmation")]
         self.owners: list[OwnedProcess] = []
@@ -80,7 +81,10 @@ class ContainerCleanup:
             try:
                 self._thread.start()
             except BaseException as error:  # noqa: BLE001 - settle action and retain thread-start interruptions
-                self._record(error)
+                # A fresh cleanup thread can fail to start when the host
+                # cannot create another thread. Retain the original exception.
+                kind = FailureKind.ORDINARY if isinstance(error, RuntimeError) else None
+                self._record(error, kind)
                 self._finished.set()
 
     def cancel(self, deadline: float) -> None:
@@ -187,6 +191,9 @@ class ContainerCleanup:
 
     def _work(self) -> None:
         try:
+            if self.not_submitted:
+                self.confirmed_absent = True
+                return
             if self.identity is None:
                 raise ContainerError("startup identity unknown; resources unresolved")
             rm, listing = self.operations
@@ -286,6 +293,7 @@ class RunSupervisor:
         self.cleanup.local_reserve = config.cleanup_grace_seconds / 10
         self.failure: BaseException | None = None
         self.snapshot_deleted = False
+        self.retain_snapshot: Callable[[], bool] = lambda: False
         self.unresolved_resources = False
         self._allowance = config.cleanup_grace_seconds / 2
         self._lock = threading.Lock()
@@ -334,6 +342,10 @@ class RunSupervisor:
 
         def wait() -> None:
             self.cleanup.identity = self.execution.container_id
+            self.cleanup.not_submitted = (
+                self.execution.resource_owner is not None
+                and not self.execution.startup_submission_attempted
+            )
             # If command shutdown already started this action, start is a no-op;
             # the original stage deadline remains authoritative.
             self.cleanup.prepare()
@@ -370,6 +382,7 @@ class RunSupervisor:
             self.cleanup.confirmed_absent
             and observation.cleanup_complete
             and local_complete
+            and (self.cleanup.not_submitted or not self.retain_snapshot())
         ):
 
             def remove() -> None:

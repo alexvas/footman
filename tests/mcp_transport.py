@@ -76,6 +76,7 @@ async def http_transport(
     keep_control_open=False,
     after_acquire=None,
     after_disconnect=None,
+    listener_fd=None,
 ):
     if (
         type(timeout_seconds) not in {int, float}
@@ -166,7 +167,8 @@ async def http_transport(
         stop_policy=stop_policy,
         stdin_mode="pipe" if control_eof or keep_control_open else "closed",
         capture_limit=65536,
-        popen_kwargs={"cwd": str(cwd), "env": dict(env)},
+        popen_kwargs={"cwd": str(cwd), "env": dict(env)}
+        | ({} if listener_fd is None else {"pass_fds": (listener_fd,)}),
     )
     try:
         observed.owner = owner

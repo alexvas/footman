@@ -166,18 +166,21 @@ def test_snapshot_permission_failure_after_confirmation_is_unsuccessful(
 def test_prior_snapshot_removal_failure_cannot_be_upgraded(
     tmp_path, source, monkeypatch
 ):
-    from footman.filesystem.descriptors import DirectoryDescriptor
+    from types import SimpleNamespace
+
+    from footman import snapshot
 
     failure = PermissionError("snapshot deletion denied")
-    original = DirectoryDescriptor.list_names
 
-    def denied(self):
+    def denied(*_args, **_kwargs):
         raise failure
 
-    monkeypatch.setattr(DirectoryDescriptor, "list_names", denied)
-    with pytest.raises(PermissionError):
-        source.remove()
-    monkeypatch.setattr(DirectoryDescriptor, "list_names", original)
+    denied.avoids_symlink_attacks = True
+    with monkeypatch.context() as patch:
+        patch.setattr(snapshot, "shutil", SimpleNamespace(rmtree=denied))
+        with pytest.raises(PermissionError) as caught:
+            source.remove()
+        assert caught.value is failure
     run, sequence = run_case(tmp_path, source)
     assert run.failure is failure
     assert not run.snapshot_deleted and source.path.exists()

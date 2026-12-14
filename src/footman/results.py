@@ -8,15 +8,17 @@ RetainedRun is an internal domain boundary, not a command-execution CLI.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
+import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from footman.configuration import Configuration
 from footman.container import InfrastructureOperation, _timestamp
 from footman.filesystem.cleanup import CleanupFailures
-from footman.filesystem.descriptors import OwnedDescriptor
+from footman.filesystem.descriptors import DirectoryDescriptor, OwnedDescriptor
 from footman.filesystem.operations import PosixDescriptorOps
 from footman.output import OutputReservation
 from footman.process import OwnedProcess, ProcessResult, ProcessStream, StreamOutcome
@@ -42,6 +44,129 @@ def _write_all(fd: int, data: bytes) -> int:
         total += written
         remaining = remaining[written:]
     return total
+
+
+def _publish_durably(
+    leaf: DirectoryDescriptor,
+    encoded: bytes,
+    *,
+    temporary: str,
+    destination: str,
+    label: str,
+    ops: PosixDescriptorOps,
+) -> None:
+    """Replace a record in a borrowed directory and sync the replacement."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    created = False
+    try:
+        fd = os.open(temporary, flags, 0o600, dir_fd=leaf.fd)
+        owner = OwnedDescriptor(ops, fd, label=label)
+        created = True
+        primary: BaseException | None = None
+        try:
+            _write_all(owner.fd, encoded)
+            os.fsync(owner.fd)
+        except BaseException as error:  # noqa: BLE001 - close the temporary owner even after interruption
+            primary = error
+        failures = CleanupFailures(primary)
+        failures.run(owner.close, ordinary=(OSError,))
+        selected = failures.complete() or primary
+        if selected is not None:
+            raise selected
+        os.replace(temporary, destination, src_dir_fd=leaf.fd, dst_dir_fd=leaf.fd)
+        created = False
+        os.fsync(leaf.fd)
+    except BaseException as error:
+        failures = CleanupFailures(error)
+        if created:
+            failures.run(lambda: leaf.unlink_child(temporary), ordinary=(OSError,))
+        selected = failures.complete() or error
+        if selected is error:
+            raise
+        raise selected from error
+
+
+def snapshot_owner_temporary() -> str:
+    # A killed publisher may leave its exclusive temporary behind. It is
+    # neither an ownership record nor authority to unlink an existing entry.
+    return f".snapshot-owner-{uuid.uuid4().hex}.tmp"
+
+
+def retire_snapshot_owner(directory: DirectoryDescriptor) -> None:
+    """Report a failed unlink separately from uncertain retirement durability."""
+    try:
+        directory.unlink_child("snapshot-owner.json")
+    except OSError as error:
+        logging.getLogger(__name__).warning(
+            "snapshot ownership retirement failed; record retained: %s", error
+        )
+        return
+    try:
+        os.fsync(directory.fd)
+    except OSError as error:
+        logging.getLogger(__name__).warning(
+            "snapshot ownership record unlinked; retirement durability unconfirmed: %s",
+            error,
+        )
+
+
+class SnapshotOwnerRecord:
+    """Monotonic on-disk binding between a run and its snapshot/container."""
+
+    def __init__(
+        self, output: OutputReservation, snapshot: SnapshotReservation, owner: str
+    ) -> None:
+        self.output = output
+        self._ops = PosixDescriptorOps()
+        self._attempted = -1
+        self._published = -1
+        device, inode = snapshot.durable_binding()
+        self.binding = {
+            "snapshot_root": str(snapshot.path.parent),
+            "snapshot_name": snapshot.path.name,
+            "device": device,
+            "inode": inode,
+            "owner": owner,
+        }
+        self._publish(0, None)
+        output.sync_publication_parents()
+
+    def _publish(self, step: int, container_id: str | None) -> None:
+        if step != self._attempted + 1 or self._published != self._attempted:
+            raise RuntimeError("snapshot owner publication is not monotonic")
+        self._attempted = step
+        payload = self.binding | {
+            "container": {
+                "state": ("not_submitted", "creation_pending", "created")[step],
+                "id": container_id,
+            }
+        }
+        _publish_durably(
+            self.output._directories[-1],
+            (json.dumps(payload, sort_keys=True) + "\n").encode(),
+            temporary=snapshot_owner_temporary(),
+            destination="snapshot-owner.json",
+            label="snapshot owner publication temporary",
+            ops=self._ops,
+        )
+        self._published = step
+
+    @property
+    def retain_snapshot(self) -> bool:
+        return self._attempted >= 1 and self._published != 2
+
+    def retire(self) -> None:
+        retire_snapshot_owner(self.output._directories[-1])
+
+    def pending(self) -> None:
+        self._publish(1, None)
+
+    def created(self, verified_id: str) -> None:
+        if len(verified_id) != 64 or any(
+            c not in "0123456789abcdef" for c in verified_id
+        ):
+            raise ValueError("expected verified full Docker container ID")
+        self._publish(2, verified_id)
 
 
 def _error(error: BaseException | None) -> dict[str, Any] | None:
@@ -310,41 +435,20 @@ class Manifest:
                 raise
 
     def _publish(self, values: Mapping[str, Any]) -> None:
-        leaf = self.output._directories[-1]  # Borrowed; never close it here.
-        temporary = ".result.tmp"
-        label = "result publication temporary"
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW
-        created = False
         try:
             data = self.data | dict(values)
-            encoded = self._encode(data)
-            fd = os.open(temporary, flags, 0o600, dir_fd=leaf.fd)
-            owner = OwnedDescriptor(self._ops, fd, label=label)
-            created = True
-            primary: BaseException | None = None
-            try:
-                _write_all(owner.fd, encoded)
-                os.fsync(owner.fd)
-            except BaseException as error:  # noqa: BLE001 - close the temporary owner even after interruption
-                primary = error
-            failures = CleanupFailures(primary)
-            failures.run(owner.close, ordinary=(OSError,))
-            selected = failures.complete() or primary
-            if selected is not None:
-                raise selected
-            os.replace(temporary, "result.json", src_dir_fd=leaf.fd, dst_dir_fd=leaf.fd)
-            created = False
-            os.fsync(leaf.fd)
+            _publish_durably(
+                self.output._directories[-1],
+                self._encode(data),
+                temporary=".result.tmp",
+                destination="result.json",
+                label="result publication temporary",
+                ops=self._ops,
+            )
             self.data = data
         except BaseException as error:
             self.failure = error
-            failures = CleanupFailures(error)
-            if created:
-                failures.run(lambda: leaf.unlink_child(temporary), ordinary=(OSError,))
-            selected = failures.complete() or error
-            if selected is error:
-                raise
-            raise selected from error
+            raise
 
     def checkpoint(self, values: Mapping[str, Any]) -> None:
         with self._lock:
@@ -425,9 +529,12 @@ class RetainedRun:
         output: OutputReservation,
         *,
         launch: Callable[..., Any] = OwnedProcess.launch,
+        resource_owner: str | None = None,
     ) -> None:
         self.config = config
         self.output = output
+        self.resource_owner = resource_owner
+        self.owner_record: SnapshotOwnerRecord | None = None
         self.launch = launch
         self.manifest = Manifest(output, config)
         self.startup = FileSinks(output, startup=True)
@@ -440,6 +547,13 @@ class RetainedRun:
         self._lock = threading.Lock()
         self._started = False
         self._interrupted = False
+
+    @property
+    def _git_cleanup_complete(self) -> bool:
+        snapshot = self.snapshot
+        return snapshot is None or all(
+            process.cleanup_status.complete for process in snapshot.processes
+        )
 
     def _cleanup_record(self) -> dict[str, Any]:
         supervisor = self.supervisor
@@ -456,9 +570,8 @@ class RetainedRun:
             if supervisor is None
             else supervisor.unresolved_resources,
             "failure": _error(None if supervisor is None else supervisor.failure),
-            "resources_complete": True
-            if supervisor is None
-            else supervisor.cleanup_status.complete,
+            "resources_complete": self._git_cleanup_complete
+            and (supervisor is None or supervisor.cleanup_status.complete),
         }
 
     def _values(self) -> dict[str, Any]:
@@ -523,7 +636,7 @@ class RetainedRun:
                 self.manifest.failure = error
             raise
 
-    def _outcome(self) -> str:
+    def _outcome(self, *, admission_timed_out: bool = False) -> str:
         supervisor = self.supervisor
         execution = None if supervisor is None else supervisor.execution
         command = None if execution is None else execution.command_result
@@ -546,7 +659,7 @@ class RetainedRun:
         startup_started = (
             execution is not None and execution.startup_operation.result is not None
         )
-        return aggregate_outcome(
+        outcome = aggregate_outcome(
             None if command is None else command.returncode,
             interrupted=self._interrupted,
             timed_out=any(r.timed_out for r in results)
@@ -566,7 +679,29 @@ class RetainedRun:
             ),
         )
 
-    def execute(self) -> dict[str, Any]:
+        if (
+            admission_timed_out
+            and outcome == "dispatch_failed"
+            and self.failure is None
+        ):
+            return "admission_timed_out"
+        return outcome
+
+    @property
+    def admission_releasable(self) -> bool:
+        supervisor = self.supervisor
+        return self._git_cleanup_complete and (
+            supervisor is None
+            or (
+                supervisor.cleanup_status.complete
+                and (
+                    supervisor.execution.container_id is None
+                    or supervisor.cleanup.confirmed_absent
+                )
+            )
+        )
+
+    def execute(self, *, admission_timed_out: bool = False) -> dict[str, Any]:
         with self._lock:
             if self._started:
                 raise RuntimeError("retained run already attempted")
@@ -574,29 +709,47 @@ class RetainedRun:
         primary: BaseException | None = None
         try:
             self.manifest.initial()
-            self.snapshot = reserve_snapshot(
-                self.config.snapshot_directory, self.output.identity.run_id
-            )
-            self._checkpoint()
-            self.tree = self.snapshot.capture(self.config.repository)
-            self.snapshot.export(self.tree)
-            self.supervisor = RunSupervisor(
-                self.config, self.snapshot, launch=self.launch
-            )
-            self.supervisor.execution.observer = self._checkpoint
-            self._checkpoint()
-            self.supervisor.execute(
-                self.startup.chunk,
-                self.command.chunk,
-                startup_end=self.startup.end,
-                command_end=self.command.end,
-            )
-            self.failure = self.supervisor.failure
+            if not admission_timed_out:
+                self._dispatch()
             primary = self.failure
         except BaseException as error:  # noqa: BLE001 - retain failures and interruptions until run cleanup completes
             primary = error
             self.failure = error
             self._interrupted = not isinstance(error, Exception)
+        return self._finish(primary, admission_timed_out=admission_timed_out)
+
+    def _dispatch(self) -> None:
+        self.snapshot = reserve_snapshot(
+            self.config.snapshot_directory, self.output.identity.run_id
+        )
+        self._checkpoint()
+        self.tree = self.snapshot.capture(self.config.repository)
+        self.snapshot.export(self.tree)
+        record = (
+            None
+            if self.resource_owner is None
+            else SnapshotOwnerRecord(self.output, self.snapshot, self.resource_owner)
+        )
+        self.owner_record = record
+        self.supervisor = RunSupervisor(self.config, self.snapshot, launch=self.launch)
+        self.supervisor.execution.observer = self._checkpoint
+        if record is not None:
+            self.supervisor.execution.resource_owner = self.resource_owner
+            self.supervisor.execution.before_submission = record.pending
+            self.supervisor.execution.after_verification = record.created
+            self.supervisor.retain_snapshot = lambda: record.retain_snapshot
+        self._checkpoint()
+        self.supervisor.execute(
+            self.startup.chunk,
+            self.command.chunk,
+            startup_end=self.startup.end,
+            command_end=self.command.end,
+        )
+        self.failure = self.supervisor.failure
+
+    def _finish(
+        self, primary: BaseException | None, *, admission_timed_out: bool
+    ) -> dict[str, Any]:
         failures = CleanupFailures(primary)
 
         def attempt(action: Callable[[], Any]) -> None:
@@ -613,9 +766,17 @@ class RetainedRun:
         attempt(self.startup.finish)
         attempt(self.command.finish)
         if self.snapshot is not None:
-            if self.supervisor is None:
+            if self.supervisor is None and self._git_cleanup_complete:
                 attempt(self.snapshot.remove)
             attempt(self.snapshot.close)
+        if (
+            self.owner_record is not None
+            and self.supervisor is not None
+            and self.supervisor.snapshot_deleted
+            and self.supervisor.cleanup.confirmed_absent
+            and self.supervisor.cleanup_status.complete
+        ):
+            attempt(self.owner_record.retire)
         attempt(self.output.close_files)
         try:
             selected = failures.complete() or primary
@@ -642,7 +803,10 @@ class RetainedRun:
                 # Formatting is part of publication, not an unprotected gap
                 # before independent directory-capability release.
                 values.update(self._values())
-                values.update(outcome=self._outcome(), ended_at=_timestamp())
+                values.update(
+                    outcome=self._outcome(admission_timed_out=admission_timed_out),
+                    ended_at=_timestamp(),
+                )
                 self.manifest.finalize(values)
             except BaseException as error:
                 self.manifest.failure = error
@@ -665,7 +829,7 @@ class RetainedRun:
             self.failure = error
             self._interrupted = not isinstance(error, Exception)
         self.response = {
-            "outcome": self._outcome(),
+            "outcome": self._outcome(admission_timed_out=admission_timed_out),
             "return_code": values["return_code"],
             **self.manifest.data["paths"],
             "diagnostics": {

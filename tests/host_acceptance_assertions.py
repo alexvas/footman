@@ -102,7 +102,9 @@ def verify_copy(manifest, destination):
         and launch[separator + 1] == manifest["configured_image_id"],
         "literal configured image changed",
     )
-    inspect, mkdir, copy = manifest["infrastructure_operations"][:3]
+    operations = manifest["infrastructure_operations"]
+    by_name = {operation["name"]: operation for operation in operations}
+    inspect, mkdir, copy = (by_name[name] for name in ("inspect", "mkdir", "cp"))
     require(
         inspect["argv"]
         == [
@@ -221,6 +223,41 @@ def verify_safe_retention(manifest, *, snapshot_present):
     )
 
 
+def _expected_infrastructure(manifest):
+    startup = manifest.get("startup", {}).get("argv", [])
+    prefix = "--label=io.footman.resource-owner="
+    labels = (
+        [
+            arg[len("--label=") :]
+            for arg in startup[: startup.index("--")]
+            if arg.startswith(prefix)
+        ]
+        if "--" in startup
+        else []
+    )
+    expected = ["inspect", "mkdir", "cp", "rm", "confirmation"]
+    if labels:
+        require(len(labels) == 1, "duplicate ownership label")
+        proof = manifest["infrastructure_operations"][0]
+        require(
+            proof["argv"]
+            == [
+                "docker",
+                "container",
+                "ls",
+                "--all",
+                "--no-trunc",
+                "--format",
+                "{{.ID}}",
+                "--filter",
+                "label=" + labels[0],
+            ],
+            "ownership verification argv mismatch",
+        )
+        expected.insert(0, "verify-ownership")
+    return expected
+
+
 def verify_cleanup_protocol(manifest):
     """Pin complete successful recorded-ID removal, not counts or inspect errors."""
     identity = manifest["container_id"]
@@ -230,8 +267,7 @@ def verify_cleanup_protocol(manifest):
     )
     operations = manifest["infrastructure_operations"]
     require(
-        [op["name"] for op in operations]
-        == ["inspect", "mkdir", "cp", "rm", "confirmation"],
+        [op["name"] for op in operations] == _expected_infrastructure(manifest),
         "cleanup operation order mismatch",
     )
     require(
@@ -279,7 +315,7 @@ def verify_cleanup_protocol(manifest):
 def verify_preparation_failure(value, manifest, streams, destination):
     """An existing image directory must never become a stale-content merge."""
     verify_copy(manifest, destination)
-    operations = manifest["infrastructure_operations"]
+    operations = {op["name"]: op for op in manifest["infrastructure_operations"]}
     require(
         value["outcome"] == manifest["outcome"] == "dispatch_failed",
         "preparation failure outcome mismatch",
@@ -289,11 +325,12 @@ def verify_preparation_failure(value, manifest, streams, destination):
         "preparation failure ran command",
     )
     require(
-        type(operations[1]["return_code"]) is int and operations[1]["return_code"] != 0,
+        type(operations["mkdir"]["return_code"]) is int
+        and operations["mkdir"]["return_code"] != 0,
         "mkdir failure unobserved",
     )
     require(
-        operations[2]["argv"] == [] and operations[2]["return_code"] is None,
+        operations["cp"]["argv"] == [] and operations["cp"]["return_code"] is None,
         "copy ran after mkdir failure",
     )
     require(
@@ -381,8 +418,7 @@ def verify_run(
     require(snapshot_present is False, "snapshot still present")
     operations = manifest["infrastructure_operations"]
     require(
-        [op["name"] for op in operations]
-        == ["inspect", "mkdir", "cp", "rm", "confirmation"],
+        [op["name"] for op in operations] == _expected_infrastructure(manifest),
         "infrastructure operation order mismatch",
     )
     removal = ["docker", "rm", "-f", identity]

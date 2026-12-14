@@ -6,6 +6,8 @@ child release authority from the SDK; the declared transport keeps one owner.
 
 import hashlib
 import os
+import shlex
+import shutil
 import signal
 import sys
 import time
@@ -128,6 +130,38 @@ async def verified_session(
             ("PYTHON", "PYTEST", "FOOTMAN_HOST_", "FOOTMAN_BOOTSTRAP_")
         )
     } | {"PYTHONNOUSERSITE": "1"}
+    listener_fd = context.get("listener_fd")
+
+    async def release_parent_listener():
+        handoff = context.get("listener_handoff")
+        if handoff is not None:
+            handoff()
+
+    if listener_fd is not None:
+        environment["FOOTMAN_BOOTSTRAP_TEST_LISTENER_FD"] = str(listener_fd)
+    if dispatch and (journal_path := context.get("docker_argv_observation")):
+        journal = Path(journal_path)
+        journal.mkdir(mode=0o700)
+        real_docker = shutil.which("docker", path=environment.get("PATH"))
+        if real_docker is None:
+            raise RuntimeError("Docker CLI unavailable for host acceptance")
+        wrapper = journal / "docker"
+        proxy = [
+            context["venv_python"],
+            "-P",
+            argv[2],
+            "--record-docker-argv",
+            os.path.abspath(real_docker),
+            str(journal),
+        ]
+        provenance.write(
+            wrapper, ("#!/bin/sh\nexec " + shlex.join(proxy) + ' "$@"\n').encode()
+        )
+        wrapper.chmod(0o700)
+        environment["PATH"] = (
+            str(journal) + os.pathsep + environment.get("PATH", os.defpath)
+        )
+        environment["FOOTMAN_BOOTSTRAP_TEST_OWNERSHIP_OBSERVATION"] = str(journal)
     evidence = Path(context["provenance_evidence_path"])
     provenance.require(
         evidence.is_absolute()
@@ -148,6 +182,8 @@ async def verified_session(
             stop_policy=transport.HTTP_STOP_POLICY,
             parser=parser,
             observation=observation,
+            listener_fd=listener_fd,
+            after_acquire=release_parent_listener if listener_fd is not None else None,
         ) as streams:
             async with ClientSession(*streams) as session:
                 await session.initialize()

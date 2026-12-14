@@ -9,10 +9,41 @@ from pathlib import Path
 
 from tests import mcp_provenance as p
 
+OWNER_LABEL = "io.footman.resource-owner"
+
+
+def seed_container(store: Path, identity: str, owner: str) -> None:
+    """Publish a test daemon's creation independently of the Footman process."""
+    p.write_observation(store / f"{identity}.json", p.canonical({"owner": owner}))
+
+
+def _filters(argv):
+    return [argv[index + 1] for index, arg in enumerate(argv) if arg == "--filter"] + [
+        arg.removeprefix("--filter=") for arg in argv if arg.startswith("--filter=")
+    ]
+
+
+def _matching_ids(store, filters):
+    matches = []
+    for path in sorted(store.glob("[!.]*.json")):
+        value = p.load(path)
+        if value is None:
+            continue
+        if all(
+            term == f"id={path.stem}"
+            or term == f"label={OWNER_LABEL}={value['owner']}"
+            or term == f"label={OWNER_LABEL}"
+            and value["owner"] is not None
+            for term in filters
+        ):
+            matches.append(path.stem)
+    return matches
+
 
 def main():
     value = json.loads(os.environ["FOOTMAN_MCP_STUB"])
     argv = sys.argv[1:]
+    filters = _filters(argv) if argv[:2] == ["container", "ls"] else []
     operation = (
         "launch"
         if argv[0] == "run"
@@ -22,6 +53,10 @@ def main():
         if argv[0] == "cp"
         else "remove"
         if argv[0] == "rm"
+        else "verify-ownership"
+        if any(term.startswith(f"label={OWNER_LABEL}=") for term in filters)
+        else "discover"
+        if any(term.partition("=")[0] == "label" for term in filters)
         else "confirm"
         if argv[:2] == ["container", "ls"]
         else "mkdir"
@@ -45,10 +80,44 @@ def main():
             p.canonical({"operation": f"{operation}-released", "argv": argv}),
         )
     status = value["status"] if value["failure"] == operation else 0
+    store = Path(value["store"]) if value.get("store") else None
     if operation == "launch":
-        data = (uuid.uuid7().hex * 2 + "\n").encode()
+        identity = uuid.uuid7().hex * 2
+        if store is not None and status == 0:
+            prefix = f"--label={OWNER_LABEL}="
+            owner = next(
+                (
+                    arg.removeprefix(prefix)
+                    for arg in argv[: argv.index("--")]
+                    if arg.startswith(prefix)
+                ),
+                None,
+            )
+            p.write_observation(
+                store / f"{identity}.json", p.canonical({"owner": owner})
+            )
+        data = (identity + "\n").encode()
     elif operation == "inspect":
         data = (argv[-1] + "|running|sha256:" + "b" * 64 + "\n").encode()
+        if store is not None:
+            container = p.load(store / f"{argv[-1]}.json")
+            if container is None:
+                status, data = 1, b""
+            elif any("Config.Labels" in arg for arg in argv):
+                labels = {OWNER_LABEL: container["owner"]} if container["owner"] else {}
+                data = (json.dumps(labels) + "\n").encode()
+    elif operation == "remove" and store is not None:
+        if status == 0 or value.get("remove_despite_failure"):
+            (store / f"{argv[-1]}.json").unlink(missing_ok=True)
+        data = b""
+    elif operation in {"discover", "verify-ownership", "confirm"} and store is not None:
+        data = (
+            "".join(
+                f"{identity}\n" for identity in _matching_ids(store, filters)
+            ).encode()
+            if status == 0
+            else b""
+        )
     elif operation == "confirm" and "remove" in value.get("release_gates", {}):
         # The simulated container still exists if rm was killed before its
         # gate opened. A release request alone does not remove the container.

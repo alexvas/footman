@@ -277,11 +277,12 @@ def test_host_flow_retains_service_observer_and_preserves_failure(
         yield  # Explicit failing async-generator boundary double
 
     original = p.write
+    original(case / "config", b"port = 12345\n")
     writes = []
 
     def write(target, data):
         writes.append(target.name)
-        if retention:
+        if retention and target.name == "service-stderr-tail.txt":
             raise secondary
         original(target, data)
 
@@ -290,7 +291,7 @@ def test_host_flow_retains_service_observer_and_preserves_failure(
     with pytest.raises(BaseException) as caught:
         flow.execute({"case": case, "config": case / "config"})
     assert caught.value is primary
-    assert writes == ["service-stderr-tail.txt"]
+    assert writes == ["listener-config", "service-stderr-tail.txt"]
     assert flow.services[0].owner is owner
     if retention:
         assert secondary in getattr(primary, "_transaction_secondary", [])

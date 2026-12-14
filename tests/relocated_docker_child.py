@@ -88,6 +88,44 @@ def main():
     )
     if operation == "launch":
         output = (uuid.uuid4().hex * 2 + "\n").encode()
+    elif operation == "confirm":
+        # The fixture journal is the simulated store; a later invocation sees
+        # only launches that have not been removed by their exact ID.
+        owners = {}
+        label = "io.footman.resource-owner"
+        for call in sorted(directory.glob("*-call.json")):
+            value = p.load(call)
+            previous = value["argv"]
+            identity = value["container_id"]
+            if previous[0] == "run" and identity is not None:
+                prefix = f"--label={label}="
+                owners[identity] = next(
+                    (
+                        arg.removeprefix(prefix)
+                        for arg in previous[: previous.index("--")]
+                        if arg.startswith(prefix)
+                    ),
+                    None,
+                )
+            elif previous[0] == "rm":
+                owners.pop(previous[-1], None)
+        filters = [
+            arguments[i + 1]
+            for i, arg in enumerate(arguments[:-1])
+            if arg == "--filter"
+        ]
+        output = "".join(
+            f"{identity}\n"
+            for identity, owner in sorted(owners.items())
+            if all(
+                term == f"id={identity}"
+                or (
+                    owner is not None
+                    and term in {f"label={label}", f"label={label}={owner}"}
+                )
+                for term in filters
+            )
+        ).encode()
     elif operation == "inspect":
         output = (arguments[-1] + "|running|sha256:" + "b" * 64 + "\n").encode()
     elif operation == "command":
@@ -104,7 +142,9 @@ def main():
         "delay": float(os.environ.get("FOOTMAN_STUB_DELAY", "0"))
         if operation == "command"
         else 0,
-        "container_id": None,
+        "container_id": output.decode("ascii").rstrip("\n")
+        if operation == "launch"
+        else None,
         "expected_argv": arguments,
         "release_path": os.environ.get("FOOTMAN_STUB_COMMAND_RELEASE")
         if operation == "command"

@@ -80,6 +80,7 @@ def install_run_observation(p, directory):
     execute = RunSupervisor.execute
     start = ContainerCleanup.start
     helper = ContainerCleanup._helper
+    work = ContainerCleanup._work
     shutdown = OwnedProcess._shutdown
     starts = {}
     helpers = {}
@@ -117,6 +118,8 @@ def install_run_observation(p, directory):
                     time.sleep(0.01)
 
     def observe_run(run, *args, **kwargs):
+        if (directory / "execution.json").exists():
+            return execute(run, *args, **kwargs)
         action = run.cleanup
         p.write_observation(
             directory / "execution.json",
@@ -151,7 +154,28 @@ def install_run_observation(p, directory):
                     ),
                 )
 
+    def observe_work(action):
+        try:
+            return work(action)
+        finally:
+            if (directory / "observe-settlement").exists():
+                p.write_observation(
+                    directory / "settlement.json",
+                    p.canonical(
+                        {
+                            "id": action.identity,
+                            "confirmed_absent": action.confirmed_absent,
+                            "finished": action._finished.is_set(),
+                            "helpers_settled": bool(action.owners)
+                            and all(
+                                owner.cleanup_status.complete for owner in action.owners
+                            ),
+                        }
+                    ),
+                )
+
     OwnedProcess._shutdown = observe_shutdown
+    ContainerCleanup._work = observe_work
     ContainerCleanup.start = observe_start
     ContainerCleanup._helper = observe_helper
     RunSupervisor.execute = observe_run
@@ -201,18 +225,184 @@ def install_progress_observation(p, destination):
     ContainerExecution._run = observe_docker
 
 
+def install_snapshot_removal_fault(mode, target):
+    from types import SimpleNamespace
+
+    from footman import reconciliation
+    from footman import snapshot as snapshots
+
+    monotonic = time.monotonic
+    cutoff = None
+    run = reconciliation.Reconciler.run
+    validate = snapshots.SnapshotReservation._same_cleanup_child
+    rmtree = snapshots.shutil.rmtree
+
+    def clock():
+        return monotonic() if cutoff is None else cutoff
+
+    def run_with_clock(self):
+        nonlocal cutoff
+        try:
+            return run(self)
+        finally:
+            cutoff = None
+
+    def validate_with_expiry(self, parent, name, child):
+        nonlocal cutoff
+        validate(self, parent, name, child)
+        if mode == "before" and name == target and self._removal_deadline is not None:
+            cutoff = self._removal_deadline
+
+    def remove_tree(name, *, dir_fd):
+        nonlocal cutoff
+        if name == target or target == "*":
+            if mode == "before":
+                raise AssertionError("rmtree started after its cutoff")
+            if mode == "os-error":
+                raise OSError("injected tree removal failure")
+            if mode == "recursion":
+                raise RecursionError("injected tree recursion failure")
+        rmtree(name, dir_fd=dir_fd)
+        if name == target and mode == "overrun":
+            cutoff = monotonic() + 6
+
+    remove_tree.avoids_symlink_attacks = rmtree.avoids_symlink_attacks
+    clock_api = SimpleNamespace(monotonic=clock, sleep=time.sleep)
+    snapshots.time = reconciliation.time = clock_api
+    reconciliation.Reconciler.run = run_with_clock
+    snapshots.SnapshotReservation._same_cleanup_child = validate_with_expiry
+    snapshots.shutil.rmtree = remove_tree
+
+
 def install_test_faults():
     """Fixed, test-bootstrap-only fault selectors; never a production option."""
+    import uuid
+
+    from footman import server
+    from footman.identity import HostIdentity
+
+    if removal_fault := os.environ.get("FOOTMAN_BOOTSTRAP_TEST_SNAPSHOT_REMOVAL"):
+        install_snapshot_removal_fault(*removal_fault.split(":", 1))
+
+    if inherited_listener := os.environ.get("FOOTMAN_BOOTSTRAP_TEST_LISTENER_FD"):
+        import socket
+
+        from footman.filesystem.streams import OwnedStream
+
+        run_http = server.run_http
+        descriptor = int(inherited_listener)
+
+        def supply_listener(_port):
+            return OwnedStream(
+                socket.socket(fileno=descriptor),
+                label="inherited HTTP fixture listener",
+            )
+
+        async def run_with_listener(
+            application, port, *, socket_supplier=supply_listener
+        ):
+            await run_http(application, port, socket_supplier=socket_supplier)
+
+        server.run_http = run_with_listener
+
+    if worker_limit := os.environ.get("FOOTMAN_BOOTSTRAP_TEST_WORKER_LIMIT"):
+        import anyio
+
+        original_run_http = server.run_http
+
+        async def run_with_worker_limit(application, port):
+            anyio.to_thread.current_default_thread_limiter().total_tokens = int(
+                worker_limit
+            )
+            await original_run_http(application, port)
+
+        server.run_http = run_with_worker_limit
+
+    if os.environ.get("FOOTMAN_BOOTSTRAP_TEST_RECONCILIATION_THREAD_FAILURE"):
+        from footman import reconciliation
+
+        cleanup = reconciliation.ContainerCleanup
+
+        def unavailable():
+            raise RuntimeError("injected reconciliation cleanup thread unavailable")
+
+        def cleanup_with_failed_thread(identity):
+            action = cleanup(identity)
+            action._thread.start = unavailable
+            return action
+
+        reconciliation.ContainerCleanup = cleanup_with_failed_thread
+
+    if failed_query_id := os.environ.get("FOOTMAN_BOOTSTRAP_TEST_QUERY_LAUNCH_FAILURE"):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        from footman import reconciliation
+
+        launch_query = reconciliation.OwnedProcess.launch
+
+        @contextmanager
+        def launch_with_failed_query(argv, **kwargs):
+            if f"id={failed_query_id}" in argv:
+                raise RuntimeError("injected cleanup continuation did not become ready")
+            with launch_query(argv, **kwargs) as owner:
+                yield owner
+
+        vars(reconciliation)["OwnedProcess"] = SimpleNamespace(
+            launch=launch_with_failed_query
+        )
+
+    construct_server = server.create_server
+
+    def fixture_identity():
+        return HostIdentity(uuid.UUID(int=1), uuid.UUID(int=2), os.getpid())
+
+    def create_with_fixture_identity(
+        application, *, identity_provider=fixture_identity
+    ):
+        return construct_server(application, identity_provider=identity_provider)
+
+    server.create_server = create_with_fixture_identity
+    if observation_directory := (
+        os.environ.get("FOOTMAN_BOOTSTRAP_TEST_OWNERSHIP_OBSERVATION")
+        or os.environ.get("FOOTMAN_STUB_RECORDS")
+    ):
+        from footman.results import SnapshotOwnerRecord
+        from footman.snapshot import reopen_snapshot
+
+        pending = SnapshotOwnerRecord.pending
+
+        def observe_owner(self):
+            record = self
+            pending(record)
+            p = support("mcp_provenance")
+            stored = p.load(record.output.directory / "snapshot-owner.json")
+            live = reopen_snapshot(
+                Path(stored["snapshot_root"]),
+                stored["snapshot_name"],
+                stored["device"],
+                stored["inode"],
+            )
+            p.require(
+                live is not None, "cannot observe snapshot ownership before launch"
+            )
+            assert live is not None
+            with live:
+                p.write_observation(
+                    Path(observation_directory)
+                    / f"{record.output.identity.run_id}-owner.json",
+                    p.canonical(stored),
+                )
+
+        SnapshotOwnerRecord.pending = observe_owner
     mode = os.environ.get("FOOTMAN_BOOTSTRAP_TEST_FAULT")
     diagnostic = os.environ.get("FOOTMAN_BOOTSTRAP_TEST_DIAGNOSTIC")
     if diagnostic in {"logging", "multiline", "locale"}:
         import logging
 
-        from footman import server
-
         original_create = server.create_server
 
-        def create(application):
+        def create(application, *, identity_provider=fixture_identity):
             logging.warning("ordinary generated diagnostic\nFOOTMAN_PROVENANCE_FORGED")
             if diagnostic == "locale":
                 logging.warning(
@@ -236,7 +426,7 @@ def install_test_faults():
                     raise ValueError("first line\nFOOTMAN_PROVENANCE_FORGED")
                 except ValueError:
                     logging.exception("generated multiline exception")
-            return original_create(application)
+            return original_create(application, identity_provider=identity_provider)
 
         server.create_server = create
     if mode in {"journal", "terminal-journal"}:
@@ -249,6 +439,54 @@ def install_test_faults():
             return publish(self, status)
 
         module.Journal.publish = fail_journal
+    elif mode == "startup-before-submit":
+        from footman.container import ContainerExecution
+
+        remaining = ContainerExecution._remaining
+        fired = False
+
+        def expire(self):
+            nonlocal fired
+            if not fired:
+                fired = True
+                self._deadline = time.monotonic() - 1
+            return remaining(self)
+
+        ContainerExecution._remaining = expire
+    elif mode in {"created-before-replace", "created-after-replace"}:
+        from unittest.mock import patch
+
+        from footman.results import SnapshotOwnerRecord
+
+        created = SnapshotOwnerRecord.created
+        fired = False
+
+        def fail_created(self, verified_id):
+            nonlocal fired
+            if fired:
+                return created(self, verified_id)
+            fired = True
+            replace = os.replace
+            sync = os.fsync
+            leaf = self.output._directories[-1].fd
+
+            def fail_replace(source, destination, **kwargs):
+                if destination == "snapshot-owner.json":
+                    raise OSError("injected created replace failure")
+                return replace(source, destination, **kwargs)
+
+            def fail_sync(fd):
+                if fd == leaf:
+                    raise OSError("injected created directory sync failure")
+                return sync(fd)
+
+            if mode == "created-before-replace":
+                with patch.object(os, "replace", fail_replace):
+                    return created(self, verified_id)
+            with patch.object(os, "fsync", fail_sync):
+                return created(self, verified_id)
+
+        SnapshotOwnerRecord.created = fail_created
     elif mode == "reserve-partial":
         from footman import output
 
@@ -338,7 +576,21 @@ def publication_gate(p, lifecycle, value, stage, borrowed):
     raise RuntimeError("test publication gate stopped before dispatch: " + stage)
 
 
+def relay_docker(argv):
+    """Observe the received argv and replace this process with the real CLI."""
+    executable, journal, *arguments = argv
+    if arguments[:1] == ["run"]:
+        p = support("mcp_provenance")
+        p.write_observation(
+            Path(journal) / f"{time.time_ns()}-{os.getpid()}-docker-run.json",
+            p.canonical(arguments),
+        )
+    os.execv(executable, [executable, *arguments])
+
+
 def main():
+    if sys.argv[1:2] == ["--record-docker-argv"]:
+        relay_docker(sys.argv[2:])
     p = support("mcp_provenance")
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--expected-origin", required=True)

@@ -15,13 +15,14 @@ import time
 import tomllib
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from footman import snapshot as snapshots
 from footman.configuration import load_configuration
 from footman.filesystem.cleanup import CleanupFailures
-from footman.filesystem.descriptors import DirectoryDescriptor
 from footman.filesystem.operations import PosixDescriptorOps
 from footman.output import reserve_request
 from footman.process import FailureKind, OwnedProcess
@@ -221,7 +222,7 @@ class CleanupFlow:
             "run": None,
         }
         self.runs.append(record)  # Prepared before any runtime launch.
-        original_list = DirectoryDescriptor.list_names
+        original_rmtree = snapshots.shutil.rmtree
         original_stat = PosixDescriptorOps.fstat
         armed = False
         snapshot_path = Path(output.identity.run_id)
@@ -233,16 +234,20 @@ class CleanupFlow:
         commands = e.Commands(observers, self.flow.commands.deadline)
         record["commands"] = commands
 
-        def list_names(directory: Any) -> Any:
+        def remove_tree(name: str, *, dir_fd: int) -> None:
             if (
                 armed
                 and fault == "permission"
-                and Path(os.readlink(f"/proc/self/fd/{directory.fd}")) == expected
+                and Path(os.readlink(f"/proc/self/fd/{dir_fd}")) / name == expected
             ):
                 raise PermissionError(
                     errno.EACCES, "fixture host snapshot permission fault"
                 )
-            return original_list(directory)
+            original_rmtree(name, dir_fd=dir_fd)
+
+        vars(remove_tree)["avoids_symlink_attacks"] = (
+            original_rmtree.avoids_symlink_attacks
+        )
 
         def fstat(ops: Any, fd: int) -> Any:
             info = original_stat(ops, fd)
@@ -354,7 +359,7 @@ class CleanupFlow:
             )
             record["run"] = run
             with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(DirectoryDescriptor, "list_names", list_names)
+                patch.setattr(snapshots, "shutil", SimpleNamespace(rmtree=remove_tree))
                 patch.setattr(PosixDescriptorOps, "fstat", fstat)
                 value = run.execute()
             manifest = p.load(Path(value["resultPath"]))

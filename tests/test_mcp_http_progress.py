@@ -96,7 +96,8 @@ def test_reserved_run_notification(tmp_path, mode):
     assert response is not None
     operations = [row["operation"] for row in service.records(journal)]
     if mode in {"invalid", "reservation-failed"}:
-        assert response.isError and not notifications and not operations
+        assert response.isError and not notifications
+        assert operations == ["discover"], "only startup reconciliation is allowed"
         assert not list(observation.iterdir())
         if mode == "invalid":
             assert not list((tmp_path / "results").rglob("stdout.txt"))

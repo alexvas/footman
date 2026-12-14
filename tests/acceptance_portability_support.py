@@ -653,7 +653,14 @@ def reconcile(case, *, no_launch=False, observed_incarnation=None):
             time.sleep(0.02)
     launches = [item for item in records if item["argv"][0] == "run"]
     removes = [item for item in records if item["argv"][:2] == ["rm", "-f"]]
-    confirms = [item for item in records if item["argv"][:2] == ["container", "ls"]]
+    confirms = [
+        item
+        for item in records
+        if item["argv"][:2] == ["container", "ls"]
+        and not any(
+            arg.startswith("label=io.footman.resource-owner") for arg in item["argv"]
+        )
+    ]
     if not (len(removes) == len(confirms) == len(launches)):
         raise AssertionError(
             "stub resource not reconciled: "
@@ -1079,6 +1086,24 @@ def exercise_relocated(worker, tmp, case_id):
                 case["configuration"]["image_id"] if arg == "{image_id}" else arg
                 for arg in case["configuration"]["container_start_argv"]
             ]
+            journal = Path(case["env"]["FOOTMAN_STUB_RECORDS"])
+            evidence = p.load(journal / f"{manifest['run_id']}-owner.json")
+            if evidence["snapshot_name"] != manifest["run_id"]:
+                raise AssertionError(
+                    "snapshot ownership evidence is for a different run"
+                )
+            delimiter = expected_launch.index("--")
+            expected_launch.insert(
+                delimiter, f"--label=io.footman.resource-owner={evidence['owner']}"
+            )
+            observed_launches = [p.load(path) for path in journal.glob("*-call.json")]
+            if (
+                sum(item["argv"] == expected_launch[1:] for item in observed_launches)
+                != 1
+            ):
+                raise AssertionError(
+                    "independent Docker argv did not match the snapshot ownership evidence"
+                )
             if not (manifest["startup"]["argv"] == expected_launch):
                 raise AssertionError(
                     "verification failed: manifest['startup']['argv'] == expected_launch"

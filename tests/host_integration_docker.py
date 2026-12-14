@@ -36,9 +36,23 @@ def main(directory, argv, *, observed_uid=0):
             argv[1:4] == ["--detach=true", "--pull=never", "--entrypoint=sleep"],
             "unexpected launch",
         )
-        p.require(argv[4:] == ["--", IMAGE, "infinity"], "literal image changed")
+        delimiter = argv.index("--", 4)
+        p.require(
+            argv[delimiter:] == ["--", IMAGE, "infinity"], "literal image changed"
+        )
+        label_prefix = "--label=io.footman.resource-owner="
+        options = argv[4:delimiter]
+        p.require(
+            not options or (len(options) == 1 and options[0].startswith(label_prefix)),
+            "unexpected ownership option",
+        )
         selected = uuid.uuid4().hex + uuid.uuid4().hex
-        state = {"active": True, "destination": None, "copied": None}
+        state = {
+            "active": True,
+            "destination": None,
+            "copied": None,
+            "owner": options[0].removeprefix(label_prefix) if options else None,
+        }
         stdout = (selected + "\n").encode()
     elif argv[:2] == ["container", "inspect"]:
         selected = argv[-1]
@@ -46,13 +60,38 @@ def main(directory, argv, *, observed_uid=0):
         p.require(state["active"], "inspection of removed simulated container")
         stdout = (selected + "|running|" + IMAGE + "\n").encode()
     elif argv[:2] == ["container", "ls"]:
-        p.require(
-            argv[:5] == ["container", "ls", "--all", "--no-trunc", "--filter"],
-            "unexpected confirmation",
-        )
-        selected = argv[5].removeprefix("id=")
-        state = p.load(root / (selected + ".json"))
-        stdout = (selected + "\n").encode() if state["active"] else b""
+        p.require(argv[2:4] == ["--all", "--no-trunc"], "unexpected container query")
+        query = argv[argv.index("--filter") + 1]
+        if query.startswith("id="):
+            selected = query.removeprefix("id=")
+            path = root / (selected + ".json")
+            state = p.load(path) if path.exists() else None
+            stdout = (
+                (selected + "\n").encode()
+                if state is not None and state["active"]
+                else b""
+            )
+        else:
+            label = "label=io.footman.resource-owner"
+            p.require(
+                query == label or query.startswith(label + "="),
+                "unexpected label query",
+            )
+            matches = []
+            for path in sorted(root.glob("*.json")):
+                if len(path.stem) != 64 or not all(
+                    c in "0123456789abcdef" for c in path.stem
+                ):
+                    continue
+                container = p.load(path)
+                owner = container.get("owner")
+                if (
+                    container["active"]
+                    and owner
+                    and query in {label, f"{label}={owner}"}
+                ):
+                    matches.append(path.stem)
+            stdout = "".join(identity + "\n" for identity in matches).encode()
     elif argv[:2] == ["rm", "-f"]:
         selected = argv[2]
         state = p.load(root / (selected + ".json"))

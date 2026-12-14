@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from footman.configuration import Configuration
+from footman.configuration import RESOURCE_OWNER_LABEL, Configuration
 from footman.filesystem.cleanup import CleanupFailures
 from footman.process import (
     FailureKind,
@@ -135,6 +135,32 @@ class InfrastructureOperation:
     failure: BaseException | None = None
 
 
+def owned_launch_argv(config: Configuration, resource_owner: str) -> tuple[str, ...]:
+    template = config.container_start_argv
+    delimiter = template.index("--", 4)
+    return (
+        *template[:delimiter],
+        f"--label={RESOURCE_OWNER_LABEL}={resource_owner}",
+        "--",
+        config.image_id,
+        *template[delimiter + 2 :],
+    )
+
+
+def ownership_query_argv(resource_owner: str) -> tuple[str, ...]:
+    return (
+        "docker",
+        "container",
+        "ls",
+        "--all",
+        "--no-trunc",
+        "--format",
+        "{{.ID}}",
+        "--filter",
+        f"label={RESOURCE_OWNER_LABEL}={resource_owner}",
+    )
+
+
 def _timestamp() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
@@ -165,6 +191,10 @@ class ContainerExecution:
         self.command_result: ProcessResult | None = None
         self.command_operation = InfrastructureOperation("command")
         self.observer: Callable[[], None] | None = None
+        self.resource_owner: str | None = None
+        self.before_submission: Callable[[], None] | None = None
+        self.startup_submission_attempted = False
+        self.after_verification: Callable[[str], None] | None = None
         self.deadline_expired = False
         self.startup_argv: tuple[str, ...] = ()
         self.command_argv: tuple[str, ...] = ()
@@ -174,12 +204,17 @@ class ContainerExecution:
         self._claim = threading.Lock()
         self._started = False
         self._deadline = time.monotonic() + config.timeout_seconds
-        # Five local children may each spend at most this share. Reserve half
-        # of the ONE configured allowance for the later domain cleanup plan.
-        self.local_grace_seconds = config.cleanup_grace_seconds / 10
+        # Reserve half of the ONE configured allowance for domain cleanup.
+        # The managed path may add one ownership-verification child.
         self.cleanup_allowance_reserved = config.cleanup_grace_seconds / 2
         self.failure: BaseException | None = None
         self.command_cleanup_action: Any = None
+
+    @property
+    def local_grace_seconds(self) -> float:
+        return self.cleanup_allowance_reserved / (
+            6 if self.resource_owner is not None else 5
+        )
 
     @property
     def cleanup_status(self) -> tuple[LifecycleResult, ...]:
@@ -249,7 +284,7 @@ class ContainerExecution:
                 policy = StopPolicy(
                     (
                         StopStage(
-                            grace * 5,
+                            self.cleanup_allowance_reserved,
                             action=action,
                             run_on_normal=True,
                             local_stop_before=True,
@@ -257,7 +292,11 @@ class ContainerExecution:
                     ),
                     grace,
                 )
-                total = grace * 6
+                total = self.cleanup_allowance_reserved + grace
+            if operation is self.startup_operation:
+                # An acquisition exception cannot in general prove that the
+                # child never ran. Only failures before this boundary can.
+                self.startup_submission_attempted = True
             with self._launch(
                 argv,
                 deadline_seconds=remaining,
@@ -366,6 +405,12 @@ class ContainerExecution:
                 self.config.image_id if arg == "{image_id}" else arg
                 for arg in self.config.container_start_argv
             )
+            owner = self.resource_owner
+            if owner is not None:
+                if self.before_submission is None or self.after_verification is None:
+                    raise ContainerError("ownership publication callbacks are required")
+                self.startup_argv = owned_launch_argv(self.config, owner)
+                self.before_submission()
             self.startup_result = self._run(
                 self.startup_argv,
                 sink=startup,
@@ -375,11 +420,32 @@ class ContainerExecution:
             )
             if self.startup_result.returncode != 0:
                 raise ContainerError("container startup failed")
-            self.container_id = parser.container_id()
-            identity = self.container_id
+            identity = parser.container_id()
+            if owner is not None:
+                verification = InfrastructureOperation("verify-ownership")
+                self.infrastructure_operations.insert(0, verification)
+                proof = _Record()
+                result = self._run(
+                    ownership_query_argv(owner), parser=proof, operation=verification
+                )
+                if (
+                    result.returncode != 0
+                    or verification.collector.summaries[ProcessStream.STDOUT].outcome
+                    is not StreamOutcome.EOF
+                    or proof.container_id() != identity
+                    or identity != identity.lower()
+                ):
+                    raise ContainerError(
+                        "Docker did not verify unique ownership of the full container ID"
+                    )
+                self.container_id = identity
+                assert self.after_verification is not None
+                self.after_verification(identity)
+            else:
+                self.container_id = identity
             if self.observer is not None:
                 self.observer()
-            inspect, mkdir, copy = self.infrastructure_operations
+            inspect, mkdir, copy = self.infrastructure_operations[-3:]
             self._inspect(inspect, identity)
             if self.observer is not None:
                 self.observer()
@@ -445,7 +511,8 @@ class ContainerExecution:
             # if persistence or sole pipe release failed. Never infer an ID
             # from a nonzero/unknown startup status or incomplete stdout.
             if (
-                self.container_id is None
+                self.resource_owner is None
+                and self.container_id is None
                 and self.startup_result is not None
                 and self.startup_result.returncode == 0
                 and self.startup_operation.collector.summaries[

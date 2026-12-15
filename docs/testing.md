@@ -1,5 +1,25 @@
 # Testing
 
+## Deployment test wheels
+
+Before running the development gate or `tests/test_host_deployment.py`, provide
+an external wheelhouse for Python 3.14 with the build and runtime dependencies
+listed in `pyproject.toml` and their transitive dependencies. For the current
+metadata, provision it from an approved package index with:
+
+```sh
+wheelhouse=$(mktemp -d)
+python3.14 -m pip download --only-binary=:all: --dest "$wheelhouse" hatchling==1.27.0 mcp==1.26.0 starlette==1.10.0 uvicorn==0.54.0
+export FOOTMAN_DEPLOY_TEST_WHEELHOUSE="$wheelhouse"
+```
+
+Use an absolute path without whitespace for the wheelhouse. The deployment
+contract runs pip offline against this directory; the gate itself does not
+provision it. A missing wheelhouse or dependency fails the contract, not skips it.
+The launcher test builds from a disposable source copy that reads a synthetic
+machine ID from the fixture workspace. It still uses the real identity reader
+and service entry point. No `/etc` changes or runtime override are needed.
+
 ## Green gate (G)
 
 Run the whole gate from the repository root with `scripts/check-green`. It runs

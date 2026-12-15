@@ -24,6 +24,41 @@ message. Multiline records carry the timestamp only on the first line. Direct
 stderr writes outside logging, retained subprocess streams and MCP messages do
 not receive this timestamp.
 
+## Deploy from a host checkout
+
+On the host, put Python 3.14 (`python3.14`, with `venv` and pip) on `PATH`.
+From the checkout run:
+
+```sh
+deployment=$(scripts/deploy-footman)
+```
+
+The script builds a wheel from its own checkout as it exists on disk, including
+unstaged package changes, and installs it into a private virtual environment
+under `${TMPDIR:-/tmp}`. Keep the source stable during the build. The build and
+install need their dependencies from your configured package index or local
+wheel source. Diagnostics go to stderr; only a successful deployment prints
+an absolute path on stdout. It does not launch the service or replace an earlier
+installation. On a build or install failure, or a controlled interruption such
+as Ctrl-C, it attempts to remove only the directory for that invocation. An
+uncatchable termination may leave that directory behind. Temporary storage may
+be reclaimed by the host; deploy again if
+needed. Remove an installation only after stopping any service using it.
+
+## Start and stop on the host
+
+Pass the successful deployment directory and your operator TOML explicitly:
+
+```sh
+scripts/start-footman "$deployment" /path/to/operator.toml
+```
+
+The selected installation runs in the foreground on IPv4 loopback at the port
+in the TOML. Its diagnostics, exit status and signals are preserved. The script
+does not rebuild, modify the TOML, or substitute another installation. Stop it
+with Ctrl-C. To roll back, stop the current service, then use the same command
+with the retained prior deployment and the operator TOML.
+
 ## Accepted-call logs
 
 A successfully reserved MCP call emits a `call_started` INFO record before

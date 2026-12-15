@@ -1,0 +1,45 @@
+#!/bin/sh
+# Build and install the checkout containing this script; do not start Footman.
+set -eu
+
+fail() {
+    printf 'deploy-footman: %s\n' "$1" >&2
+    exit 1
+}
+
+[ "$#" -eq 0 ] || fail 'usage: deploy-footman'
+script=$(realpath -- "$0") || fail 'cannot resolve deployment script'
+checkout=${script%/scripts/*}
+[ -f "$checkout/pyproject.toml" ] || fail 'cannot locate source checkout'
+command -v python3.14 >/dev/null 2>&1 || fail 'Python 3.14 or newer is required (python3.14 on PATH)'
+python3.14 -c 'import sys; sys.exit(sys.version_info < (3, 14))' || fail 'Python 3.14 or newer is required'
+
+temp_root=$(realpath -e -- "${TMPDIR:-/tmp}") || fail 'cannot resolve temporary directory'
+deployment=
+cleanup() {
+    status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [ -n "$deployment" ]; then
+        rm -rf -- "$deployment" || printf 'deploy-footman: cannot remove %s\n' "$deployment" >&2
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+deployment=$(mktemp -d -- "$temp_root/footman-runtime.XXXXXXXX") || fail 'cannot create deployment directory'
+venv_python=$deployment/venv/bin/python
+
+python3.14 -m venv "$deployment/venv" >&2 || fail 'cannot create Python environment'
+"$venv_python" -m pip --disable-pip-version-check wheel --no-deps \
+    --wheel-dir "$deployment/wheels" "$checkout" >&2 || fail 'wheel build failed'
+set -- "$deployment"/wheels/*.whl
+[ "$#" -eq 1 ] && [ -f "$1" ] || fail 'expected exactly one wheel'
+"$venv_python" -m pip --disable-pip-version-check install "$1" >&2 || fail 'wheel installation failed'
+[ -x "$deployment/venv/bin/footman" ] || fail 'installed executable is missing'
+
+printf '%s\n' "$deployment" || fail 'cannot report deployment directory'
+deployment=

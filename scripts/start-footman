@@ -1,0 +1,17 @@
+#!/bin/sh
+# Replace this launcher with the selected installed service.
+set -eu
+
+if [ "$#" -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
+    printf '%s\n' 'usage: start-footman DEPLOYMENT_DIR CONFIG_TOML' >&2
+    exit 2
+fi
+case $1 in
+    /*) executable=$1/venv/bin/footman ;;
+    *) executable=./$1/venv/bin/footman ;;
+esac
+if [ ! -f "$executable" ] || [ ! -x "$executable" ]; then
+    printf 'start-footman: installed executable is missing or not executable: %s\n' "$executable" >&2
+    exit 1
+fi
+exec "$executable" --config "$2"

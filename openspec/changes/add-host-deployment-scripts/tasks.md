@@ -67,11 +67,11 @@ Follow [testing.md](../../../docs/testing.md) and [python-checks.md](../../../do
 
 RED may add only an executable shell entry that fails explicitly without installing, to evaluate the missing end-to-end success contract; baseline build control must succeed. It supplies no install capability. Keep fixture packages and roots owned by the test workspace; no ambient install or MCP invocation.
 
-- [ ] 1.1 SEAMS: record the real wheel/marker and isolation oracle, including dependency availability; complete when the direct-control invocation and observation path are established by inspection.
-- [ ] 1.2 RED: add the deployment success contract and run D; complete with causal evidence of no installed wheel from the CLI and no claim for masked checks.
-- [ ] 1.3 GREEN: deliver the working-tree deploy CLI and host deployment documentation; complete when D proves the original marker imports from venv site-packages after source mutation or relocation, with success output, independent installs and no startup.
-- [ ] 1.4 INTROSPECT: audit checkout/cwd resolution, wheel identity and isolation; complete when findings are resolved and affected D/G checks pass.
-- [ ] 1.5 VALIDATE: accept the deploy tracer leg; complete with D and the shared final checks applicable to P1.
+- [x] 1.1 SEAMS: record the real wheel/marker and isolation oracle, including dependency availability; complete when the direct-control invocation and observation path are established by inspection.
+- [x] 1.2 RED: add the deployment success contract and run D; complete with causal evidence of no installed wheel from the CLI and no claim for masked checks.
+- [x] 1.3 GREEN: deliver the working-tree deploy CLI and host deployment documentation; complete when D proves the original marker imports from venv site-packages after source mutation or relocation, with success output, independent installs and no startup.
+- [x] 1.4 INTROSPECT: audit checkout/cwd resolution, wheel identity and isolation; complete when findings are resolved and affected D/G checks pass.
+- [x] 1.5 VALIDATE: accept the deploy tracer leg; complete with D and the shared final checks applicable to P1.
 
 ## 2. P2 — Contain failed and interrupted deployment
 
@@ -82,11 +82,11 @@ RED may add only an executable shell entry that fails explicitly without install
 | Build and install failure (separate runs) | P1 real CLI and backend; independently verify malformed metadata cannot build and the valid install-negative wheel can be built. | Verify stage-specific diagnostic, actual nonzero, no success path, no service startup, failed temp root absent and a pre-existing sibling unchanged. Intended missing behavior is any false success or leaked current root; already-correct effects are baseline controls. |
 | Controlled interruption | P1 reaches the blocking build fixture; wait on its marker, signal the foreground deployment job as in operator use, then observe its termination with a bounded wait. | Verify interruption is nonzero, no success path, workspace ownership matches above, and fixture child settles. Intended violation is remaining run state or false success. No arbitrary sleeps as reachability proof. |
 
-- [ ] 2.1 SEAMS: establish stage-specific failure controls, signal delivery and teardown boundaries by inspection; complete when each observation uses the P1 pipeline and a separate existing sibling oracle.
-- [ ] 2.2 RED: add and separately exercise the failure/interrupt scenarios in D; complete with causal records for missing behavior and already-correct controls.
-- [ ] 2.3 GREEN: deliver scoped failure cleanup and operator retention guidance; complete when D demonstrates the exit/output/ownership contract in every scenario.
-- [ ] 2.4 INTROSPECT: audit ordinary and interrupted cleanup, independent release and preservation of earlier installations; complete when findings and affected D/G checks are settled.
-- [ ] 2.5 VALIDATE: accept deployment failure handling; complete with D and applicable shared final checks.
+- [x] 2.1 SEAMS: establish stage-specific failure controls, signal delivery and teardown boundaries by inspection; complete when each observation uses the P1 pipeline and a separate existing sibling oracle.
+- [x] 2.2 RED: add and separately exercise the failure/interrupt scenarios in D; complete with causal records for missing behavior and already-correct controls.
+- [x] 2.3 GREEN: deliver scoped failure cleanup and operator retention guidance; complete when D demonstrates the exit/output/ownership contract in every scenario.
+- [x] 2.4 INTROSPECT: audit ordinary and interrupted cleanup, independent release and preservation of earlier installations; complete when findings and affected D/G checks are settled.
+- [x] 2.5 VALIDATE: accept deployment failure handling; complete with D and applicable shared final checks.
 
 ## 3. P3 — Launch the installed service in the foreground
 
@@ -99,11 +99,11 @@ RED may add only an executable shell entry that fails explicitly without install
 
 RED may use a diagnostic-only launcher for the positive boundary. Missing/invalid inputs not reaching the relevant observation are masked, not additional RED; if necessary use minimal boundary forwarding to the real existing executable as scaffolding, not a simulated listener or validator. Direct service controls distinguish the missing wrapper from service failures. Test any independently missing forwarding/selection behavior separately; do not manufacture failure by disabling a behavior that already works.
 
-- [ ] 3.1 SEAMS: trace selected executable and direct SDK oracle; complete when valid and invalid TOML, foreground signal and no-fallback observations have independent controls.
-- [ ] 3.2 RED: add L launcher obligations; complete with causal failure records and separate direct-service controls.
-- [ ] 3.3 GREEN: deliver launcher and start/stop/rollback docs; complete when L verifies status, streams, no fallback, the selected installation's description marker at the configured port, and foreground shutdown.
-- [ ] 3.4 INTROSPECT: audit exec, signal and teardown paths, path quoting and diagnostic preservation; complete when affected L/G checks pass and findings are resolved.
-- [ ] 3.5 VALIDATE: close the local end-to-end tracer; complete with D, L and applicable shared final checks.
+- [x] 3.1 SEAMS: trace selected executable and direct SDK oracle; complete when valid and invalid TOML, foreground signal and no-fallback observations have independent controls.
+- [x] 3.2 RED: add L launcher obligations; complete with causal failure records and separate direct-service controls.
+- [x] 3.3 GREEN: deliver launcher and start/stop/rollback docs; complete when L verifies status, streams, no fallback, the selected installation's description marker at the configured port, and foreground shutdown.
+- [x] 3.4 INTROSPECT: audit exec, signal and teardown paths, path quoting and diagnostic preservation; complete when affected L/G checks pass and findings are resolved.
+- [x] 3.5 VALIDATE: close the local end-to-end tracer; complete with D, L and applicable shared final checks.
 
 ## 4. P4 — Publish and exercise the Pi guest guide
 

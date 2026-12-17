@@ -59,6 +59,40 @@ does not rebuild, modify the TOML, or substitute another installation. Stop it
 with Ctrl-C. To roll back, stop the current service, then use the same command
 with the retained prior deployment and the operator TOML.
 
+## Connect Pi from a guest
+
+Use this example only over an existing trusted route from the guest to the host
+service. Footman listens on `127.0.0.1:<operator TOML port>` on the host;
+it does not bind to the guest address or provide HTTP authentication. Do not
+broaden the bind or expose the service publicly to make discovery work.
+
+On the guest, merge the `footman` entry into `mcpServers` in
+`~/.pi/agent/mcp.json`, preserving other entries:
+
+```json
+{
+  "mcpServers": {
+    "footman": {
+      "url": "http://10.0.2.2:8765/mcp"
+    }
+  }
+}
+```
+
+Replace `8765` with the actual port from the operator TOML. `10.0.2.2`
+is the example guest-to-host address, not a host bind address. The
+`http://host.docker.internal:8765/mcp` example above is for the deployed agent
+container, not a fallback for this guest route.
+
+With Footman running on the host, run `pi mcp list` in the guest. Check that
+`footman` is connected and lists `run_privileged_command`, without invoking it.
+If discovery fails, check the configured port, the foreground service's stderr,
+and the existing trusted route. Discovery does not authorize dispatch.
+
+Pi's optional `timeout` is in seconds per request. Progress notifications reset
+that timer. Choose a timeout for the expected work and gaps between progress
+notifications; increasing it does not fix an unreachable listener.
+
 ## Accepted-call logs
 
 A successfully reserved MCP call emits a `call_started` INFO record before

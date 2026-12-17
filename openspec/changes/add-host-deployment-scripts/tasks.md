@@ -114,11 +114,11 @@ RED may use a diagnostic-only launcher for the positive boundary. Missing/invali
 | Discover from the guide | Extract the guest JSON example and follow its discovery steps. A known-good independent config against the P3 service confirms Pi already lists the tool. | Decode URL/type and configuration location; with controlled local URL, `pi mcp list` must exit zero and list the exact existing tool. Missing or unusable documented config is meaningful RED for the documentation boundary; do not synthesize a replacement snippet when exercising it. |
 | Preserve route boundary | Read the marked guest section and compare to observed loopback address from P3 and the approved guest example. | Host listener, guest route prerequisite, and no tool call are distinct; no instruction broadens binding or overwrites existing settings. Missing safety/prerequisite instructions violate the guide contract. |
 
-- [ ] 4.1 SEAMS: record guide extraction, isolated Pi configuration and known-good control; complete when the existing Pi and listener can supply the discovery oracle.
-- [ ] 4.2 RED: add C guide assertions; complete with missing-content evidence from the actual docs, not a fabricated config failure.
-- [ ] 4.3 GREEN: deliver the guest guide; complete when C passes and `pi mcp list` against the local tracer succeeds using the extracted example with only the endpoint substituted.
-- [ ] 4.4 INTROSPECT: audit the boundary and role of timeout, logs and existing container guidance; complete when findings and affected C/G checks are settled.
-- [ ] 4.5 VALIDATE: accept the guide locally; complete with C, real Pi discovery, and applicable shared final checks. Live route acceptance is H, not an implied result of local substitution.
+- [x] 4.1 SEAMS: record guide extraction, isolated Pi configuration and known-good control; complete when the existing Pi and listener can supply the discovery oracle.
+- [x] 4.2 RED: add C guide assertions; complete with missing-content evidence from the actual docs, not a fabricated config failure.
+- [x] 4.3 GREEN: deliver the guest guide; complete when C passes and `pi mcp list` against the local tracer succeeds using the extracted example with only the endpoint substituted.
+- [x] 4.4 INTROSPECT: audit the boundary and role of timeout, logs and existing container guidance; complete when findings and affected C/G checks are settled.
+- [x] 4.5 VALIDATE: accept the guide locally; complete with C, real Pi discovery, and applicable shared final checks. Live route acceptance is H, not an implied result of local substitution.
 
 ## 5. P5 — Make the guide discoverable as a Pi skill
 
@@ -128,11 +128,11 @@ RED may use a diagnostic-only launcher for the positive boundary. Missing/invali
 |---|---|---|
 | Discover and follow skill | Inspect the project skill file and load project skills in real Pi under the isolated workspace; use P4's existing guide/section as link target. | Exact `footman-mcp` entry is visible; its pointer resolves under the checkout to the P4 guest guide. Absence from a functioning catalog proves missing discovery, while a missing file alone establishes only the artifact obligation. No duplicate config or automatic calls. |
 
-- [ ] 5.1 SEAMS: pin the actual Pi catalog observation and link resolution with the known-good control; complete when both prerequisites are available and no model inference is required.
-- [ ] 5.2 RED: add K assertions and check catalog independently; complete with causal missing-skill evidence, retaining masked link checks as such until the pointer exists.
-- [ ] 5.3 GREEN: deliver the skill; complete when K and the real catalog show the skill and the guide pointer resolves.
-- [ ] 5.4 INTROSPECT: audit discoverability and avoid duplicated settings or authorization; complete when affected K/G checks pass and findings are resolved.
-- [ ] 5.5 VALIDATE: accept all local deliverables; complete with D, L, C, K, real Pi checks and shared final checks on the final candidate. H is a separate runtime acceptance gate and does not block these checks.
+- [x] 5.1 SEAMS: pin the actual Pi catalog observation and link resolution with the known-good control; complete when both prerequisites are available and no model inference is required.
+- [x] 5.2 RED: add K assertions and check catalog independently; complete with causal missing-skill evidence, retaining masked link checks as such until the pointer exists.
+- [x] 5.3 GREEN: deliver the skill; complete when K and the real catalog show the skill and the guide pointer resolves.
+- [x] 5.4 INTROSPECT: audit discoverability and avoid duplicated settings or authorization; complete when affected K/G checks pass and findings are resolved.
+- [x] 5.5 VALIDATE: accept all local deliverables; complete with D, L, C, K, real Pi checks and shared final checks on the final candidate. H is a separate runtime acceptance gate and does not block these checks.
 - [ ] 5.6 VALIDATE (H): accept guest-to-host discovery only with evidence from an authorized pair; complete when the procedure below observes the exact tool without invoking it and independently confirms host service shutdown.
 
 ## Remaining blocker: live guest route (5.6 only)

@@ -42,6 +42,10 @@ class SnapshotError(Exception):
     cleanup: SnapshotReservation | None = None
 
 
+class _GitOutputLimit(SnapshotError):
+    """Git metadata did not fit in its bounded buffer."""
+
+
 @dataclass(frozen=True)
 class CapturedTree:
     tree_id: str
@@ -185,6 +189,7 @@ class SnapshotReservation:
         self._processes: list[OwnedProcess] = []
         self._root: DirectoryDescriptor | None = None
         self._repository: Path | None = None
+        self._trusted_repository = False
         self._tree: CapturedTree | None = None
         self._captured = False
         self._exported = False
@@ -244,6 +249,87 @@ class SnapshotReservation:
             raise SnapshotError("snapshot deadline expired")
         return remaining
 
+    @staticmethod
+    def _git_environment() -> dict[str, str]:
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("GIT_")
+        }
+        environment.update(
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_OPTIONAL_LOCKS="0",
+            GIT_TERMINAL_PROMPT="0",
+            GIT_NO_REPLACE_OBJECTS="1",
+            GIT_NO_LAZY_FETCH="1",
+        )
+        return environment
+
+    def _probe_global_root(self, path: Path) -> bool:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        try:
+            if not stat.S_ISREG(path.stat().st_mode):
+                return False
+            ops = self._ops
+            label = "global Git configuration root"
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            with OwnedDescriptor(ops, fd, label=label) as owner:
+                return stat.S_ISREG(ops.fstat(owner.fd).st_mode)
+        except OSError:
+            return False
+
+    def _lookup_trust(self, repository: Path) -> bool:
+        if str(repository).endswith("/*"):
+            return False
+        environment = self._git_environment()
+        home = environment.get("HOME")
+        xdg = environment.get("XDG_CONFIG_HOME")
+        roots = []
+        if xdg:
+            roots.append(Path(xdg) / "git/config")
+        elif home:
+            roots.append(Path(home) / ".config/git/config")
+        if home:
+            roots.append(Path(home) / ".gitconfig")
+        self._remaining()
+        valid = all(self._probe_global_root(self.path / path) for path in roots)
+        self._remaining()
+        if not valid:
+            return False
+        # An explicitly invalid Git directory prevents upward discovery even
+        # when the reservation lives under some unrelated checkout.
+        environment["GIT_DIR"] = os.devnull
+        try:
+            status, data = self._run_git(
+                [
+                    "git",
+                    "config",
+                    "--includes",
+                    "--null",
+                    "--get-all",
+                    "safe.directory",
+                ],
+                cwd=self.path,
+                environment=environment,
+            )
+        except _GitOutputLimit:
+            return False
+        if status != 0 or not data.endswith(b"\0"):
+            return False
+        exact = os.fsencode(repository)
+        trusted = False
+        for value in data[:-1].split(b"\0"):
+            if not value:
+                trusted = False
+            elif value == exact:
+                trusted = True
+        return trusted
+
     def _git(
         self,
         args: list[str],
@@ -255,18 +341,12 @@ class SnapshotReservation:
     ) -> tuple[int | None, bytes]:
         if self._repository is None:
             raise RuntimeError("repository has not been selected")
-        environment = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith("GIT_")
-        }
-        environment.update(
-            GIT_CONFIG_NOSYSTEM="1",
-            GIT_CONFIG_GLOBAL=os.devnull,
-            GIT_OPTIONAL_LOCKS="0",
-            GIT_TERMINAL_PROMPT="0",
-            GIT_NO_REPLACE_OBJECTS="1",
-            GIT_NO_LAZY_FETCH="1",
+        environment = self._git_environment()
+        environment["GIT_CONFIG_GLOBAL"] = os.devnull
+        trust = (
+            ["-c", f"safe.directory={self._repository}"]
+            if self._trusted_repository
+            else []
         )
         if index is not None:
             environment["GIT_INDEX_FILE"] = str(index)
@@ -279,10 +359,27 @@ class SnapshotReservation:
             "core.hooksPath=/dev/null",
             "-c",
             "core.untrackedCache=false",
+            *trust,
             "-C",
             str(self._repository),
             *args,
         ]
+        status, output = self._run_git(
+            argv, cwd=self._repository, environment=environment, sink=sink, limit=limit
+        )
+        if status != 0 and not allow_failure:
+            raise SnapshotError("Git operation failed: " + args[0])
+        return status, output
+
+    def _run_git(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path,
+        environment: dict[str, str],
+        sink: Callable[[bytes], None] | None = None,
+        limit: int = 65536,
+    ) -> tuple[int | None, bytes]:
         output = bytearray()
         failure: Exception | None = None
 
@@ -294,7 +391,7 @@ class SnapshotReservation:
                 if sink is not None:
                     sink(data)
                 elif len(output) + len(data) > limit:
-                    raise SnapshotError("Git metadata exceeds supported bounded size")
+                    raise _GitOutputLimit("Git metadata exceeds supported bounded size")
                 else:
                     output.extend(data)
             except Exception as error:  # noqa: BLE001 - preserve sink or parser failure while draining the child
@@ -307,11 +404,14 @@ class SnapshotReservation:
             deadline_seconds=self._remaining(),
             grace_seconds=self._grace,
             capture_limit=0,
-            popen_kwargs={"cwd": self._repository, "env": environment},
+            popen_kwargs={"cwd": cwd, "env": environment},
         ) as process:
             self._processes.append(process)
             result = process.stream(chunk)
-        failures = CleanupFailures(failure)
+        # An oversized optional lookup may decline trust, but cannot hide
+        # timeout, an incomplete stream, or an independent lifecycle failure.
+        overflow = isinstance(failure, _GitOutputLimit)
+        failures = CleanupFailures(None if overflow else failure)
         for info in result.lifecycle.failures:
             # Preserve typed authority, not a guess from exception type: even
             # OSError may be explicitly classified as an unexpected defect.
@@ -327,14 +427,14 @@ class SnapshotReservation:
         selected = failures.complete()
         if selected is not None:
             raise selected
-        if failure is not None:
+        if failure is not None and not overflow:
             raise failure
         if result.timed_out or any(
             outcome is not StreamOutcome.EOF for _, outcome in result.stream_outcomes
         ):
             raise SnapshotError("Git operation timed out or stream was incomplete")
-        if result.returncode != 0 and not allow_failure:
-            raise SnapshotError("Git operation failed: " + args[0])
+        if failure is not None:
+            raise failure
         return result.returncode, bytes(output)
 
     def _leaf(self) -> DirectoryDescriptor:
@@ -412,7 +512,11 @@ class SnapshotReservation:
         self, index_path: Path, destination: OwnedDescriptor, object_format: str
     ) -> None:
         with DirectoryDescriptor.open_secure_path(
-            self._ops, index_path.parent, label="development index directory"
+            self._ops,
+            index_path.parent,
+            label="development index directory",
+            # Trust is for the checkout; this capability only reads its index.
+            require_owner=not self._trusted_repository,
         ) as parent:
             label = "opened development index"
             try:
@@ -457,6 +561,7 @@ class SnapshotReservation:
                 raise RuntimeError("snapshot capture already attempted")
             self._captured = True
             self._repository = Path(repository).resolve(strict=True)
+            self._trusted_repository = self._lookup_trust(self._repository)
             _, fmt = self._git(["rev-parse", "--show-object-format"])
             object_format = fmt.rstrip(b"\n").decode("ascii")
             if object_format not in ("sha1", "sha256"):

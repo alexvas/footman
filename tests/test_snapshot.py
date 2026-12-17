@@ -1,8 +1,11 @@
 """Phase 4 contracts against disposable repositories, never the developer index."""
 
 import importlib
+import json
 import os
+import shutil
 import stat
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -1336,6 +1339,319 @@ def test_valid_index_skip_hash_is_captured_without_mutation(repository, storage)
         snapshot.export(tree)
         assert read_bytes(snapshot.path / "payload") == b"skip-hash staged"
     assert read_bytes(repository.path / ".git/index") == original_index
+
+
+@pytest.mark.parametrize(
+    ("case", "forward"),
+    [
+        ("home", True),
+        ("no-home", True),
+        ("linked-home", True),
+        ("unreadable-home", False),
+        ("reset", False),
+        ("restored", True),
+        ("fifo", False),
+        ("dangling", False),
+        ("wildcard", False),
+        ("literal-star", False),
+        ("parent-pattern", False),
+        ("alias", False),
+        ("gitdir-only", False),
+        ("local", False),
+        ("environment", False),
+        ("include-match", False),
+        ("include-other", True),
+        ("include-missing", True),
+        ("include-unreadable", False),
+        ("include-lookahead-unreadable", False),
+        ("include-unevaluated", True),
+        ("malformed", False),
+        ("failed-prefix", False),
+        ("unterminated", False),
+        ("oversized", False),
+    ],
+)
+def test_exact_global_trust_reaches_snapshot_helpers(
+    repository, storage, tmp_path, monkeypatch, case, forward
+):
+    git = shutil.which("git")
+    assert git is not None
+    git = str(Path(git).resolve())
+    home = tmp_path / "home"
+    xdg = tmp_path / "xdg"
+    neutral = tmp_path / "neutral"
+    bin_dir = tmp_path / "bin"
+    for directory in (home, xdg, neutral, bin_dir):
+        directory.mkdir()
+    for key in tuple(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    if case == "literal-star":
+        repository = GitFixture.create(tmp_path / "*")
+    canonical = repository.path.resolve()
+    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1")
+    home_config = home / ".gitconfig"
+    (xdg / "git").mkdir()
+    xdg_config = xdg / "git/config"
+    reset = b"[safe]\n\tdirectory =\n"
+    exact = b"[safe]\n\tdirectory = " + os.fsencode(canonical) + b"\n"
+    expected = os.fsencode(canonical) + b"\0"
+    status = 0
+    if case in {"home", "literal-star"}:
+        write_bytes(home_config, exact)
+    elif case == "parent-pattern":
+        pattern = os.fsencode(canonical.parent) + b"/*"
+        write_bytes(home_config, b"[safe]\n\tdirectory = " + pattern + b"\n")
+        expected = pattern + b"\0"
+    elif case in {"alias", "gitdir-only"}:
+        other = canonical / ".git" if case == "gitdir-only" else tmp_path / "alias"
+        if case == "alias":
+            other.symlink_to(canonical)
+        write_bytes(home_config, b"[safe]\n\tdirectory = " + os.fsencode(other) + b"\n")
+        expected = os.fsencode(other) + b"\0"
+    elif case in {"local", "environment"}:
+        if case == "local":
+            repository.git("config", "--local", "safe.directory", str(canonical))
+        status, expected = 1, b""
+    elif case == "wildcard":
+        write_bytes(home_config, b"[safe]\n\tdirectory = *\n")
+        expected = b"*\0"
+    else:
+        write_bytes(xdg_config, exact)
+        if case == "linked-home":
+            target = home / "linked"
+            write_bytes(target, b"[core]\n\tbare = false\n")
+            home_config.symlink_to(target)
+        elif case == "dangling":
+            home_config.symlink_to(home / "missing")
+        elif case in {"unreadable-home", "reset", "restored"}:
+            write_bytes(home_config, reset + (exact if case == "restored" else b""))
+            if case == "unreadable-home":
+                home_config.chmod(0)
+                with pytest.raises(PermissionError):
+                    read_bytes(home_config)
+            else:
+                expected += b"\0"
+                if case == "restored":
+                    expected += os.fsencode(canonical) + b"\0"
+        elif case == "malformed":
+            write_bytes(home_config, b"[not-a-complete-section\n")
+            status, expected = 128, b""
+        elif case == "oversized":
+            write_bytes(home_config, b"[safe]\n\tdirectory = " + b"x" * 65536 + b"\n")
+            # The independent runner retains only the last 64 KiB.
+            expected = b"x" * 65535 + b"\0"
+        elif case.startswith("include-"):
+            include = tmp_path / "included"
+            if case == "include-missing":
+                condition = b"[include]\n"
+                write_bytes(include, b"[include]\n\tpath = missing\n")
+            elif case == "include-unevaluated":
+                condition = b'[includeIf "gitdir:/no-match/"]\n'
+                write_bytes(include, reset, mode=0)
+            else:
+                condition = b'[includeIf "hasconfig:remote.*.url:https://example.invalid/match"]\n'
+                unreadable = case.endswith("unreadable")
+                write_bytes(include, reset, mode=0 if unreadable else 0o600)
+                url = (
+                    b"other"
+                    if case in {"include-other", "include-lookahead-unreadable"}
+                    else b"match"
+                )
+                write_bytes(
+                    home_config,
+                    b'[remote "origin"]\n\turl = https://example.invalid/'
+                    + url
+                    + b"\n",
+                )
+                if case == "include-match":
+                    expected += b"\0"
+                elif unreadable:
+                    status, expected = 128, b""
+                    with pytest.raises(PermissionError):
+                        read_bytes(include)
+            write_bytes(
+                xdg_config,
+                exact + condition + b"\tpath = " + os.fsencode(include) + b"\n",
+            )
+    query = ["config", "--includes", "--null", "--get-all", "safe.directory"]
+    if case != "fifo":
+        observed = run([git, *query], cwd=neutral, env=env, check=False)
+        assert (observed.returncode, observed.stdout) == (status, expected)
+    payload = repository.path / "payload"
+    write_bytes(payload, b"staged")
+    repository.git("add", "payload")
+    write_bytes(payload, b"unstaged")
+
+    log = tmp_path / "git-argv.jsonl"
+    wrapper = bin_dir / "git"
+    fault = ""
+    if case == "failed-prefix":
+        fault = (
+            f"if sys.argv[1:] == {query!r}: os.write(1, {expected!r}); sys.exit(128)\n"
+        )
+    elif case == "unterminated":
+        fault = f"if sys.argv[1:] == {query!r}: os.write(1, {expected[:-1]!r}); sys.exit(0)\n"
+    write_bytes(
+        wrapper,
+        (
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"sys.path.insert(0, {str(Path(api().__file__).resolve().parents[1])!r})\n"
+            "from footman.filesystem.descriptors import OwnedDescriptor\n"
+            "from footman.filesystem.operations import PosixDescriptorOps\n"
+            "ops = PosixDescriptorOps()\n"
+            "label = 'Git recorder'\n"
+            f"fd = os.open({str(log)!r}, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)\n"
+            "with OwnedDescriptor(ops, fd, label=label) as owner:\n"
+            "    data = (json.dumps(sys.argv[1:]) + '\\n').encode()\n"
+            "    assert os.write(owner.fd, data) == len(data)\n"
+            + fault
+            + f"os.execv({git!r}, [{git!r}, *sys.argv[1:]])\n"
+        ).encode(),
+        mode=0o700,
+    )
+    probe = ["--version"]
+    probe_env = dict(env, GIT_CONFIG_GLOBAL=os.devnull)
+    assert (
+        run([str(wrapper), *probe], cwd=neutral, env=probe_env).stdout
+        == run([git, *probe], cwd=neutral, env=probe_env).stdout
+    )
+    assert json.loads(read_bytes(log)) == probe
+    log.unlink()
+    if case == "fifo":
+        os.mkfifo(home_config)
+    if case == "environment":
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "safe.directory")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(canonical))
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+
+    directory = api().DirectoryDescriptor
+    open_secure_path = directory.open_secure_path
+    index_owner_checks = []
+
+    def record_directory_open(ops, path, *, label=None, require_owner=True):
+        if label == "development index directory":
+            index_owner_checks.append((path, require_owner))
+        return open_secure_path(ops, path, label=label, require_owner=require_owner)
+
+    monkeypatch.setattr(
+        directory, "open_secure_path", staticmethod(record_directory_open)
+    )
+    with reserve(storage) as snapshot:
+        snapshot.export(snapshot.capture(repository.path))
+        assert read_bytes(snapshot.path / "payload") == b"staged"
+
+    assert index_owner_checks == [(canonical / ".git", not forward)]
+    calls = [json.loads(line) for line in read_bytes(log).splitlines()]
+    helpers = [args for args in calls if "-C" in args]
+    assert {"write-tree", "ls-tree", "cat-file"} <= {
+        args[args.index("-C") + 2] for args in helpers
+    }
+    approval = f"safe.directory={canonical}"
+    assert all((approval in args[: args.index("-C")]) == forward for args in helpers), (
+        helpers
+    )
+    assert all(approval not in args for args in calls if "-C" not in args)
+    assert calls.count(query) == (
+        0 if case in {"unreadable-home", "fifo", "dangling", "literal-star"} else 1
+    )
+
+
+def test_global_lookup_timeout_never_falls_back(
+    repository, storage, tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+    git = tmp_path / "git"
+    marker = tmp_path / "lookup-started"
+    write_bytes(
+        git,
+        (
+            "#!/bin/sh\n"
+            "[ \"$*\" = 'config --includes --null --get-all safe.directory' ] || exit 99\n"
+            ': > "$FOOTMAN_LOOKUP_MARKER"\n'
+            "exec sleep 30\n"
+        ).encode(),
+        mode=0o700,
+    )
+    monkeypatch.setenv("FOOTMAN_LOOKUP_MARKER", str(marker))
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    module = api()
+    with module.reserve_snapshot(storage, RUN_ID, timeout_seconds=1) as snapshot:
+        with pytest.raises(module.SnapshotError, match="timed out"):
+            snapshot.capture(repository.path)
+        assert marker.is_file()
+        assert len(snapshot.processes) == 1
+        assert snapshot.processes[0].cleanup_status.complete
+
+
+@pytest.mark.parametrize(
+    ("operation_error", "close_error"),
+    [
+        (None, None),
+        (OSError, None),
+        (None, OSError),
+        (OSError, OSError),
+        (KeyboardInterrupt, OSError),
+    ],
+)
+def test_global_probe_owns_and_releases_each_open(
+    storage, tmp_path, monkeypatch, operation_error, close_error
+):
+    module = api()
+    config = tmp_path / "config"
+    write_bytes(config, b"")
+    real_open = os.open
+    real_fstat = module.PosixDescriptorOps.fstat
+    real_close = module.PosixDescriptorOps.close
+    opened = []
+    closed = []
+    owner = []
+
+    def open_root(path, flags):
+        fd = real_open(path, flags)
+        opened.append(fd)
+        return fd
+
+    def fstat(ops, fd):
+        if fd in opened and operation_error is not None:
+            raise operation_error("probe operation")
+        return real_fstat(ops, fd)
+
+    def close(ops, fd):
+        real_close(ops, fd)
+        if fd in opened:
+            closed.append(fd)
+            if close_error is not None:
+                raise close_error("probe close")
+
+    def adopt(ops, fd, *, label):
+        result = descriptor(ops, fd, label=label)
+        owner.append(result)
+        return result
+
+    descriptor = module.OwnedDescriptor
+    with reserve(storage) as snapshot, monkeypatch.context() as patch:
+        patch.setattr(module.os, "open", open_root)
+        patch.setattr(module.PosixDescriptorOps, "fstat", fstat)
+        patch.setattr(module.PosixDescriptorOps, "close", close)
+        patch.setattr(module, "OwnedDescriptor", adopt)
+        if operation_error is KeyboardInterrupt:
+            with pytest.raises(KeyboardInterrupt, match="probe operation"):
+                snapshot._probe_global_root(config)
+        else:
+            assert snapshot._probe_global_root(config) == (
+                operation_error is None and close_error is None
+            )
+        owner[0].close()
+        assert len(opened) == 1
+        assert closed == opened
 
 
 def test_partially_staged_inputs_only(repository, storage):

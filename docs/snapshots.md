@@ -51,6 +51,33 @@ locking, replacement objects and lazy fetching. Repository configuration is not
 executed as dispatcher configuration. Ordinary and linked worktrees use Git's
 actual per-worktree index location.
 
+### Shared checkout ownership
+
+If Git rejects a configured checkout solely because it belongs to another UID,
+add its exact canonical path to the **service account's** global Git config:
+
+```sh
+canonical_repository=$(realpath -e -- /path/to/checkout)
+git config --global --add safe.directory "$canonical_repository"
+```
+
+Footman checks that each global root file is readable or genuinely absent. It
+then asks Git to read both global roots together (XDG then HOME), including Git's
+normal include rules, outside the checkout's repository context. An empty
+`safe.directory` clears earlier entries; a later exact entry restores approval.
+Git-reported lookup errors block forwarding. A nested include that Git silently
+omits contributes nothing. Keep the config stable during lookup; concurrent
+changes are not detected. A decision applies to one capture, including its
+export. Footman never writes the config or imports other global settings.
+Wildcard approvals, directory patterns and aliases are not forwarded. An exact
+path ending in a literal `/*` is also rejected because Git reads it as a pattern.
+The approval names the checkout root, not its `.git` directory. With effective
+exact approval, Footman may read the source index from a directory owned by
+another UID; it still rejects symlinks in the index path and validates the
+opened index. Without that approval, both Git's ordinary ownership check and
+Footman's index-directory owner check remain in effect. The exception does not
+grant filesystem permissions or change ownership checks for snapshot storage.
+
 One no-follow-opened index version is copied to an exclusively created private
 index inside the reserved directory. Exact read-length and size/time checks,
 plus Git's index checksum when present, reject inconsistent/in-place capture.

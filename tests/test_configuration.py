@@ -220,6 +220,27 @@ def test_canonical_overlap(settings, tmp_path, key, value):
         validate(settings, tmp_path)
 
 
+def test_overlap_diagnostic_lists_all_canonical_pairs(settings, tmp_path):
+    (tmp_path / "alias").symlink_to(tmp_path / "repository", target_is_directory=True)
+    settings["snapshot_directory"] = "alias/snapshots"
+    settings["output_dir"] = "alias/snapshots/results/{phase}"
+    with pytest.raises(configuration_module().ConfigurationError) as error:
+        validate(settings, tmp_path)
+    message = str(error.value)
+    repository = tmp_path / "repository"
+    snapshot = repository / "snapshots"
+    output = snapshot / "results"
+    assert (
+        f"repository={str(repository)!r} and snapshot_directory={str(snapshot)!r}"
+        in message
+    )
+    assert f"repository={str(repository)!r} and output_dir={str(output)!r}" in message
+    assert (
+        f"snapshot_directory={str(snapshot)!r} and output_dir={str(output)!r}"
+        in message
+    )
+
+
 @pytest.mark.parametrize("key", ["snapshot_directory", "output_dir"])
 def test_symlink_ancestors_cannot_hide_overlap(settings, tmp_path, key):
     (tmp_path / "alias").symlink_to(tmp_path / "repository", target_is_directory=True)

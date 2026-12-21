@@ -273,11 +273,19 @@ def validate_configuration(data: Mapping[str, object], path: Path) -> Configurat
             )
     output_root = _host_path(str(prefix), "output_dir", base)
     output_template = str(output_root.joinpath(*suffix))
-    roots = (repository, snapshot, output_root)
-    if any(_overlap(a, b) for i, a in enumerate(roots) for b in roots[i + 1 :]):
-        raise ConfigurationError(
-            "configuration repository/snapshot_directory/output_dir roots overlap"
-        )
+    roots = (
+        ("repository", repository),
+        ("snapshot_directory", snapshot),
+        ("output_dir", output_root),
+    )
+    overlaps = [
+        f"{name_a}={str(a)!r} and {name_b}={str(b)!r}"
+        for i, (name_a, a) in enumerate(roots)
+        for name_b, b in roots[i + 1 :]
+        if _overlap(a, b)
+    ]
+    if overlaps:
+        raise ConfigurationError("configuration roots overlap: " + "; ".join(overlaps))
     # Existing storage components must be directories; reservation revalidates
     # paths and no-follow containment at request time in the output adapter.
     for field, root in (("snapshot_directory", snapshot), ("output_dir", output_root)):

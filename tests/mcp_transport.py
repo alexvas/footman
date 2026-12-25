@@ -77,6 +77,7 @@ async def http_transport(
     after_acquire=None,
     after_disconnect=None,
     listener_fd=None,
+    forced_shutdown=False,
 ):
     if (
         type(timeout_seconds) not in {int, float}
@@ -239,7 +240,12 @@ async def http_transport(
         or result.timed_out
         or result.returncode not in (0, -signal.SIGTERM)
         or (
-            not orderly.is_set()
+            forced_shutdown
+            and (orderly.is_set() or result.returncode != -signal.SIGTERM)
+        )
+        or (
+            not forced_shutdown
+            and not orderly.is_set()
             and b"Application shutdown complete." not in result.stderr
         )
     ):

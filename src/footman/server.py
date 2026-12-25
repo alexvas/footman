@@ -9,6 +9,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Coroutine
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -28,6 +30,7 @@ from footman.identity import HostIdentity
 from footman.output import OutputError, OutputReservation, reserve_request
 from footman.reconciliation import Reconciler
 from footman.results import PublicationError, RetainedRun, _error
+from footman.snapshot_storage import AutomaticSnapshotRoot, SnapshotRootBinding
 
 TOOL_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -76,6 +79,32 @@ class _Admission:
             logging.getLogger(__name__).warning(
                 "run owner remains unsettled at HTTP shutdown"
             )
+
+    def shutdown_settled(self, binding: SnapshotRootBinding) -> bool:
+        with self._changed:
+            reconciler = self._reconciler
+            if (
+                reconciler is None
+                or reconciler.config.automatic_snapshot_root is not binding
+            ):
+                return True  # This binding never reached startup reconciliation.
+            # No admission owner or publication worker may still be able to use
+            # the root. Container confirmation is enforced separately per run.
+            if self._publishing or self._owner is not None:
+                return False
+        return reconciler.cleanup_settled
+
+    def pending_snapshot_path(self, binding: SnapshotRootBinding) -> str | None:
+        with self._changed:
+            owner = self._owner
+            if (
+                not self._publishing
+                or owner is None
+                or owner.config.automatic_snapshot_root is not binding
+            ):
+                return None
+            snapshot = owner.snapshot
+        return None if snapshot is None else str(snapshot.path)
 
     def reconcile_startup(self, reconciler: Reconciler) -> None:
         with self._changed:
@@ -393,22 +422,89 @@ def loopback_listener(port: int) -> OwnedStream[socket.socket]:
     return owner
 
 
+@dataclass(slots=True)
+class _HTTPLifetime:
+    lifespan_entered: bool = False
+    lifespan_exited: bool = False
+
+
+def _finish_http_root(
+    root: AutomaticSnapshotRoot,
+    *,
+    retain_reason: str | None,
+    primary: BaseException | None,
+    before_signal_handoff: bool = False,
+) -> None:
+    if root.finalized:
+        return
+    if retain_reason is not None:
+        logger = logging.getLogger(__name__)
+        logger.warning(
+            "automatic snapshot_directory retained at %s: %s", root.path, retain_reason
+        )
+        pending = _ADMISSION.pending_snapshot_path(root.binding)
+        if pending is not None:
+            logger.warning(
+                "automatic snapshot may be retained at recorded path %s: %s",
+                pending,
+                retain_reason,
+            )
+    try:
+        root.finish(remove=retain_reason is None, primary=primary)
+    except OSError:
+        # finish reported the sole ordinary cleanup failure. Returning to
+        # Uvicorn here preserves its normal restoration/re-raise of signals.
+        if not before_signal_handoff:
+            raise
+
+
 async def run_http(
     application: ConfiguredApplication,
     port: int,
     *,
     socket_supplier: Callable[[int], OwnedStream[socket.socket]] = loopback_listener,
 ) -> None:
-    with socket_supplier(port) as listener:
-        if listener.stream.getsockname() != ("127.0.0.1", port):
-            raise ValueError(
-                "HTTP listener does not match the configured loopback endpoint"
+    root = None
+    lifetime = _HTTPLifetime()
+    handed_off = False
+    try:
+        if application.config.snapshot_directory is None:
+            root = AutomaticSnapshotRoot.allocate()
+            application = replace(
+                application,
+                config=replace(
+                    application.config, automatic_snapshot_root=root.binding
+                ),
             )
-        await _run_http(application, port, listener)
+            application.config.validate_automatic_snapshot_root()
+        with socket_supplier(port) as listener:
+            if listener.stream.getsockname() != ("127.0.0.1", port):
+                raise ValueError(
+                    "HTTP listener does not match the configured loopback endpoint"
+                )
+            handed_off = True
+            await _run_http(application, port, listener, root, lifetime)
+    finally:
+        if root is not None and not root.finalized:
+            rollback = not handed_off or (
+                not lifetime.lifespan_entered
+                and _ADMISSION.shutdown_settled(root.binding)
+            )
+            _finish_http_root(
+                root,
+                retain_reason=None
+                if rollback
+                else "HTTP service exited without proven settlement",
+                primary=sys.exception(),
+            )
 
 
 async def _run_http(
-    application: ConfiguredApplication, port: int, listener: OwnedStream[socket.socket]
+    application: ConfiguredApplication,
+    port: int,
+    listener: OwnedStream[socket.socket],
+    root: AutomaticSnapshotRoot | None,
+    lifetime: _HTTPLifetime,
 ) -> None:
     manager = StreamableHTTPSessionManager(
         create_server(application),
@@ -421,10 +517,14 @@ async def _run_http(
         async def __call__(self, scope, receive, send) -> None:
             await manager.handle_request(scope, receive, send)
 
-    app = Starlette(
-        routes=[Route("/mcp", MCPEndpoint())],
-        lifespan=lambda _app: manager.run(),
-    )
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with manager.run():
+            lifetime.lifespan_entered = True
+            yield
+        lifetime.lifespan_exited = True
+
+    app = Starlette(routes=[Route("/mcp", MCPEndpoint())], lifespan=lifespan)
 
     class LoopbackServer(uvicorn.Server):
         async def startup(self, sockets=None) -> None:
@@ -437,12 +537,38 @@ async def _run_http(
                 if not self.started:
                     raise
                 try:
-                    await super().shutdown(sockets=sockets)
+                    await self.shutdown(sockets=sockets, startup_error=error)
                 except OSError as shutdown_error:
                     error.add_note(
                         f"HTTP shutdown after listener release failed: {shutdown_error}"
                     )
                 raise
+
+        async def shutdown(
+            self, sockets=None, *, startup_error: BaseException | None = None
+        ) -> None:
+            completed = False
+            try:
+                await super().shutdown(sockets=sockets)
+                completed = True
+            finally:
+                if root is not None:
+                    # The HTTP wait (including its timeout) is not an ownership
+                    # verdict. Check the actual lifespan exit and retained work
+                    # in this scope, before Uvicorn re-raises captured signals.
+                    settled = (
+                        completed
+                        and lifetime.lifespan_exited
+                        and _ADMISSION.shutdown_settled(root.binding)
+                    )
+                    _finish_http_root(
+                        root,
+                        retain_reason=None
+                        if settled
+                        else "HTTP lifespan or owned work settlement unproven",
+                        primary=startup_error or sys.exception(),
+                        before_signal_handoff=True,
+                    )
 
         def _log_started_message(self, listeners) -> None:
             logging.getLogger("uvicorn.error").info(

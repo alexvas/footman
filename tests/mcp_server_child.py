@@ -103,18 +103,25 @@ def install_run_observation(p, directory):
         finally:
             if operation is action.operations[0] and action.owners:
                 helpers[action] = action.owners[0]
-            if (
-                operation is action.operations[1]
-                and (directory / "hold-confirmation").exists()
+            release_hold = directory / "hold-confirmation-until-release"
+            if operation is action.operations[1] and (
+                release_hold.exists() or (directory / "hold-confirmation").exists()
             ):
-                # The native helper has its own shorter timeout. Keep its
-                # confirmation continuation pending so the supervisor must
-                # reach the original action cutoff rather than settle early.
-                cutoff = action._deadline + 2
-                while (
-                    time.monotonic() < cutoff
-                    and not (directory / "release-confirm").exists()
-                ):
+                # Keep the continuation pending past the action's cutoff. The
+                # admission test observes two independent deadlines, so only
+                # its explicit marker may open the hold during the scenario.
+                until_release = release_hold.exists()
+                cutoff = (
+                    time.monotonic() + 10 if until_release else action._deadline + 2
+                )
+                release = directory / "release-confirm"
+                while not release.exists():
+                    if time.monotonic() >= cutoff:
+                        if until_release:
+                            p.write_observation(
+                                directory / "confirmation-hold-expired", b"expired\n"
+                            )
+                        break
                     time.sleep(0.01)
 
     def observe_run(run, *args, **kwargs):

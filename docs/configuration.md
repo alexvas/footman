@@ -22,7 +22,6 @@ Unknown and missing fields are errors. Required fields:
 - `port`: required integer from 1 to 65535 for the IPv4 loopback listener.
   There is no default or CLI override; edits take effect after restart.
 - `repository`: existing directory. Git index validation belongs to capture.
-- `snapshot_directory`: host storage root.
 - `output_dir`: host path template. Only `{utc_datetime}` and `{phase}` are
   supported. Either, both or neither may occur; `{run_id}` is not supported.
 - `image_id`: required string, either `sha256:` followed by exactly 64 hex
@@ -43,6 +42,12 @@ Unknown and missing fields are errors. Required fields:
   when the destination is `/workspace/source`. Never the host snapshot path.
 - `timeout_seconds`: finite number **greater than 0 and at most 86400**.
 - `cleanup_grace_seconds`: finite number **greater than 0 and at most 300**.
+
+Omit `snapshot_directory` to use one private host directory directly under
+`/tmp` per service invocation. Set it to a nonempty host path to use an explicit
+storage root, for example when investigating retained snapshots. Footman does
+not remove an explicit root. The generated path is not part of configuration
+identity; manifests still report the actual snapshot path.
 
 Optional `user` defaults to `root`; when supplied it is a nonempty string.
 Boolean timeouts/grace, NUL-containing strings, invalid TOML and nonregular

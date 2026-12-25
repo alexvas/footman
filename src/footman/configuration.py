@@ -14,12 +14,13 @@ import re
 import stat
 import tomllib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 
 from footman.filesystem.descriptors import OwnedDescriptor
 from footman.filesystem.operations import PosixDescriptorOps
+from footman.snapshot_storage import SnapshotRootBinding
 
 MAX_TIMEOUT_SECONDS = 86400
 MAX_CLEANUP_GRACE_SECONDS = 300
@@ -34,7 +35,6 @@ _REQUIRED = frozenset(
         "image_id",
         "command_argv",
         "working_directory",
-        "snapshot_directory",
         "container_snapshot_directory",
         "output_dir",
         "timeout_seconds",
@@ -63,7 +63,7 @@ class Configuration:
     command_argv: tuple[str, ...]
     user: str
     working_directory: str
-    snapshot_directory: Path
+    snapshot_directory: Path | None
     container_snapshot_directory: str
     # output_dir is a display path, not a reparsable template: resolved names
     # can contain literal braces. Expand only output_suffix, below output_root.
@@ -73,6 +73,28 @@ class Configuration:
     timeout_seconds: float
     cleanup_grace_seconds: float
     admission_timeout_seconds: float = DEFAULT_ADMISSION_TIMEOUT_SECONDS
+    automatic_snapshot_root: SnapshotRootBinding | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    @property
+    def snapshot_root(self) -> Path:
+        if self.snapshot_directory is not None:
+            return self.snapshot_directory
+        if self.automatic_snapshot_root is None:
+            raise RuntimeError("automatic snapshot_directory has not been bound")
+        return self.automatic_snapshot_root.path
+
+    def validate_automatic_snapshot_root(self) -> None:
+        root = self.snapshot_root
+        for name, other in (
+            ("repository", self.repository),
+            ("output_dir", self.output_root),
+        ):
+            if _overlap(root, other):
+                raise ConfigurationError(
+                    f"configuration roots overlap: {name}={str(other)!r} and snapshot_directory={str(root)!r}"
+                )
 
     @property
     def requires_phase(self) -> bool:
@@ -100,7 +122,11 @@ class Configuration:
             "command_argv": self.command_argv,
             "user": self.user,
             "working_directory": self.working_directory,
-            "snapshot_directory": str(self.snapshot_directory),
+            "snapshot_directory": (
+                {"policy": "automatic"}
+                if self.snapshot_directory is None
+                else str(self.snapshot_directory)
+            ),
             "container_snapshot_directory": self.container_snapshot_directory,
             "output_dir": self.output_dir,
             "output_root": str(self.output_root),
@@ -224,7 +250,9 @@ def validate_launch_template(launch: tuple[str, ...]) -> None:
 
 def validate_configuration(data: Mapping[str, object], path: Path) -> Configuration:
     """Validate schema and canonical existing ancestors without creating resources."""
-    unknown = data.keys() - (_REQUIRED | {"user", "admission_timeout_seconds"})
+    unknown = data.keys() - (
+        _REQUIRED | {"user", "admission_timeout_seconds", "snapshot_directory"}
+    )
     missing = _REQUIRED - data.keys()
     if unknown or missing:
         raise ConfigurationError(
@@ -243,7 +271,11 @@ def validate_configuration(data: Mapping[str, object], path: Path) -> Configurat
         raise ConfigurationError(
             "configuration repository must be an existing directory"
         )
-    snapshot = _host_path(data["snapshot_directory"], "snapshot_directory", base)
+    snapshot = (
+        _host_path(data["snapshot_directory"], "snapshot_directory", base)
+        if "snapshot_directory" in data
+        else None
+    )
     output = _string(data["output_dir"], "output_dir")
     _placeholders(output, "output_dir", frozenset({"phase", "utc_datetime"}))
     # Parse only operator-supplied components. The config directory and names
@@ -282,19 +314,21 @@ def validate_configuration(data: Mapping[str, object], path: Path) -> Configurat
         f"{name_a}={str(a)!r} and {name_b}={str(b)!r}"
         for i, (name_a, a) in enumerate(roots)
         for name_b, b in roots[i + 1 :]
-        if _overlap(a, b)
+        if a is not None and b is not None and _overlap(a, b)
     ]
     if overlaps:
         raise ConfigurationError("configuration roots overlap: " + "; ".join(overlaps))
     # Existing storage components must be directories; reservation revalidates
     # paths and no-follow containment at request time in the output adapter.
-    for field, root in (("snapshot_directory", snapshot), ("output_dir", output_root)):
+    for name, root in (("snapshot_directory", snapshot), ("output_dir", output_root)):
+        if root is None:
+            continue
         ancestor = root
         while not ancestor.exists() and ancestor != ancestor.parent:
             ancestor = ancestor.parent
         if not ancestor.is_dir():
             raise ConfigurationError(
-                f"configuration {field} ancestor must be a directory"
+                f"configuration {name} ancestor must be a directory"
             )
     launch = _argv(data["container_start_argv"], "container_start_argv")
     validate_launch_template(launch)

@@ -64,11 +64,11 @@ For each VALIDATE also follow the documented fresh non-editable installation smo
 .venv/bin/python -m pytest -q tests/test_snapshot_directory_tracer.py
 ```
 
-- [ ] 1.1 **SEAMS:** register tracer/controls and verify their prerequisite paths by inspection. Identify the obsolete `"snapshot_directory"` case in `tests/test_configuration.py::test_required_fields`; schedule removal of that parameter case only in RED, and keep every unrelated required-field check unchanged. Do not edit tests at SEAMS. Exit with the obligation-to-observation map in the stage record.
-- [ ] 1.2 **RED:** remove `"snapshot_directory"` from that parameterization and add the separate parser acceptance/no-allocation tests and explicit-value compatibility controls above. Add the two-request tracer and sequential restart check. Capture actual nonzero missing-auto evidence and record which observations were masked; exit under the shared RED rule.
-- [ ] 1.3 **GREEN:** deliver automatic policy and service-scoped binding with the existing run-level cleanup and unchanged explicit behavior. Confirm both dispatches share one root and the same-configuration restart changes only allocation identity; pass P1, the configuration regression and G. Update configuration guide and annotated TOML example to explain omission and override.
-- [ ] 1.4 **INTROSPECT:** review binding/identity, signal handoff and ownership; resolve findings and pass affected checks.
-- [ ] 1.5 **VALIDATE:** pass P1 and shared final checks; confirm a real executable run observes per-run cleanup under the automatic root.
+- [x] 1.1 **SEAMS:** register tracer/controls and verify their prerequisite paths by inspection. Identify the obsolete `"snapshot_directory"` case in `tests/test_configuration.py::test_required_fields`; schedule removal of that parameter case only in RED, and keep every unrelated required-field check unchanged. Do not edit tests at SEAMS. Exit with the obligation-to-observation map in the stage record.
+- [x] 1.2 **RED:** remove `"snapshot_directory"` from that parameterization and add the separate parser acceptance/no-allocation tests and explicit-value compatibility controls above. Add the two-request tracer and sequential restart check. Capture actual nonzero missing-auto evidence and record which observations were masked; exit under the shared RED rule.
+- [x] 1.3 **GREEN:** deliver automatic policy and service-scoped binding with the existing run-level cleanup and unchanged explicit behavior. Confirm both dispatches share one root and the same-configuration restart changes only allocation identity; pass P1, the configuration regression and G. Update configuration guide and annotated TOML example to explain omission and override.
+- [x] 1.4 **INTROSPECT:** review binding/identity, signal handoff and ownership; resolve findings and pass affected checks.
+- [x] 1.5 **VALIDATE:** pass P1 and shared final checks; confirm a real executable run observes per-run cleanup under the automatic root.
 
 ## Phase 2 — Safe refusal and release
 
@@ -107,11 +107,11 @@ Lifecycle regression coverage at GREEN must include allocation failure, operatio
 .venv/bin/python -m pytest -q tests/test_snapshot_directory_safety.py
 ```
 
-- [ ] 2.1 **SEAMS:** register refusal/release obligations and safe fixture ownership; verify `after_disconnect` ordering and the authorized-root diagnostic control are reachable by inspection. Exit with a reachable observation for each scenario.
-- [ ] 2.2 **RED:** exercise the disconnected forced-stop sequence and the independent replacement reconciliation oracle; capture meaningful failures and passing controls separately. If missing P2 finalization causes retention by default, that alone is not RED for unsafe deletion; use the retained-path diagnostic as the reachable negative obligation and carry the exact empty-root retention assertion through GREEN and VALIDATE.
-- [ ] 2.3 **GREEN:** deliver after-drain root removal, safe rollback and failure reporting with the lifecycle regression matrix. Bind live reservation and reconciliation to the original automatic root identity; validate that binding before reconciliation reads replacement storage. Refuse missing roots without recreation and preserve replacements, with explicit-root semantics unchanged; pass P1/P2 and G. Update snapshot guide for overlap, shutdown and abrupt-termination limits.
-- [ ] 2.4 **INTROSPECT:** review outstanding connections and shutdown ordering, and identity checks at live reservation, reconciliation and shutdown, including reads and writes before verification, no broad removal, primary/secondary error authority, attempt counts, explicit-root compatibility and the shutdown settlement criteria in design; resolve findings and pass affected checks.
-- [ ] 2.5 **VALIDATE:** pass P1/P2 and shared final checks, demonstrating live refusal without recreation or adoption, unchanged explicit-root behavior, preservation of foreign and replaced storage, and retention of the empty automatic root when forced-stop refusal is decided within the original reconciliation deadline. Confirm the sentinel positive control and absence of unauthorized replacement reconciliation. Verify the paired eventual deletion when active work settles after HTTP drain timeout.
+- [x] 2.1 **SEAMS:** register refusal/release obligations and safe fixture ownership; verify `after_disconnect` ordering and the authorized-root diagnostic control are reachable by inspection. Exit with a reachable observation for each scenario.
+- [x] 2.2 **RED:** exercise the disconnected forced-stop sequence and the independent replacement reconciliation oracle; capture meaningful failures and passing controls separately. If missing P2 finalization causes retention by default, that alone is not RED for unsafe deletion; use the retained-path diagnostic as the reachable negative obligation and carry the exact empty-root retention assertion through GREEN and VALIDATE.
+- [x] 2.3 **GREEN:** deliver after-drain root removal, safe rollback and failure reporting with the lifecycle regression matrix. Bind live reservation and reconciliation to the original automatic root identity; validate that binding before reconciliation reads replacement storage. Refuse missing roots without recreation and preserve replacements, with explicit-root semantics unchanged; pass P1/P2 and G. Update snapshot guide for overlap, shutdown and abrupt-termination limits.
+- [x] 2.4 **INTROSPECT:** review outstanding connections and shutdown ordering, and identity checks at live reservation, reconciliation and shutdown, including reads and writes before verification, no broad removal, primary/secondary error authority, attempt counts, explicit-root compatibility and the shutdown settlement criteria in design; resolve findings and pass affected checks.
+- [x] 2.5 **VALIDATE:** pass P1/P2 and shared final checks, demonstrating live refusal without recreation or adoption, unchanged explicit-root behavior, preservation of foreign and replaced storage, and retention of the empty automatic root when forced-stop refusal is decided within the original reconciliation deadline. Confirm the sentinel positive control and absence of unauthorized replacement reconciliation. Verify the paired eventual deletion when active work settles after HTTP drain timeout.
 
 ## Phase 3 — Retention and restart boundary
 
@@ -128,11 +128,11 @@ Lifecycle regression coverage at GREEN must include allocation failure, operatio
 .venv/bin/python -m pytest -q tests/test_snapshot_directory_retention.py
 ```
 
-- [ ] 3.1 **SEAMS:** register reachable retention and restart observations and the external Docker script lifetime; confirm record routing by inspection.
-- [ ] 3.2 **RED:** deliver retention/restart scenarios, establish each actual independent failure, and classify already-correct ownership refusals separately.
-- [ ] 3.3 **GREEN:** deliver retained-path reporting and preserve no-adoption behavior; pass P1–P3 and G. Update reconciliation guidance for operator handling of retained temporary paths.
-- [ ] 3.4 **INTROSPECT:** review retained ownership, no extra cleanup budget or retry, diagnostic authority and the explicit-root regression; resolve findings and pass affected checks.
-- [ ] 3.5 **VALIDATE:** pass P1–P3 and shared final checks. Confirm all mapped outcomes on final candidate; report limits without claiming real Docker confirmation.
+- [x] 3.1 **SEAMS:** register reachable retention and restart observations and the external Docker script lifetime; confirm record routing by inspection.
+- [x] 3.2 **RED:** deliver retention/restart scenarios, establish each actual independent failure, and classify already-correct ownership refusals separately.
+- [x] 3.3 **GREEN:** deliver retained-path reporting and preserve no-adoption behavior; pass P1–P3 and G. Update reconciliation guidance for operator handling of retained temporary paths.
+- [x] 3.4 **INTROSPECT:** review retained ownership, no extra cleanup budget or retry, diagnostic authority and the explicit-root regression; resolve findings and pass affected checks.
+- [x] 3.5 **VALIDATE:** pass P1–P3 and shared final checks. Confirm all mapped outcomes on final candidate; report limits without claiming real Docker confirmation.
 
 ## Remaining blockers
 

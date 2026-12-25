@@ -52,6 +52,22 @@ The same owners and continuation remain reachable when cleanup is incomplete.
 relaunch helpers, retry deletion, reopen owners or retroactively upgrade failed
 retention. Repeating dispatch on a supervisor is rejected.
 
+## Retained automatic storage
+
+When an automatic snapshot cannot be removed safely, retain its recorded path,
+result manifest and `snapshot-owner.json` together. Footman reports the known
+snapshot path; a later service allocates a different root and reports the old
+ownership record by its location in results. That record is evidence for an
+operator, not permission for the new service to open the old snapshot, remove a
+container, or retire the record. A fresh root, or an old path that is now absent,
+does not prove an old container is gone.
+
+Inspect the exact recorded resources before taking any manual action. `/tmp`
+may be reclaimed outside Footman, and abrupt termination can leave artifacts
+without a shutdown diagnostic. Configure an explicit, disjoint
+`snapshot_directory` when durable storage is required. Do not delete a retained
+root recursively merely because the previous service exited.
+
 ## Operator procedure
 
 1. Preserve the recorded run/container/snapshot identities and available startup

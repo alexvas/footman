@@ -72,7 +72,14 @@ def prepare_inputs(root, tmp):
 _ALLOCATE_PORT = object()
 
 
-def configuration(tmp, *, require_phase=False, port=_ALLOCATE_PORT, extra_fields=None):
+def configuration(
+    tmp,
+    *,
+    require_phase=False,
+    port=_ALLOCATE_PORT,
+    extra_fields=None,
+    omit_snapshot=False,
+):
     if port is _ALLOCATE_PORT:
         port = loopback_port()
     repo = GitFixture.create(tmp / "repository")
@@ -106,6 +113,8 @@ def configuration(tmp, *, require_phase=False, port=_ALLOCATE_PORT, extra_fields
         fields["port"] = port
     if extra_fields:
         fields.update(extra_fields)
+    if omit_snapshot:
+        del fields["snapshot_directory"]
     path = tmp / "operator.toml"
     p.write(
         path,
@@ -128,6 +137,7 @@ def world(root, tmp, context="development", **options):
         require_phase=options.get("require_phase", False),
         port=port,
         extra_fields=options.get("extra_fields"),
+        omit_snapshot=options.get("omit_snapshot", False),
     )
     if context == "wheel":
         import base64

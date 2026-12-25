@@ -245,6 +245,13 @@ class ContainerCleanup:
         finally:
             self._finished.set()
 
+    @property
+    def cleanup_settled(self) -> bool:
+        with self._lock:
+            done = self._finished.is_set()
+            owners = tuple(self.owners)
+        return done and all(owner.cleanup_status.complete for owner in owners)
+
     def observe(self) -> ActionResult:
         with self._lock:
             owners = tuple(self.owners)

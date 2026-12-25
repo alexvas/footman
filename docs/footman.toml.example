@@ -5,7 +5,8 @@ port = 8765
 image_id = "sha256:b4165c13a061ac313ae5aca22c420d6310422b5092cf7baf696b18315fda3007"
 
 repository = "/home/theuser/work/footman.git"
-snapshot_directory = "snapshots"
+# Omit for a private service-owned root under /tmp; uncomment for explicit storage.
+# snapshot_directory = "snapshots"
 output_dir = "/tmp/gorshochek/ephemeral/footman.git/results/{phase}/{utc_datetime}"
 
 container_start_argv = [

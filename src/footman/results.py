@@ -382,7 +382,7 @@ class Manifest:
             "observed_image_id": None,
             "container_id": None,
             "snapshot": {
-                "path": str(config.snapshot_directory / output.identity.run_id),
+                "path": str(config.snapshot_root / output.identity.run_id),
                 "reserved": False,
                 "tree_id": None,
                 "object_format": None,
@@ -586,9 +586,7 @@ class RetainedRun:
         )
         return {
             "snapshot": {
-                "path": str(
-                    self.config.snapshot_directory / self.output.identity.run_id
-                ),
+                "path": str(self.config.snapshot_root / self.output.identity.run_id),
                 "reserved": self.snapshot is not None,
                 "tree_id": None if self.tree is None else self.tree.tree_id,
                 "object_format": None if self.tree is None else self.tree.object_format,
@@ -720,7 +718,8 @@ class RetainedRun:
 
     def _dispatch(self) -> None:
         self.snapshot = reserve_snapshot(
-            self.config.snapshot_directory, self.output.identity.run_id
+            self.config.automatic_snapshot_root or self.config.snapshot_root,
+            self.output.identity.run_id,
         )
         self._checkpoint()
         self.tree = self.snapshot.capture(self.config.repository)
@@ -839,6 +838,18 @@ class RetainedRun:
                 "cleanup": values["cleanup"],
             },
         }
+        if (
+            self.config.automatic_snapshot_root is not None
+            and self.snapshot is not None
+            and not values["cleanup"]["snapshot_deleted"]
+        ):
+            try:
+                logging.getLogger(__name__).warning(
+                    "automatic snapshot retained or deletion unconfirmed at recorded path %s",
+                    self.snapshot.path,
+                )
+            except Exception:  # noqa: BLE001 - logging cannot replace the run's outcome or interruption
+                pass
         if self.failure is not None and not isinstance(self.failure, Exception):
             raise self.failure
         if self.manifest.failure is not None:

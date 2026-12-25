@@ -361,8 +361,8 @@ def test_loopback_listener_has_one_release_authority(monkeypatch, failure):
     ]
 
 
-def _identity_cli(argv):
-    """Run the CLI without provenance bootstrap, injecting only host identity."""
+def _identity_cli(argv, *, setup=""):
+    """Run the real module with fixture identity and optional observation setup."""
     code = """
 import os, runpy, sys, uuid
 from footman import server
@@ -371,10 +371,10 @@ create = server.create_server
 server.create_server = lambda app: create(
     app, identity_provider=lambda: HostIdentity(uuid.UUID(int=1), uuid.UUID(int=2), os.getpid())
 )
-runpy.run_module('footman', run_name='__main__', alter_sys=True)
 """
+    launch = "\nrunpy.run_module('footman', run_name='__main__', alter_sys=True)\n"
     assert argv[2:4] == ["-m", "footman"]
-    return [*argv[:2], "-c", code, *argv[4:]]
+    return [*argv[:2], "-c", code + setup + launch, *argv[4:]]
 
 
 def test_startup_rejects_cli_port_before_loading_legacy_configuration(tmp_path):

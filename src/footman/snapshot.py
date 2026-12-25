@@ -30,6 +30,7 @@ from footman.filesystem.descriptors import (
 )
 from footman.filesystem.operations import PosixDescriptorOps
 from footman.process import FailureKind, OwnedProcess, ProcessStream, StreamOutcome
+from footman.snapshot_storage import SnapshotBindingError, SnapshotRootBinding
 
 _RUN_ID = re.compile(r"[0-7][0123456789abcdefghjkmnpqrstvwxyz]{25}\Z")
 _PRIVATE_INDEX = ".footman-index"
@@ -769,15 +770,20 @@ class SnapshotReservation:
 
 
 def reopen_snapshot(
-    root: Path, run_id: str, device: int, inode: int
+    root: Path | SnapshotRootBinding, run_id: str, device: int, inode: int
 ) -> SnapshotReservation | None:
     """Acquire only a snapshot that matches an independently saved binding."""
-    if _RUN_ID.fullmatch(run_id) is None or not root.is_absolute():
+    path = root.path if isinstance(root, SnapshotRootBinding) else root
+    if _RUN_ID.fullmatch(run_id) is None or not path.is_absolute():
         raise SnapshotError("invalid saved snapshot path")
-    snapshot = SnapshotReservation(root / run_id, timeout_seconds=5, grace_seconds=1)
+    snapshot = SnapshotReservation(path / run_id, timeout_seconds=5, grace_seconds=1)
     try:
-        parent = DirectoryDescriptor.open_secure_path(
-            snapshot._ops, root, label="saved snapshot root"
+        parent = (
+            root.open(snapshot._ops)
+            if isinstance(root, SnapshotRootBinding)
+            else DirectoryDescriptor.open_secure_path(
+                snapshot._ops, path, label="saved snapshot root"
+            )
         )
         snapshot._directories.append(parent)
         try:
@@ -804,59 +810,46 @@ def reopen_snapshot(
 
 
 def reserve_snapshot(
-    root: Path, run_id: str, *, timeout_seconds: float = 120, grace_seconds: float = 1
+    root: Path | SnapshotRootBinding,
+    run_id: str,
+    *,
+    timeout_seconds: float = 120,
+    grace_seconds: float = 1,
 ) -> SnapshotReservation:
     """Exclusively acquire root/run_id, never rename, reuse or delete a loser."""
     if _RUN_ID.fullmatch(run_id) is None:
         raise ValueError("invalid canonical request run ID")
     if not 0 < timeout_seconds <= 86400 or not 0 < grace_seconds <= 3600:
         raise ValueError("invalid snapshot deadline or cleanup allowance")
-    root = Path(root)
-    if not root.is_absolute() or root.resolve() != root:
+    binding = root if isinstance(root, SnapshotRootBinding) else None
+    path = root.path if isinstance(root, SnapshotRootBinding) else Path(root)
+    if binding is None and (not path.is_absolute() or path.resolve() != path):
         raise SnapshotError(
             "snapshot root is not canonical or was replaced by a symlink"
         )
     reservation = SnapshotReservation(
-        root / run_id, timeout_seconds=timeout_seconds, grace_seconds=grace_seconds
+        path / run_id, timeout_seconds=timeout_seconds, grace_seconds=grace_seconds
     )
     try:
-        parent = DirectoryDescriptor.open_secure_path(
-            reservation._ops,
-            root.anchor,
-            label="snapshot path root",
-            require_owner=False,
-        )
-        reservation._directories.append(parent)
-        for part in root.parts[1:]:
-            try:
-                child = parent.open_directory(part, require_owner=False)
-            except DescriptorError as error:
-                if (
-                    error.stage != "open-descriptor"
-                    or not isinstance(error.cause, OSError)
-                    or error.cause.errno != errno.ENOENT
-                ):
-                    raise
-                try:
-                    child = parent.create_directory(part, mode=0o700)
-                except DescriptorError as collision:
-                    if (
-                        collision.stage != "create-descriptor"
-                        or not isinstance(collision.cause, OSError)
-                        or collision.cause.errno != errno.EEXIST
-                    ):
-                        raise
-                    child = parent.open_directory(part, require_owner=False)
-            reservation._directories.append(child)
-            parent = child
-        if Path(os.readlink(f"/proc/self/fd/{parent.fd}")) != root:
+        if binding is not None:
+            parent = binding.open(reservation._ops)
+            reservation._directories.append(parent)
+        else:
+            parent = _open_explicit_root(reservation, path)
+        if Path(os.readlink(f"/proc/self/fd/{parent.fd}")) != path:
+            if binding is not None:
+                raise SnapshotBindingError(f"snapshot_directory binding moved: {path}")
             raise SnapshotError("snapshot root capability moved")
         leaf = parent.create_directory(run_id, mode=0o700)
         reservation._directories.append(leaf)
         reservation._root = leaf
         reservation._leaf()
     except (OSError, DescriptorError) as error:
-        failure = SnapshotError("exclusive snapshot reservation failed")
+        failure = SnapshotError(
+            str(error)
+            if isinstance(error, SnapshotBindingError)
+            else "exclusive snapshot reservation failed"
+        )
         failure.__cause__ = error
         reservation.close(failure)
         raise failure from error
@@ -864,3 +857,35 @@ def reserve_snapshot(
         reservation.close(error)
         raise
     return reservation
+
+
+def _open_explicit_root(
+    reservation: SnapshotReservation, root: Path
+) -> DirectoryDescriptor:
+    parent = DirectoryDescriptor.open_secure_path(
+        reservation._ops, root.anchor, label="snapshot path root", require_owner=False
+    )
+    reservation._directories.append(parent)
+    for part in root.parts[1:]:
+        try:
+            child = parent.open_directory(part, require_owner=False)
+        except DescriptorError as error:
+            if (
+                error.stage != "open-descriptor"
+                or not isinstance(error.cause, OSError)
+                or error.cause.errno != errno.ENOENT
+            ):
+                raise
+            try:
+                child = parent.create_directory(part, mode=0o700)
+            except DescriptorError as collision:
+                if (
+                    collision.stage != "create-descriptor"
+                    or not isinstance(collision.cause, OSError)
+                    or collision.cause.errno != errno.EEXIST
+                ):
+                    raise
+                child = parent.open_directory(part, require_owner=False)
+        reservation._directories.append(child)
+        parent = child
+    return parent

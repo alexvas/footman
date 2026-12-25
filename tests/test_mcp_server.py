@@ -269,7 +269,7 @@ def test_http_lifecycle_reports_expiry_and_unresolved_cleanup_before_settlement(
         FOOTMAN_BOOTSTRAP_TEST_LIFECYCLE_LOGS="1",
         FOOTMAN_BOOTSTRAP_TEST_RUN_OBSERVATIONS=str(tmp_path),
     )
-    for marker in ("hold-confirmation", "observe-settlement"):
+    for marker in ("hold-confirmation-until-release", "observe-settlement"):
         service.p.write_observation(tmp_path / marker, b"hold\n")
     journal = service.install_docker(world)
     release = tmp_path / "release-confirm"
@@ -301,8 +301,10 @@ def test_http_lifecycle_reports_expiry_and_unresolved_cleanup_before_settlement(
                 async with anyio.create_task_group() as calls:
                     try:
                         calls.start_soon(call, session, "owner")
-                        while "confirm" not in operations():
+                        while "confirm" not in operations() or "owner" not in replies:
                             await anyio.sleep(0.025)
+                        # The owner's unresolved result is visible now, but its
+                        # continuation still owns admission until we release it.
                         snapshots = set((tmp_path / "snapshots").iterdir())
                         calls.start_soon(call, peer, "waiter")
                         await waiter_announced.wait()
@@ -356,6 +358,7 @@ def test_http_lifecycle_reports_expiry_and_unresolved_cleanup_before_settlement(
                         service.p.write_observation(release, b"release\n")
                 while not (tmp_path / "settlement.json").exists():
                     await anyio.sleep(0.025)
+        assert not (tmp_path / "confirmation-hold-expired").exists()
         assert len(_lifecycle_messages(bytes(transport.stderr_tail))) == 4
 
     anyio.run(invoke)

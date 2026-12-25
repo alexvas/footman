@@ -55,6 +55,10 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+class _ForeignSnapshotBinding(ValueError):
+    """A record names snapshot storage outside this service's authority."""
+
+
 @dataclass(frozen=True, slots=True)
 class SavedOwnership:
     owner: ResourceOwner
@@ -81,12 +85,15 @@ class SavedOwnership:
             "container",
         }:
             raise ValueError("invalid snapshot ownership fields")
+        recorded_root = value["snapshot_root"]
+        if isinstance(recorded_root, str) and recorded_root != str(snapshot_root):
+            raise _ForeignSnapshotBinding("invalid snapshot directory binding")
         name = value["snapshot_name"]
         device = value["device"]
         inode = value["inode"]
         owner = value["owner"]
         if (
-            value["snapshot_root"] != str(snapshot_root)
+            not isinstance(recorded_root, str)
             or not isinstance(name, str)
             or _NAME.fullmatch(name) is None
             or type(device) is not int
@@ -333,8 +340,11 @@ class Reconciler:
         unattributed: set[str],
         bound: set[str],
     ) -> None:
+        binding = self.config.automatic_snapshot_root
+        if binding is not None:
+            binding.verify_path()
         raw = self._read(directory, deadline)
-        saved = SavedOwnership.decode(raw, self.config.snapshot_directory)
+        saved = SavedOwnership.decode(raw, self.config.snapshot_root)
         bound.add(saved.name)
         if saved.container_id is not None:
             unattributed.discard(saved.container_id)
@@ -342,7 +352,7 @@ class Reconciler:
             return
         _remaining(deadline)
         snapshot = reopen_snapshot(
-            self.config.snapshot_directory, saved.name, saved.device, saved.inode
+            binding or self.config.snapshot_root, saved.name, saved.device, saved.inode
         )
         with snapshot if snapshot is not None else nullcontext():
             self._settle_record(directory, saved, raw, deadline, unattributed)
@@ -426,6 +436,7 @@ class Reconciler:
     def _walk(
         self,
         directory: DirectoryDescriptor,
+        path: Path,
         deadline: float,
         unattributed: set[str],
         bound: set[str],
@@ -450,7 +461,21 @@ class Reconciler:
                 DescriptorError,
                 SnapshotError,
             ) as error:
-                _LOG.warning("snapshot reconciliation retained resources: %s", error)
+                if (
+                    isinstance(error, _ForeignSnapshotBinding)
+                    and self.config.automatic_snapshot_root is not None
+                ):
+                    # Only report the record location from the validated results
+                    # walk; never follow or endorse the root inside the record.
+                    _LOG.warning(
+                        "snapshot reconciliation retained foreign ownership record at %s: %s",
+                        path / record_name,
+                        error,
+                    )
+                else:
+                    _LOG.warning(
+                        "snapshot reconciliation retained resources: %s", error
+                    )
         for name in names:
             _remaining(deadline)
             if name == record_name and not record_is_directory:
@@ -477,13 +502,18 @@ class Reconciler:
                 )
                 continue
             with child:
-                self._walk(child, deadline, unattributed, bound, depth + 1)
+                self._walk(child, path / name, deadline, unattributed, bound, depth + 1)
 
     def _report_unbound_snapshots(self, bound: set[str], deadline: float) -> None:
         _remaining(deadline)
+        binding = self.config.automatic_snapshot_root
         try:
-            root = DirectoryDescriptor.open_secure_path(
-                self.ops, self.config.snapshot_directory
+            root = (
+                binding.open(self.ops)
+                if binding is not None
+                else DirectoryDescriptor.open_secure_path(
+                    self.ops, self.config.snapshot_root
+                )
             )
         except DescriptorError as error:
             if error.stage == "open-descriptor" and isinstance(
@@ -499,6 +529,13 @@ class Reconciler:
                         "reconciliation preserved snapshot without a matched ownership record: %s",
                         name,
                     )
+
+    @property
+    def cleanup_settled(self) -> bool:
+        """Observe retained local owners without restarting or waiting on them."""
+        return all(
+            owner.cleanup_status.complete for owner in self._queries.values()
+        ) and all(action.cleanup_settled for action in self._cleanup.values())
 
     def report_unsettled(self) -> None:
         """Report retained owners at shutdown without restarting their work."""
@@ -519,12 +556,17 @@ class Reconciler:
     def run(self) -> None:
         deadline = time.monotonic() + 5
         unattributed: set[str] = set()
+        binding = self.config.automatic_snapshot_root
         try:
+            if binding is not None:
+                binding.verify_path()
             unattributed = self._listed(f"label={RESOURCE_OWNER_LABEL}", deadline)
             if not _TRAVERSAL.acquire(timeout=_remaining(deadline)):
                 raise TimeoutError("results traversal mutex deadline exceeded")
             try:
                 _remaining(deadline)
+                if binding is not None:
+                    binding.verify_path()
                 bound: set[str] = set()
                 try:
                     root = DirectoryDescriptor.open_secure_path(
@@ -537,7 +579,9 @@ class Reconciler:
                         raise
                 else:
                     with root:
-                        self._walk(root, deadline, unattributed, bound)
+                        self._walk(
+                            root, self.config.output_root, deadline, unattributed, bound
+                        )
                 self._report_unbound_snapshots(bound, deadline)
             finally:
                 _TRAVERSAL.release()

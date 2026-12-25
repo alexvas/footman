@@ -193,7 +193,9 @@ class OutputReservation:
             raise OSError("expanded output escaped configured storage")
         for forbidden in (
             config.repository.resolve(),
-            config.snapshot_directory.resolve(),
+            config.snapshot_root
+            if config.automatic_snapshot_root
+            else config.snapshot_root.resolve(),
         ):
             if destination.is_relative_to(forbidden) or forbidden.is_relative_to(
                 destination
@@ -237,7 +239,9 @@ class OutputReservation:
             raise OSError("acquired output directory moved from its configured path")
         for forbidden in (
             config.repository.resolve(),
-            config.snapshot_directory.resolve(),
+            config.snapshot_root
+            if config.automatic_snapshot_root
+            else config.snapshot_root.resolve(),
         ):
             if acquired.is_relative_to(forbidden) or forbidden.is_relative_to(acquired):
                 raise OSError("acquired output overlaps repository or snapshot storage")

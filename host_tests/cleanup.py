@@ -226,9 +226,7 @@ class CleanupFlow:
         original_stat = PosixDescriptorOps.fstat
         armed = False
         snapshot_path = Path(output.identity.run_id)
-        expected = (
-            load_configuration(scenario["config"]).snapshot_directory / snapshot_path
-        )
+        expected = load_configuration(scenario["config"]).snapshot_root / snapshot_path
         observers = self.root / ("observer-" + str(len(self.runs)))
         e.mkdir(observers)
         commands = e.Commands(observers, self.flow.commands.deadline)

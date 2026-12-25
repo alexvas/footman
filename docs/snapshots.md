@@ -10,8 +10,9 @@ After output reservation, reserve exactly
 26-character Crockford UUIDv7 identity; it is not regenerated on collision.
 Storage must remain outside the development repository and retained output.
 Configuration establishes that separation; per-request reservation walks the
-canonical snapshot root with no-follow directory capabilities. Missing shared
-parents are created with mode 0700; existing shared parents keep their modes.
+canonical snapshot root with no-follow directory capabilities. For explicit
+storage, missing shared parents are created with mode 0700; existing shared
+parents keep their modes.
 Existing directories,
 files and symlinks at the final path are failures, never reused or renamed.
 Only the successful reservation acquires capabilities. A losing request never
@@ -42,6 +43,26 @@ confirmed container removal by the run supervisor (Phase 6), not guessed from a
 Git child or Docker client's exit. Incomplete Git helper cleanup retains the same
 process owners for `cleanup_status` / bounded `wait_cleanup` observations; do not
 recapture, relaunch or grant fresh cleanup budgets.
+
+## Automatic storage and shutdown
+
+Omit `snapshot_directory` to use a private root directly under `/tmp`. Footman
+checks that the allocated location is disjoint from both the repository and
+the static output root before listening. If either covers the location, startup
+reports the conflicting paths; choose an explicit, disjoint path instead.
+Each service uses only the device and inode it originally acquired. A missing,
+moved or replaced automatic root is refused; requests and reconciliation do not
+recreate it or read snapshots from a replacement.
+
+On orderly shutdown, Footman waits for the application lifespan and its work to
+settle, then removes only the original automatic root and only if empty. The
+HTTP drain timeout alone is not proof of settlement; unfinished work keeps its
+original budget. If settlement cannot be proved, the root is replaced, or
+empty-directory removal fails, Footman reports the path and does not delete
+recursively. Abrupt termination offers no cleanup guarantee. `/tmp` is not
+durable diagnostic storage: use an explicit path if you need persistent storage.
+Shutdown never removes explicit roots, and individual snapshot cleanup and
+retention rules are the same in either mode.
 
 ## Capture
 

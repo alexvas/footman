@@ -611,7 +611,8 @@ def test_known_container_report_precedes_held_cleanup_settlement(tmp_path, conte
         extra_fields={"admission_timeout_seconds": 2.5} if contended else None,
     )
     world["env"]["FOOTMAN_BOOTSTRAP_TEST_RUN_OBSERVATIONS"] = str(tmp_path)
-    provenance.write_observation(tmp_path / "hold-confirmation", b"hold\n")
+    confirmation_hold = tmp_path / "hold-confirmation-until-release"
+    provenance.write_observation(confirmation_hold, b"hold\n")
     provenance.write_observation(tmp_path / "observe-settlement", b"observe\n")
     journal = service.install_docker(world)
     confirmation_release = tmp_path / "release-confirm"
@@ -699,7 +700,8 @@ def test_known_container_report_precedes_held_cleanup_settlement(tmp_path, conte
             first_bytes = provenance.read(first_path)
             snapshot = Path(result["snapshot"]["path"])
             assert snapshot.is_dir() and result["cleanup"]["snapshot_deleted"] is False
-            (tmp_path / "hold-confirmation").unlink()
+            assert not (tmp_path / "confirmation-hold-expired").exists()
+            confirmation_hold.unlink()
             (tmp_path / "observe-settlement").unlink()
             fresh = await session.call_tool(
                 "run_privileged_command", {"phase": "fresh"}

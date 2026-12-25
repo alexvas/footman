@@ -191,7 +191,6 @@ def test_invalid_configuration_table(settings, tmp_path, key, value):
         "command_argv",
         "working_directory",
         "container_snapshot_directory",
-        "snapshot_directory",
         "output_dir",
         "timeout_seconds",
         "cleanup_grace_seconds",

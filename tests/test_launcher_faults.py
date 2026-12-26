@@ -293,7 +293,12 @@ def test_rejected_command_retains_returned_result(monkeypatch, status, failure):
         assert caught.value is error
     else:
         assert isinstance(caught.value, module.ContainerError)
-        assert str(caught.value) == "local child or stream observation incomplete"
+        expected = {
+            "timeout": "timed out",
+            "incomplete": "process observation incomplete",
+            "partial": "stdout did not reach EOF (ABORTED); stderr did not reach EOF (ABORTED)",
+        }
+        assert expected[failure] in str(caught.value)
     assert run.failure is caught.value
     assert observations_at_exit == [returned]
     assert run.command_result is returned

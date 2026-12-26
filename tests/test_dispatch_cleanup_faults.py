@@ -5,6 +5,7 @@ import errno
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 
@@ -250,24 +251,39 @@ def test_supervisor_cleanup_observation_retains_local_failures(source):
 
 
 @pytest.mark.parametrize("operation", [0, 1])
-def test_nonzero_operation_precedes_sole_context_close_failure(operation):
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_nonzero_operation_precedes_sole_context_close_failure(operation, incomplete):
     module = api()
     close = OSError("close after nonzero helper")
 
     class NonzeroClose(Helper):
+        def stream(self, chunk, *, on_stream_end):
+            result = super().stream(chunk, on_stream_end=on_stream_end)
+            if incomplete:
+                return replace(result, timed_out=True, lifecycle=LifecycleResult(False))
+            return result
+
         def __exit__(self, *args):
             super().__exit__(*args)
             raise close
 
     helpers = [Helper(), Helper()]
-    helpers[operation] = NonzeroClose(code=1)
+    helpers[operation] = NonzeroClose(
+        code=1, outcome=StreamOutcome.ABORTED if incomplete else StreamOutcome.EOF
+    )
     action, calls = action_case(helpers)
     failure = action.operations[operation].failure
     assert isinstance(failure, module.ContainerError)
-    assert "nonzero" in str(failure)
     assert any(f.error is close for f in action.observe().failures)
     assert len(calls) == 2
     assert action.confirmed_absent is (operation == 0)
+    assert action.operations[operation].name in str(failure)
+    assert "return code 1" in str(failure)
+    if incomplete:
+        assert "timed out" in str(failure)
+        assert "process observation incomplete" in str(failure)
+        assert "stdout did not reach EOF (ABORTED)" in str(failure)
+        assert "stderr did not reach EOF (ABORTED)" in str(failure)
 
 
 def test_diagnostic_rendering_failure_cannot_suppress_confirmation():

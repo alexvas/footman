@@ -89,6 +89,13 @@ With Footman running on the host, run `pi mcp list` in the guest. Check that
 If discovery fails, check the configured port, the foreground service's stderr,
 and the existing trusted route. Discovery does not authorize dispatch.
 
+If a Docker reconciliation listing fails, the service warning identifies the
+query filter and reports what was observed. When available, it includes an
+escaped excerpt of the first 1024 stderr bytes, not the complete helper output.
+The excerpt is not redacted and may contain sensitive information. Restrict
+access to service stderr and limit its retention; the excerpt is not sent to
+MCP clients.
+
 Pi's optional `timeout` is in seconds per request. Progress notifications reset
 that timer. Choose a timeout for the expected work and gaps between progress
 notifications; increasing it does not fix an unreachable listener.

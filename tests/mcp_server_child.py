@@ -537,12 +537,12 @@ def install_test_faults():
         remaining = ContainerExecution._remaining
         fired = False
 
-        def expire(self):
+        def expire(self, operation_name):
             nonlocal fired
             if not fired:
                 fired = True
                 self._deadline = time.monotonic() - 1
-            return remaining(self)
+            return remaining(self, operation_name)
 
         ContainerExecution._remaining = expire
     elif mode in {"created-before-replace", "created-after-replace"}:

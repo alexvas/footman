@@ -2,6 +2,7 @@
 
 import base64
 import json
+import signal
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -13,6 +14,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from footman.identity import RequestIdentity, ResourceOwner
+from footman.process import StreamOutcome
 from tests import mcp_contract_support as service
 from tests import mcp_docker_child as docker
 from tests import mcp_provenance as provenance
@@ -422,7 +424,7 @@ def test_live_ownership_publication_failure(mode, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "fault", ["rm-failed", "rm-removed", "thread-start", "query-launch"]
+    "fault", ["rm-failed", "rm-removed", "rm-timeout", "thread-start", "query-launch"]
 )
 def test_restart_rechecks_exact_container_after_failed_orphan_recovery(tmp_path, fault):
     removed_despite_failure = fault == "rm-removed"
@@ -433,7 +435,10 @@ def test_restart_rechecks_exact_container_after_failed_orphan_recovery(tmp_path,
         world,
         store=store,
         failure="remove",
-        status=19 if fault.startswith("rm-") else 0,
+        status=19 if fault in {"rm-failed", "rm-removed"} else 0,
+        release_gates={"remove": str(tmp_path / "never-release")}
+        if fault == "rm-timeout"
+        else None,
     )
     setup = json.loads(world["env"]["FOOTMAN_MCP_STUB"])
     world["env"]["FOOTMAN_MCP_STUB"] = json.dumps(
@@ -495,7 +500,6 @@ def test_restart_rechecks_exact_container_after_failed_orphan_recovery(tmp_path,
             )
             assert first_operations == ["discover"]
         else:
-            assert b"returned nonzero status" in transport.stderr_tail
             assert first_operations[-2:] == ["remove", "confirm"]
             assert f"id={identity}" in observed_first_pass[-1]["argv"]
         observed = service.records(journal)
@@ -504,7 +508,7 @@ def test_restart_rechecks_exact_container_after_failed_orphan_recovery(tmp_path,
         evidence.mkdir()
         env = dict(world["env"])
         setup = json.loads(env["FOOTMAN_MCP_STUB"])
-        env["FOOTMAN_MCP_STUB"] = json.dumps(setup | {"status": 0})
+        env["FOOTMAN_MCP_STUB"] = json.dumps(setup | {"status": 0, "release_gates": {}})
         env.pop(thread_fault, None)
         env.pop(query_fault, None)
         async with service.client(world | {"env": env, "tmp": evidence}):
@@ -527,9 +531,92 @@ def test_restart_rechecks_exact_container_after_failed_orphan_recovery(tmp_path,
             assert (
                 f"label={docker.OWNER_LABEL}={old_owner.encode()}" in second[-3]["argv"]
             )
+        if fault.startswith("rm-"):
+            expected_status = -signal.SIGTERM if fault == "rm-timeout" else 19
+            diagnostic = f"rm failed: return code {expected_status}".encode()
+            (warning,) = [
+                line
+                for line in transport.stderr_tail.splitlines()
+                if b"WARNING:" in line and diagnostic in line
+            ]
+            if fault == "rm-timeout":
+                assert b"timed out" in warning
+                assert b"did not reach EOF (ABORTED)" in warning
 
     anyio.run(scenario)
     assert old_report.read_text() == "historical result\n"
+
+
+@pytest.mark.parametrize(
+    ("status", "listing", "detail"),
+    [
+        pytest.param(23, None, b"return code 23", id="nonzero"),
+        pytest.param(0, "f" * 64 + "\n", b"identity mismatch", id="different-id"),
+        pytest.param(0, "", b"one full container ID", id="empty"),
+        pytest.param(
+            0, "not-a-container-id\n", b"one full container ID", id="malformed"
+        ),
+        pytest.param(
+            0,
+            "f" * 64 + "\n" + "e" * 64 + "\n",
+            b"one full container ID",
+            id="multiple-ids",
+        ),
+    ],
+)
+def test_retained_ownership_verification_failure_distinguishes_status_and_identity(
+    tmp_path, status, listing, detail
+):
+    world = service.world(ROOT, tmp_path)
+    store = tmp_path / "docker-store"
+    store.mkdir()
+    journal = service.install_docker(
+        world, store=store, failure="verify-ownership", status=status
+    )
+    if listing is not None:
+        setup = json.loads(world["env"]["FOOTMAN_MCP_STUB"])
+        world["env"]["FOOTMAN_MCP_STUB"] = json.dumps(
+            setup | {"verify_stdout": listing}
+        )
+
+    async def scenario():
+        async with service.client(world) as (session, _):
+            response = await session.call_tool("run_privileged_command", {})
+        result = response.structuredContent
+        assert result["outcome"] == "dispatch_failed"
+        report = Path(result["resultPath"])
+        manifest = provenance.load(report)
+        assert manifest["container_id"] is None
+        assert Path(manifest["snapshot"]["path"]).is_dir()
+        owner_record = provenance.load(report.with_name("snapshot-owner.json"))
+        assert owner_record["container"] == {"state": "creation_pending", "id": None}
+        operations = [entry["operation"] for entry in service.records(journal)]
+        assert operations[: operations.index("launch")] == ["discover", "discover"]
+        assert operations[operations.index("launch") :] == [
+            "launch",
+            "verify-ownership",
+        ]
+        (stored,) = store.glob("*.json")
+        assert stored.stem not in (listing or "").splitlines()
+        assert provenance.load(stored)["owner"] == owner_record["owner"]
+        (op,) = [
+            op
+            for op in manifest["infrastructure_operations"]
+            if op["name"] == "verify-ownership"
+        ]
+        assert op["return_code"] == status
+        assert op["stdout"]["completeness"] == StreamOutcome.EOF.value
+        assert base64.b64decode(op["stdout"]["excerpt_base64"]) == (
+            (listing or "").encode()
+        )
+        assert op["failure"] is not None
+        message = base64.b64decode(op["failure"]["message_base64"])
+        assert b"verify-ownership" in message
+        assert detail in message
+        assert b"startup" not in message
+        assert manifest["startup"]["failure"] is None
+
+    anyio.run(scenario)
 
 
 @asynccontextmanager

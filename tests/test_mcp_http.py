@@ -477,6 +477,72 @@ def test_direct_http_discovery_does_not_authorize_verified_evidence(tmp_path):
     assert not evidence.exists()
 
 
+@pytest.mark.parametrize("docker_available", [True, False])
+def test_startup_discovers_tool_after_docker_query_failure(tmp_path, docker_available):
+    argv = _argv(tmp_path, port=transport.loopback_port())
+    port = service.configured_port(Path(argv[-1]))
+    docker = tmp_path / "docker"
+    if docker_available:
+        docker.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$@\" >> docker.argv\n"
+            "printf 'startup query diagnostic\\nnext line\\n' >&2\n"
+            "exit 29\n"
+        )
+        docker.chmod(0o700)
+    env = service.clean_environment()
+    env["PATH"] = str(tmp_path)
+    observed = transport.TransportObservation()
+
+    async def discover():
+        async with transport.http_transport(
+            _identity_cli(argv),
+            port=port,
+            cwd=tmp_path,
+            env=env,
+            timeout_seconds=35,
+            grace_seconds=transport.HTTP_STOP_GRACE_SECONDS,
+            stop_policy=transport.HTTP_STOP_POLICY,
+            observation=observed,
+        ) as streams:
+            async with ClientSession(*streams) as session:
+                await session.initialize()
+                assert [tool.name for tool in (await session.list_tools()).tools] == [
+                    "run_privileged_command"
+                ]
+        with anyio.fail_after(2):
+            with pytest.raises(OSError):
+                async with await anyio.connect_tcp("127.0.0.1", port):
+                    pytest.fail("listener still accepts connections after shutdown")
+
+    anyio.run(discover)
+    assert b"Application shutdown complete." in observed.stderr_tail
+    expected_filter = "label=io.footman.resource-owner"
+    if docker_available:
+        assert (tmp_path / "docker.argv").read_text().splitlines() == [
+            "container",
+            "ls",
+            "--all",
+            "--no-trunc",
+            "--format",
+            "{{.ID}}",
+            "--filter",
+            expected_filter,
+        ]
+    (warning,) = (
+        line
+        for line in observed.stderr_tail.splitlines()
+        if b"reconciliation failed:" in line
+    )
+    if docker_available:
+        assert b"exit status 29" in warning
+        assert b"startup query diagnostic\\nnext line" in warning
+    else:
+        assert b"No such file or directory" in warning and b"docker" in warning
+        assert b"exit status" not in warning and b"stderr" not in warning
+    assert expected_filter.encode() in warning
+
+
 def test_startup_serves_http_without_using_stdin_for_protocol_or_lifetime(tmp_path):
     port = transport.loopback_port()
 

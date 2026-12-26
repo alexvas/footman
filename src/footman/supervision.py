@@ -110,7 +110,9 @@ class ContainerCleanup:
         with self._lock:
             remaining = self._deadline - time.monotonic()
         if remaining <= 0:
-            raise ContainerError("container cleanup allowance exhausted")
+            raise ContainerError(
+                f"{operation.name}: container cleanup allowance exhausted"
+            )
         # Helper execution AND default-policy local cleanup fit this remainder.
         # Preserve a positive share for the second helper, without fresh grace.
         allocation = remaining / 2 if operation is self.operations[0] else remaining
@@ -133,15 +135,33 @@ class ContainerCleanup:
             except BaseException as error:  # noqa: BLE001 - reconcile helper lifecycle before delivering failure
                 boundary_error = error
             result = operation.result
-            if result is not None:
+            reasons: list[str] = []
+            if result is None:
+                reasons.append("no process result")
+            else:
                 operation.collector.finish(result)
+                if result.timed_out:
+                    reasons.append("timed out")
+                if not result.lifecycle.complete:
+                    reasons.append("process observation incomplete")
+                for stream, summary in operation.collector.summaries.items():
+                    if summary.outcome is not StreamOutcome.EOF:
+                        state = (
+                            summary.outcome.name if summary.outcome else "unobserved"
+                        )
+                        reasons.append(
+                            f"{stream.name.lower()} did not reach EOF ({state})"
+                        )
+            detail = "; ".join(reasons)
             primary: BaseException | None = operation.collector.failure
             if (
                 primary is None
                 and result is not None
                 and result.returncode not in (None, 0)
             ):
-                primary = ContainerError(operation.name + " returned nonzero status")
+                message = f"{operation.name} failed: return code {result.returncode}"
+                primary = ContainerError(f"{message}; {detail}" if detail else message)
+                detail = ""  # Already reported in the primary status error.
             if primary is not None:
                 self._record(primary)
             failures = CleanupFailures(primary)
@@ -165,26 +185,20 @@ class ContainerCleanup:
                     raise boundary_error
 
                 failures.run(boundary, ordinary=(OSError, ContainerError))
-            if (
-                result is None
-                or result.timed_out
-                or not result.lifecycle.complete
-                or any(
-                    s.outcome is not StreamOutcome.EOF
-                    for s in operation.collector.summaries.values()
-                )
-            ):
+            if detail:
 
                 def incomplete() -> None:
-                    raise ContainerError("cleanup helper observation incomplete")
+                    raise ContainerError(
+                        f"{operation.name} observation incomplete: {detail}"
+                    )
 
                 failures.run(incomplete, ordinary=(ContainerError,))
             selected = failures.complete() or primary
             if selected is not None:
                 raise selected
-            if result is None or result.returncode != 0:
+            if result is None or result.returncode is None:
                 raise ContainerError(
-                    operation.name + " returned nonzero/unknown status"
+                    f"{operation.name} failed: return code unavailable"
                 )
         finally:
             operation.ended_at = _timestamp()

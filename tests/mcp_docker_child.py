@@ -118,6 +118,10 @@ def main():
             if status == 0
             else b""
         )
+        if operation == "verify-ownership" and status == 0:
+            override = value.get("verify_stdout")
+            if override is not None:
+                data = override.encode()
     elif operation == "confirm" and "remove" in value.get("release_gates", {}):
         # The simulated container still exists if rm was killed before its
         # gate opened. A release request alone does not remove the container.

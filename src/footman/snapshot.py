@@ -234,8 +234,11 @@ class SnapshotReservation:
             if result is not None:
                 raise result
 
-    def _incomplete(self) -> None:
-        error = SnapshotError("Git helper cleanup remains incomplete")
+    def _incomplete(self, operation: str = "helper", observations: str = "") -> None:
+        message = f"Git {operation} cleanup remains incomplete"
+        if observations:
+            message += f"; {observations}"
+        error = SnapshotError(message)
         error.cleanup = self
         raise error
 
@@ -244,10 +247,11 @@ class SnapshotReservation:
         """Retained owners for bounded cleanup observations; never recapture."""
         return tuple(self._processes)
 
-    def _remaining(self) -> float:
+    def _remaining(self, operation: str | None = None) -> float:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
-            raise SnapshotError("snapshot deadline expired")
+            prefix = f"Git {operation}: " if operation is not None else ""
+            raise SnapshotError(f"{prefix}snapshot deadline expired")
         return remaining
 
     @staticmethod
@@ -315,6 +319,7 @@ class SnapshotReservation:
                     "--get-all",
                     "safe.directory",
                 ],
+                operation="config",
                 cwd=self.path,
                 environment=environment,
             )
@@ -366,16 +371,23 @@ class SnapshotReservation:
             *args,
         ]
         status, output = self._run_git(
-            argv, cwd=self._repository, environment=environment, sink=sink, limit=limit
+            argv,
+            operation=args[0],
+            cwd=self._repository,
+            environment=environment,
+            sink=sink,
+            limit=limit,
         )
         if status != 0 and not allow_failure:
-            raise SnapshotError("Git operation failed: " + args[0])
+            status_text = str(status) if status is not None else "unavailable"
+            raise SnapshotError(f"Git {args[0]} failed: return code {status_text}")
         return status, output
 
     def _run_git(
         self,
         argv: list[str],
         *,
+        operation: str,
         cwd: Path,
         environment: dict[str, str],
         sink: Callable[[bytes], None] | None = None,
@@ -392,7 +404,9 @@ class SnapshotReservation:
                 if sink is not None:
                     sink(data)
                 elif len(output) + len(data) > limit:
-                    raise _GitOutputLimit("Git metadata exceeds supported bounded size")
+                    raise _GitOutputLimit(
+                        f"Git {operation}: metadata exceeds supported bounded size"
+                    )
                 else:
                     output.extend(data)
             except Exception as error:  # noqa: BLE001 - preserve sink or parser failure while draining the child
@@ -402,7 +416,7 @@ class SnapshotReservation:
 
         with OwnedProcess.launch(
             argv,
-            deadline_seconds=self._remaining(),
+            deadline_seconds=self._remaining(operation),
             grace_seconds=self._grace,
             capture_limit=0,
             popen_kwargs={"cwd": cwd, "env": environment},
@@ -423,17 +437,24 @@ class SnapshotReservation:
                 propagate,
                 ordinary=(Exception,) if info.kind is FailureKind.ORDINARY else (),
             )
+        reasons = ["timed out"] if result.timed_out else []
+        for stream, outcome in result.stream_outcomes:
+            if outcome is not StreamOutcome.EOF:
+                reasons.append(
+                    f"{stream.name.lower()} did not reach EOF ({outcome.name})"
+                )
+        detail = "; ".join(reasons)
         if not result.lifecycle.complete:
-            failures.run(self._incomplete, ordinary=(SnapshotError,))
+            failures.run(
+                lambda: self._incomplete(operation, detail), ordinary=(SnapshotError,)
+            )
         selected = failures.complete()
         if selected is not None:
             raise selected
         if failure is not None and not overflow:
             raise failure
-        if result.timed_out or any(
-            outcome is not StreamOutcome.EOF for _, outcome in result.stream_outcomes
-        ):
-            raise SnapshotError("Git operation timed out or stream was incomplete")
+        if detail:
+            raise SnapshotError(f"Git {operation} failed: {detail}")
         if failure is not None:
             raise failure
         return result.returncode, bytes(output)

@@ -25,6 +25,7 @@ from footman.filesystem.operations import PosixDescriptorOps
 from footman.identity import HostIdentity, ResourceOwner
 from footman.process import (
     FailureKind,
+    FailurePhase,
     OwnedProcess,
     ProcessStream,
     StopContext,
@@ -139,6 +140,9 @@ class _QueryResources:
         )
 
 
+_QUERY_STDERR_LIMIT = 1024
+
+
 class _IDRows:
     """Collect complete Docker ID rows, independently of diagnostic excerpts."""
 
@@ -148,6 +152,20 @@ class _IDRows:
         self.tail = b""
         self.outcome: StreamOutcome | None = None
         self.failure: Exception | None = None
+        self.stderr_prefix = bytearray()
+        self.stderr_outcome: StreamOutcome | None = None
+
+    def stderr_detail(self) -> str:
+        # Stderr observations qualify a rejection; they do not decide whether
+        # the stdout listing proves presence or absence.
+        detail = ""
+        outcome = self.stderr_outcome
+        if outcome is StreamOutcome.READ_FAILED or outcome is StreamOutcome.ABORTED:
+            detail = f"; stderr did not reach EOF ({outcome.name})"
+        if self.stderr_prefix:
+            excerpt = ascii(self.stderr_prefix.decode(errors="replace"))
+            detail += f"; stderr excerpt (first {_QUERY_STDERR_LIMIT} bytes at most): {excerpt}"
+        return detail
 
     def _row(self, raw: bytes) -> None:
         _remaining(self.deadline)
@@ -159,6 +177,10 @@ class _IDRows:
         self.ids.add(row)
 
     def chunk(self, stream: ProcessStream, data: bytes) -> None:
+        if stream is ProcessStream.STDERR:
+            available = _QUERY_STDERR_LIMIT - len(self.stderr_prefix)
+            self.stderr_prefix.extend(data[:available])
+            return
         if stream is not ProcessStream.STDOUT or self.failure is not None:
             return
         try:
@@ -171,7 +193,9 @@ class _IDRows:
             self.failure = error
 
     def end(self, stream: ProcessStream, outcome: StreamOutcome) -> None:
-        if stream is ProcessStream.STDOUT:
+        if stream is ProcessStream.STDERR:
+            self.stderr_outcome = outcome
+        elif stream is ProcessStream.STDOUT:
             self.outcome = outcome
             if outcome is StreamOutcome.EOF and self.tail and self.failure is None:
                 try:
@@ -214,6 +238,7 @@ class Reconciler:
         remaining = _remaining(deadline)
         grace = remaining / 4
         collector = _IDRows(deadline)
+        query = f"Docker reconciliation query {argv[-1]}"
         try:
             with ExitStack() as stack:
                 try:
@@ -225,9 +250,9 @@ class Reconciler:
                             capture_limit=0,
                         )
                     )
-                except RuntimeError as error:
+                except (OSError, RuntimeError) as error:
                     raise ContainerError(
-                        f"could not launch Docker reconciliation query: {error}"
+                        f"could not launch {query}: {error}"
                     ) from error
                 self._queries[key] = owner
                 result = owner.stream(collector.chunk, on_stream_end=collector.end)
@@ -241,21 +266,55 @@ class Reconciler:
             if failure.kind is FailureKind.INTERRUPTION:
                 raise failure.error
         if failures:
+            primary = failures[0]
+            if (
+                primary.phase is FailurePhase.SETUP
+                and primary.stream is None
+                and result.returncode is None
+                and not result.timed_out
+                and collector.outcome is None
+            ):
+                error = primary.error
+                raise ContainerError(f"could not launch {query}: {error}") from error
+        reasons: list[str] = []
+        if result.timed_out:
+            reasons.append("timed out")
+        if result.returncode is None:
+            reasons.append("exit status unavailable")
+        elif result.returncode < 0:
+            reasons.append(f"terminated by signal {-result.returncode}")
+        elif result.returncode != 0:
+            reasons.append(f"exit status {result.returncode}")
+        if not result.lifecycle.complete:
+            reasons.append("process observation incomplete")
+        if not cleanup.complete:
+            reasons.append("local process cleanup incomplete")
+        if collector.outcome is not StreamOutcome.EOF:
+            outcome = collector.outcome.name if collector.outcome else "unobserved"
+            reasons.append(f"stdout did not reach EOF ({outcome})")
+        if failures:
             error = failures[0].error
+            detail = "; ".join([str(error), *reasons])
             raise ContainerError(
-                f"Docker reconciliation query failed: {error}"
+                f"{query} failed: {detail}{collector.stderr_detail()}"
             ) from error
-        _remaining(deadline)
-        if (
-            result.returncode != 0
-            or result.timed_out
-            or not result.lifecycle.complete
-            or not cleanup.complete
-            or collector.outcome is not StreamOutcome.EOF
-        ):
-            raise ContainerError("Docker reconciliation query failed or was incomplete")
-        if collector.failure is not None:
-            raise collector.failure
+        if reasons:
+            detail = "; ".join(reasons)
+            raise ContainerError(f"{query} failed: {detail}{collector.stderr_detail()}")
+        failure = collector.failure
+        if not isinstance(failure, TimeoutError):
+            try:
+                _remaining(deadline)
+            except TimeoutError as expired:
+                failure = expired
+        if isinstance(failure, TimeoutError):
+            raise TimeoutError(
+                f"{query} failed: {failure}{collector.stderr_detail()}"
+            ) from failure
+        if failure is not None:
+            raise ContainerError(
+                f"{query} rejected output: {failure}{collector.stderr_detail()}"
+            ) from failure
         return collector.ids
 
     def _listed(

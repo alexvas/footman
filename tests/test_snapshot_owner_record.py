@@ -310,7 +310,12 @@ def test_unsettled_label_query_blocks_snapshot_until_fresh_absence(
                 chunk(ProcessStream.STDOUT, identity[:13].encode())
                 chunk(ProcessStream.STDOUT, (identity[13:] + "\n").encode())
             on_stream_end(ProcessStream.STDOUT, StreamOutcome.EOF)
-            return SimpleNamespace(returncode=0, timed_out=False, lifecycle=status)
+            return SimpleNamespace(
+                returncode=None if term == exact_label else 0,
+                timed_out=False,
+                lifecycle=status,
+                stderr=b"",
+            )
 
         yield SimpleNamespace(cleanup_status=status, stream=stream)
 
@@ -328,6 +333,10 @@ def test_unsettled_label_query_blocks_snapshot_until_fresh_absence(
     reconciler = Reconciler(config, host)
     reconciler.run()
     assert requests == [discovery, exact_id, exact_label]
+    assert exact_label in caplog.text
+    assert "exit status unavailable" in caplog.text
+    assert "process observation incomplete" in caplog.text
+    assert "local process cleanup incomplete" in caplog.text
     assert snapshot.path.is_dir()
     assert path.read_bytes() == original
 
@@ -379,13 +388,16 @@ def test_settled_query_pipe_failure_requires_fresh_absence(
     requests = []
     fail = True
     success = LifecycleResult(True)
+    read_failed = failure_source == "stream-result"
+    stderr_outcome = StreamOutcome.READ_FAILED if read_failed else StreamOutcome.ABORTED
     pipe_failure = LifecycleResult(
         True,
         (
             FailureInfo(
                 OSError("injected query pipe failure"),
                 FailureKind.ORDINARY,
-                FailurePhase.RELEASE,
+                FailurePhase.READ if read_failed else FailurePhase.RELEASE,
+                ProcessStream.STDERR if read_failed else None,
             ),
         ),
     )
@@ -396,7 +408,12 @@ def test_settled_query_pipe_failure_requires_fresh_absence(
         requests.append(term)
         inject = fail and term == exact_id
 
-        def stream(_chunk, *, on_stream_end):
+        def stream(chunk, *, on_stream_end):
+            if inject:
+                chunk(ProcessStream.STDERR, b"pipe diagnostic\n\x1b[0m")
+            on_stream_end(
+                ProcessStream.STDERR, stderr_outcome if inject else StreamOutcome.EOF
+            )
             on_stream_end(ProcessStream.STDOUT, StreamOutcome.EOF)
             return SimpleNamespace(
                 returncode=0,
@@ -427,9 +444,8 @@ def test_settled_query_pipe_failure_requires_fresh_absence(
     reconciler = Reconciler(config, host)
     reconciler.run()
     assert requests == [discovery, exact_id]
-    assert (
-        "Docker reconciliation query failed: injected query pipe failure" in caplog.text
-    )
+    (warning,) = caplog.records
+    assert "injected query pipe failure" in warning.getMessage()
     assert snapshot.path.is_dir()
     assert path.read_bytes() == original
 
@@ -438,6 +454,103 @@ def test_settled_query_pipe_failure_requires_fresh_absence(
     assert requests == [discovery, exact_id, discovery, exact_id]
     assert not snapshot.path.exists()
     assert not path.exists()
+
+    import time
+
+    from footman.container import ContainerError
+
+    fail = True
+    with pytest.raises(ContainerError) as caught:
+        reconciler._listed(exact_id, time.monotonic() + 1)
+    assert caught.value.__cause__ is pipe_failure.failures[0].error
+    message = warning.getMessage()
+    assert "\n" not in message
+    assert [
+        part for part in (exact_id, "pipe diagnostic\\n\\x1b[0m") if part not in message
+    ] == []
+    assert f"stderr did not reach EOF ({stderr_outcome.name})" in message
+
+
+@pytest.mark.parametrize("cutoff", ["parse-row", "parse-tail", "after-collection"])
+def test_listing_deadline_preserves_context_and_requires_fresh_absence(
+    config, monkeypatch, caplog, cutoff
+):
+    import uuid
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from footman import reconciliation
+    from footman import snapshot as snapshots
+    from footman.configuration import RESOURCE_OWNER_LABEL
+    from footman.process import LifecycleResult, ProcessStream, StreamOutcome
+
+    host = HostIdentity(uuid.UUID(int=1), uuid.UUID(int=2), os.getpid())
+    orphan = HostIdentity(host.installation, uuid.UUID(int=3), host.pid).owner()
+    identity = "a" * 64
+    discovery = f"label={RESOURCE_OWNER_LABEL}"
+    exact_id = f"id={identity}"
+    now = 100.0
+    expire = True
+    requests = []
+    complete = LifecycleResult(True)
+
+    @contextmanager
+    def launch(argv, **_kwargs):
+        nonlocal now
+        term = argv[-1]
+        requests.append(term)
+        expire_here = expire and term == exact_id
+
+        def stream(chunk, *, on_stream_end):
+            nonlocal now
+            if expire_here:
+                chunk(ProcessStream.STDERR, b"listing detail\n\x1b[0m")
+                if cutoff == "parse-row":
+                    now = 106.0
+                    chunk(ProcessStream.STDOUT, (identity + "\n").encode())
+                elif cutoff == "parse-tail":
+                    chunk(ProcessStream.STDOUT, identity.encode())
+                    now = 106.0
+            on_stream_end(ProcessStream.STDOUT, StreamOutcome.EOF)
+            on_stream_end(ProcessStream.STDERR, StreamOutcome.EOF)
+            return SimpleNamespace(returncode=0, timed_out=False, lifecycle=complete)
+
+        yield SimpleNamespace(cleanup_status=complete, stream=stream)
+        if expire_here and cutoff == "after-collection":
+            now = 106.0
+
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(reconciliation, "time", clock)
+    monkeypatch.setattr(snapshots, "time", clock)
+    monkeypatch.setattr(reconciliation, "OwnedProcess", SimpleNamespace(launch=launch))
+    with (
+        reserve_request(config, {"phase": "ownership"}) as output,
+        reserve_snapshot(config.snapshot_directory, output.identity.run_id) as snapshot,
+    ):
+        record = SnapshotOwnerRecord(output, snapshot, orphan.encode())
+        record.pending()
+        record.created(identity)
+        path = output.directory / "snapshot-owner.json"
+        original = path.read_bytes()
+
+    reconciler = Reconciler(config, host)
+    reconciler.run()
+    assert requests == [discovery, exact_id]
+    assert snapshot.path.is_dir()
+    assert path.read_bytes() == original
+    (warning,) = [
+        r.getMessage() for r in caplog.records if "retained resources" in r.getMessage()
+    ]
+    assert "reconciliation allowance exhausted" in warning
+
+    expire = False
+    reconciler.run()
+    assert requests == [discovery, exact_id, discovery, exact_id]
+    assert not snapshot.path.exists()
+    assert not path.exists()
+    assert exact_id in warning
+    assert "listing detail\\n\\x1b[0m" in warning
+    assert "\n" not in warning
 
 
 @pytest.mark.parametrize("boundary", ["directory-call", "traversal-mutex"])
@@ -665,6 +778,7 @@ def test_reconciliation_propagates_cleanup_thread_start_failure(
     [
         RuntimeError("can't start new thread"),
         RuntimeError("cleanup continuation did not become ready"),
+        OSError("injected missing Docker executable"),
         KeyboardInterrupt(),
     ],
 )
@@ -689,14 +803,133 @@ def test_reconciliation_query_launch_preserves_cause(config, monkeypatch, error)
     reconciler = Reconciler(
         config, HostIdentity(uuid.UUID(int=1), uuid.UUID(int=2), 123)
     )
-    expected = ContainerError if isinstance(error, RuntimeError) else KeyboardInterrupt
+    from footman.configuration import RESOURCE_OWNER_LABEL
+
+    filter_value = f"label={RESOURCE_OWNER_LABEL}"
+    expected = (
+        KeyboardInterrupt if isinstance(error, KeyboardInterrupt) else ContainerError
+    )
     with pytest.raises(expected) as caught:
-        reconciler._query(("docker", "container", "ls"), time.monotonic() + 1, None)
-    if isinstance(error, RuntimeError):
-        assert caught.value.__cause__ is error
-    else:
-        assert caught.value is error
+        reconciler._listed(filter_value, time.monotonic() + 1)
     assert not reconciler._queries
+    if isinstance(error, KeyboardInterrupt):
+        assert caught.value is error
+    else:
+        assert caught.value.__cause__ is error
+        assert str(error) in str(caught.value)
+        assert filter_value in str(caught.value)
+        assert "exit status" not in str(caught.value)
+        assert "stderr" not in str(caught.value)
+
+
+def test_reconciliation_logs_docker_exit_status_and_bounded_stderr(
+    config, monkeypatch, tmp_path, caplog
+):
+    import uuid
+
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        "printf 'permission denied\\nsecond line\\n' >&2\n"
+        "printf '%02048d\\n' 0 >&2\n"
+        "printf 'excluded trailing marker\\n' >&2\n"
+        "exit 42\n"
+    )
+    docker.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    reconciler = Reconciler(
+        config, HostIdentity(uuid.UUID(int=1), uuid.UUID(int=2), 123)
+    )
+    reconciler.run()
+    (record,) = caplog.records
+    message = record.getMessage()
+    assert "label=io.footman.resource-owner" in message
+    assert "exit status 42" in message
+    assert "\n" not in message
+    assert "0" * 1024 not in message
+    assert not reconciler._queries
+    assert "permission denied\\nsecond line" in message
+    assert "excluded trailing marker" not in message
+    assert "stderr did not reach EOF" not in message
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [("exec /bin/sleep 20", "timed out"), ("kill -TERM $$", "terminated by signal 15")],
+)
+def test_reconciliation_distinguishes_timeout_from_signal(
+    config, monkeypatch, tmp_path, caplog, command, reason
+):
+    import uuid
+
+    docker = tmp_path / "docker"
+    docker.write_text(f"#!/bin/sh\n{command}\n")
+    docker.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    reconciler = Reconciler(
+        config, HostIdentity(uuid.UUID(int=1), uuid.UUID(int=2), 123)
+    )
+    reconciler.run()
+    (warning,) = caplog.records
+    assert "label=io.footman.resource-owner" in warning.getMessage()
+    assert reason in warning.getMessage()
+    assert ("timed out" in warning.getMessage()) == (reason == "timed out")
+    assert not reconciler._queries
+
+
+def test_malformed_docker_listing_retains_saved_owner(
+    config, monkeypatch, tmp_path, caplog
+):
+    import uuid
+
+    host = HostIdentity(uuid.UUID(int=1), uuid.UUID(int=2), os.getpid())
+    orphan = HostIdentity(host.installation, uuid.UUID(int=3), host.pid).owner()
+    identity = "a" * 64
+    exact_filter = f"id={identity}"
+    journal = tmp_path / "queries"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{journal}"\n'
+        'case "$8" in\n'
+        "  label=io.footman.resource-owner) exit 0 ;;\n"
+        f"  {exact_filter})\n"
+        "    printf 'malformed-id\\n'\n"
+        "    printf 'malformed listing detail\\n\\033[0m' >&2\n"
+        "    printf '%02048d' 0 >&2\n"
+        "    printf 'excluded trailing marker\\n' >&2\n"
+        "    exit 0 ;;\n"
+        "esac\nexit 97\n"
+    )
+    docker.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with (
+        reserve_request(config, {"phase": "ownership"}) as output,
+        reserve_snapshot(config.snapshot_directory, output.identity.run_id) as snapshot,
+    ):
+        record = SnapshotOwnerRecord(output, snapshot, orphan.encode())
+        record.pending()
+        record.created(identity)
+        path = output.directory / "snapshot-owner.json"
+        original = path.read_bytes()
+
+    Reconciler(config, host).run()
+    prefix = "container ls --all --no-trunc --format {{.ID}} --filter "
+    assert journal.read_text().splitlines() == [
+        prefix + "label=io.footman.resource-owner",
+        prefix + exact_filter,
+    ]
+    assert snapshot.path.is_dir() and path.read_bytes() == original
+    (warning,) = caplog.records
+    message = warning.getMessage()
+    assert "invalid or ambiguous Docker reconciliation query output" in message
+    assert "excluded trailing marker" not in message
+    assert "\n" not in message
+    assert [
+        part
+        for part in (exact_filter, "malformed listing detail\\n\\x1b[0m")
+        if part not in message
+    ] == []
 
 
 def test_reopen_only_removes_verified_binding(tmp_path):

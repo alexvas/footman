@@ -3,6 +3,7 @@
 import importlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import sys
@@ -1026,6 +1027,62 @@ def test_managed_git_launch_failure_is_not_empty_success(
         snapshot.processes[0].capture()
 
 
+@pytest.mark.parametrize("fault", ["nonzero", "timeout", "overflow"])
+def test_private_write_tree_reports_helper_failure(
+    repository, storage, monkeypatch, tmp_path, fault
+):
+    module = api()
+    expected_tree = repository.git("write-tree").stdout.strip().decode()
+    before = repository.identity()
+    real_git = shutil.which("git")
+    assert real_git is not None
+    tools = tmp_path / "git-tools"
+    tools.mkdir()
+    journal = tmp_path / "git-journal"
+    git = tools / "git"
+    git.write_text(
+        "#!/bin/sh\n"
+        "for last do :; done\n"
+        'case "$last:${GIT_INDEX_FILE-}" in\n'
+        "  write-tree:*/.footman-index)\n"
+        '    if [ -n "${FOOTMAN_TEST_WRITE_TREE_FAULT-}" ]; then\n'
+        f'      printf "%s\\n" "$last" "$GIT_INDEX_FILE" > {shlex.quote(str(journal))}\n'
+        '      case "$FOOTMAN_TEST_WRITE_TREE_FAULT" in\n'
+        "        nonzero) exit 47 ;;\n"
+        "        timeout) exec /bin/sleep 24 ;;\n"
+        "        overflow) printf '%065537d' 0; exit $? ;;\n"
+        "      esac\n"
+        "    fi ;;\n"
+        "esac\n"
+        f'exec {shlex.quote(real_git)} "$@"\n'
+    )
+    git.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tools), prepend=os.pathsep)
+    monkeypatch.delenv("FOOTMAN_TEST_WRITE_TREE_FAULT", raising=False)
+    with reserve(storage, RUN_ID[:-1] + "1") as healthy:
+        assert healthy.capture(repository.path).tree_id == expected_tree
+    assert not journal.exists()
+
+    monkeypatch.setenv("FOOTMAN_TEST_WRITE_TREE_FAULT", fault)
+    with module.reserve_snapshot(storage, RUN_ID, timeout_seconds=6) as snapshot:
+        with pytest.raises(module.SnapshotError) as caught:
+            snapshot.capture(repository.path)
+        assert snapshot._tree is None
+        assert all(owner.cleanup_status.complete for owner in snapshot.processes)
+    repository.assert_unchanged(before)
+    assert read_bytes(journal).decode().splitlines() == [
+        "write-tree",
+        str(snapshot.path / ".footman-index"),
+    ]
+    reason = {
+        "nonzero": "return code 47",
+        "timeout": "timed out",
+        "overflow": "metadata exceeds supported bounded size",
+    }[fault]
+    assert reason in str(caught.value)
+    assert "write-tree" in str(caught.value)
+
+
 @pytest.mark.parametrize(
     "outcome", ["read_failed", "aborted", "timeout", "incomplete", "close_failure"]
 )
@@ -1046,10 +1103,26 @@ def test_git_terminal_observations_prevent_success(
     module = api()
     snapshot = reserve(storage)
     original = module.OwnedProcess.stream
+    original_launch = module.OwnedProcess.launch
     failure = OSError("Git pipe release failed")
+    targets = []
+
+    def launch(argv, **kwargs):
+        owner = original_launch(argv, **kwargs)
+        if argv[-1] == "write-tree" and kwargs["popen_kwargs"]["env"].get(
+            "GIT_INDEX_FILE"
+        ) == str(snapshot.path / ".footman-index"):
+            targets.append(owner)
+        return owner
 
     def stream(owner, *args, **kwargs):
         result = original(owner, *args, **kwargs)
+        if not any(owner is target for target in targets):
+            return result
+        assert result.returncode == 0 and not result.timed_out
+        assert dict(result.stream_outcomes) == dict.fromkeys(
+            ProcessStream, StreamOutcome.EOF
+        )
         if outcome in ("read_failed", "aborted"):
             terminal = (
                 StreamOutcome.READ_FAILED
@@ -1082,14 +1155,29 @@ def test_git_terminal_observations_prevent_success(
             ),
         )
 
+    monkeypatch.setattr(module.OwnedProcess, "launch", launch)
     monkeypatch.setattr(module.OwnedProcess, "stream", stream)
     try:
         with pytest.raises((module.SnapshotError, OSError)) as caught:
             snapshot.capture(repository.path)
+        (target,) = targets
+        assert snapshot.processes[-1] is target
+        assert snapshot._tree is None
+        assert all(process.cleanup_status.complete for process in snapshot.processes)
         if outcome == "close_failure":
             assert caught.value is failure
-        assert snapshot.processes
-        assert all(process.cleanup_status.complete for process in snapshot.processes)
+        else:
+            if outcome == "incomplete":
+                assert caught.value.cleanup is snapshot
+                assert caught.value.cleanup.processes[-1] is target
+            reason = {
+                "read_failed": "stdout did not reach EOF (READ_FAILED)",
+                "aborted": "stdout did not reach EOF (ABORTED)",
+                "timeout": "timed out",
+                "incomplete": "cleanup remains incomplete",
+            }[outcome]
+            assert reason in str(caught.value)
+            assert "write-tree" in str(caught.value)
     finally:
         snapshot.close()
         snapshot.close()

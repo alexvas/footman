@@ -114,12 +114,14 @@ class _Record:
             else bytes(self.prefix)
         )
 
-    def container_id(self) -> str:
-        record = self.record()
+    def container_id(self, *, operation: str = "startup") -> str:
+        message = f"{operation} stdout must contain only one full container ID"
+        try:
+            record = self.record()
+        except ContainerError as error:
+            raise ContainerError(message) from error
         if self.size not in (64, 65) or _CONTAINER_ID.fullmatch(record) is None:
-            raise ContainerError(
-                "startup stdout must contain only one full container ID"
-            )
+            raise ContainerError(message)
         return record.decode("ascii")
 
 
@@ -220,11 +222,13 @@ class ContainerExecution:
     def cleanup_status(self) -> tuple[LifecycleResult, ...]:
         return tuple(owner.cleanup_status for owner in self.processes)
 
-    def _remaining(self) -> float:
+    def _remaining(self, operation_name: str) -> float:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
             self.deadline_expired = True
-            raise ContainerError("container execution deadline exhausted")
+            raise ContainerError(
+                f"{operation_name}: container execution deadline exhausted"
+            )
         return remaining
 
     def _run(
@@ -238,6 +242,7 @@ class ContainerExecution:
         on_stream_end: Callable[[ProcessStream, StreamOutcome], None] | None = None,
     ) -> ProcessResult:
         collector = operation.collector if operation else InfrastructureCollector()
+        operation_name = operation.name if operation is not None else "Docker helper"
         sink_failure: Exception | None = None
         if operation is not None:
             operation.argv = argv
@@ -272,7 +277,7 @@ class ContainerExecution:
                     sink_failure = error
 
         try:
-            remaining = self._remaining()
+            remaining = self._remaining(operation_name)
             if operation is not None:
                 operation.started_at = _timestamp()
             action = self.command_cleanup_action if configured_command else None
@@ -325,17 +330,23 @@ class ContainerExecution:
                     propagate,
                     ordinary=(Exception,) if info.kind is FailureKind.ORDINARY else (),
                 )
-            if (
-                not result.lifecycle.complete
-                or result.timed_out
-                or any(
-                    collector.summaries[s].outcome is not StreamOutcome.EOF
-                    for s in ProcessStream
-                )
-            ):
+            reasons: list[str] = []
+            if result.timed_out:
+                reasons.append("timed out")
+            if not result.lifecycle.complete:
+                reasons.append("process observation incomplete")
+            for stream in ProcessStream:
+                outcome = collector.summaries[stream].outcome
+                if outcome is not StreamOutcome.EOF:
+                    state = outcome.name if outcome else "unobserved"
+                    reasons.append(f"{stream.name.lower()} did not reach EOF ({state})")
+            if reasons:
+                detail = "; ".join(reasons)
 
                 def incomplete() -> None:
-                    raise ContainerError("local child or stream observation incomplete")
+                    raise ContainerError(
+                        f"{operation_name}: local child or stream observation incomplete: {detail}"
+                    )
 
                 failures.run(incomplete, ordinary=(ContainerError,))
             selected = failures.complete()
@@ -363,7 +374,9 @@ class ContainerExecution:
         )
         try:
             if result.returncode != 0:
-                raise ContainerError("container inspection failed")
+                raise ContainerError(
+                    f"container inspection failed: return code {result.returncode}"
+                )
             fields = parser.record().split(b"|", 2)
             if (
                 len(fields) < 2
@@ -418,9 +431,15 @@ class ContainerExecution:
                 operation=self.startup_operation,
                 on_stream_end=startup_end,
             )
-            if self.startup_result.returncode != 0:
-                raise ContainerError("container startup failed")
-            identity = parser.container_id()
+            try:
+                if self.startup_result.returncode != 0:
+                    raise ContainerError(
+                        f"container startup failed: return code {self.startup_result.returncode}"
+                    )
+                identity = parser.container_id()
+            except ContainerError as error:
+                self.startup_operation.failure = error
+                raise
             if owner is not None:
                 verification = InfrastructureOperation("verify-ownership")
                 self.infrastructure_operations.insert(0, verification)
@@ -428,16 +447,28 @@ class ContainerExecution:
                 result = self._run(
                     ownership_query_argv(owner), parser=proof, operation=verification
                 )
-                if (
-                    result.returncode != 0
-                    or verification.collector.summaries[ProcessStream.STDOUT].outcome
-                    is not StreamOutcome.EOF
-                    or proof.container_id() != identity
-                    or identity != identity.lower()
-                ):
-                    raise ContainerError(
-                        "Docker did not verify unique ownership of the full container ID"
-                    )
+                try:
+                    if result.returncode != 0:
+                        raise ContainerError(
+                            f"{verification.name} failed: return code {result.returncode}"
+                        )
+                    if (
+                        verification.collector.summaries[ProcessStream.STDOUT].outcome
+                        is not StreamOutcome.EOF
+                    ):
+                        raise ContainerError(
+                            f"{verification.name}: stdout did not reach EOF"
+                        )
+                    if (
+                        proof.container_id(operation=verification.name) != identity
+                        or identity != identity.lower()
+                    ):
+                        raise ContainerError(
+                            f"{verification.name}: identity mismatch; listing did not prove the exact full container ID"
+                        )
+                except ContainerError as error:
+                    verification.failure = error
+                    raise
                 self.container_id = identity
                 assert self.after_verification is not None
                 self.after_verification(identity)
@@ -482,7 +513,7 @@ class ContainerExecution:
                 result = self._run(argv, operation=op)
                 if result.returncode != 0:
                     error = ContainerError(
-                        op.name + " failed; configured command not started"
+                        f"{op.name} failed: return code {result.returncode}; configured command not started"
                     )
                     op.failure = error
                     op.diagnostics.append(str(error))

@@ -50,7 +50,10 @@ def test_git_cleanup_holds_admission_after_failure_publication(
     first = server.execute(application, {"phase": "owner"})
     first_path = Path(first["resultPath"])
     failure_report = first_path.read_bytes()
-    cleanup = json.loads(failure_report)["cleanup"]
+    manifest = json.loads(failure_report)
+    cleanup = manifest["cleanup"]
+    assert manifest["startup"]["state"] == "not_started"
+    assert manifest["startup"]["argv"] == []
     assert first["outcome"] == "dispatch_failed"
     assert cleanup["resources_complete"] is False
     assert cleanup["snapshot_deleted"] is False
@@ -470,7 +473,9 @@ def test_sink_interruption_retains_authority_and_finish_is_once_only(
         sink.finish()
 
 
-def prepared(config, tmp_path, *, status=0, output=None, fault=None):
+def prepared(
+    config, tmp_path, *, status=0, output=None, fault=None, helper_failure=None
+):
     from footman.output import reserve_request
 
     repository = GitFixture.create(tmp_path / "staged-repo")
@@ -490,12 +495,62 @@ def prepared(config, tmp_path, *, status=0, output=None, fault=None):
     if fault == "copy":
         script[3]["status"] = 125
         script = script[:4]
-    script += removal()
+    elif fault == "copy-timeout":
+        cfg = dataclasses.replace(cfg, timeout_seconds=8)
+        script[3]["delay"] = cfg.timeout_seconds * 2
+        script = script[:4]
+    if helper_failure is not None:
+        at = ["startup", "inspect", "mkdir", "cp"].index(helper_failure)
+        script[at]["status"] = 37
+        script = script[: at + 1]
+    if helper_failure != "startup":
+        script += removal()
     stub = tmp_path / "docker-script"
     stub.mkdir()
     sequence = DockerSequence(stub, script)
     run = api().RetainedRun(cfg, output, launch=sequence.launch)
     return run, sequence, output
+
+
+@pytest.mark.sleepy
+@pytest.mark.parametrize("name", ["startup", "inspect", "mkdir", "cp"])
+def test_nonzero_helper_reports_observed_operation_and_status(config, tmp_path, name):
+    run, sequence, output = prepared(config, tmp_path, helper_failure=name)
+    result = run.execute()
+    sequence.assert_settled()
+    assert result["outcome"] == "dispatch_failed" and result["return_code"] is None
+    manifest = json.loads(read_bytes(output.paths["result.json"]))
+    assert manifest["command_started_at"] is None
+    op = (
+        manifest["startup"]
+        if name == "startup"
+        else next(
+            op for op in manifest["infrastructure_operations"] if op["name"] == name
+        )
+    )
+    assert op["return_code"] == 37
+    message = base64.b64decode(op["failure"]["message_base64"])
+    assert name.encode() in message and b"return code 37" in message
+
+
+@pytest.mark.sleepy
+def test_copy_timeout_retains_operation_specific_failure(config, tmp_path):
+    run, sequence, output = prepared(config, tmp_path, fault="copy-timeout")
+    response = run.execute()
+    sequence.assert_settled()
+    assert response["outcome"] == "timed_out"
+    assert response["return_code"] is None
+    assert sequence.calls()[3]["argv"] == sequence.steps[3]["argv"][1:]
+    assert sequence.calls()[3]["argv"][0] == "cp"
+    manifest = json.loads(read_bytes(output.paths["result.json"]))
+    ops = {op["name"]: op for op in manifest["infrastructure_operations"]}
+    assert ops["cp"]["timed_out"] is True
+    assert ops["cp"]["argv"][1:] == sequence.calls()[3]["argv"]
+    assert not ops["inspect"]["timed_out"] and not ops["mkdir"]["timed_out"]
+    assert ops["rm"]["return_code"] == ops["confirmation"]["return_code"] == 0
+    message = base64.b64decode(ops["cp"]["failure"]["message_base64"])
+    assert b"timed out" in message
+    assert b"cp" in message
 
 
 @pytest.mark.sleepy

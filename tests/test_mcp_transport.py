@@ -1,5 +1,6 @@
 """Phase-9 transport, attribution and bootstrap contracts (Docker-free)."""
 
+import errno
 import importlib
 import json
 from pathlib import Path
@@ -241,6 +242,98 @@ def test_real_sdk_http_and_bootstrap_discovery(tmp_path, context, admission):
 )
 def test_support_resource_fault_matrix(tmp_path, branch, fault):
     support("mcp_contract_support").exercise_resource_fault(tmp_path, branch, fault)
+
+
+def test_evidence_attestation_keeps_port_reserved_until_child_launch(
+    tmp_path, monkeypatch
+):
+    from footman.server import loopback_listener
+
+    service = support("mcp_contract_support")
+    original_world = service.world
+    probed = []
+
+    def prepare(*args, **kwargs):
+        world = original_world(*args, **kwargs)
+        port = world["port"]
+        with pytest.raises(OSError) as competing_bind:
+            with loopback_listener(port):
+                pass
+        assert competing_bind.value.__cause__.errno == errno.EADDRINUSE
+        probed.append(port)
+        return world
+
+    monkeypatch.setattr(service, "world", prepare)
+    world, parser = service.actual_attestation(tmp_path)
+    assert parser.confirmed
+    assert probed == [world["port"]]
+    # After the parent-to-child handoff and child settlement, neither retains
+    # the listening endpoint.
+    with loopback_listener(world["port"]):
+        pass
+
+
+@pytest.mark.parametrize("stage", ["setup", "interrupted-setup", "handoff"])
+def test_evidence_listener_close_failure_preserves_setup_and_settles_child(
+    tmp_path, monkeypatch, stage
+):
+    from footman.filesystem.streams import OwnedStream
+
+    service = support("mcp_contract_support")
+    reserve = service.loopback_listener
+    close = OwnedStream.close
+    transport = service.http_transport
+    owner = None
+    closed = []
+    launches = []
+    release_error = OSError("release after closing parent listener")
+    operation = {
+        "setup": OSError("world preparation"),
+        "interrupted-setup": KeyboardInterrupt(),
+    }.get(stage)
+
+    def reserve_parent(port):
+        nonlocal owner
+        owner = reserve(port)
+        return owner
+
+    def close_parent(stream):
+        if stream is owner and not stream.released:
+            closed.append(stream)
+            close(stream)
+            raise release_error
+        close(stream)
+
+    def record_transport(*args, **kwargs):
+        launches.append(kwargs["observation"])
+        return transport(*args, **kwargs)
+
+    def fail_setup(*_args, **_kwargs):
+        raise operation
+
+    monkeypatch.setattr(service, "loopback_listener", reserve_parent)
+    monkeypatch.setattr(OwnedStream, "close", close_parent)
+    monkeypatch.setattr(service, "http_transport", record_transport)
+    if operation is not None:
+        monkeypatch.setattr(service, "world", fail_setup)
+    with pytest.raises(BaseException) as failure:
+        service.actual_attestation(tmp_path)
+    if operation is not None:
+        assert failure.value is operation
+        assert operation._transaction_secondary == [release_error]
+        assert launches == []
+    else:
+        error = failure.value
+        assert error is release_error or (
+            isinstance(error, BaseExceptionGroup)
+            and error.subgroup(lambda member: member is release_error) is not None
+        )
+        (observation,) = launches
+        assert observation.owner.cleanup_status.complete
+        assert not observation.owner.cleanup_status.failures
+    assert owner is not None and owner.released
+    owner.close()
+    assert closed == [owner]
 
 
 @pytest.mark.parametrize(

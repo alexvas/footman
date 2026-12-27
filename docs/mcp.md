@@ -45,6 +45,27 @@ uncatchable termination may leave that directory behind. Temporary storage may
 be reclaimed by the host; deploy again if
 needed. Remove an installation only after stopping any service using it.
 
+The installed wheel records its package version and best-effort source
+provenance in `footman/build-info.json`. A `working-tree` marker means that the
+build observed local changes; the recorded commit is their base revision, not
+a snapshot of the installed bytes. An `unknown` commit means the build could not
+establish provenance and does not prevent deployment. Standard `uv build`
+retains the same source record through its intermediate source distribution,
+so rebuilding an sdist does not need the original checkout. The version always
+comes from the resulting wheel's own metadata.
+
+Inspect the selected installation without loading configuration or starting
+Footman:
+
+```sh
+"$deployment/venv/bin/footman" --build-info
+```
+
+The same installation's Python also supports `-m footman --build-info`. A valid
+record is printed as one JSON object, even when its `commit` is `unknown`.
+A missing or invalid installed record produces a diagnostic rather than a
+checkout lookup. Do not combine `--build-info` with `--config`.
+
 ## Start and stop on the host
 
 Pass the successful deployment directory and your operator TOML explicitly:

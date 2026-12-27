@@ -1,14 +1,19 @@
 """Operator deployment from a disposable, locally edited source tree."""
 
+import io
+import json
 import os
 import shutil
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from email.parser import BytesParser
 from pathlib import Path
 
 import pytest
 
 from tests.acceptance_build_support import command
+from tests.dispatcher_harness import GitFixture, read_bytes, write_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = "local working tree marker"
@@ -25,7 +30,13 @@ def deployment_source(tmp_path):
     source.mkdir()
     for name in ("README.md", "pyproject.toml"):
         shutil.copyfile(ROOT / name, source / name)
-    shutil.copytree(ROOT / "src" / "footman", source / "src" / "footman")
+    shutil.copytree(
+        ROOT / "src" / "footman",
+        source / "src" / "footman",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    backend = Path("src/_footman_build_backend.py")
+    write_bytes(source / backend, read_bytes(ROOT / backend))
     scripts = source / "scripts"
     scripts.mkdir()
     script = scripts / "deploy-footman"
@@ -103,6 +114,51 @@ def test_deploys_independent_wheels_without_starting(deployment_source):
     second = deploy()
     assert second != first
     assert inspect(second) == first_bytes == inspect(first)
+    assert not canary.exists()
+
+
+def test_deploy_records_revision_of_on_disk_source(deployment_source):
+    source, script, marker, marker_text, canary, cwd, _, env = deployment_source
+    git = GitFixture(source)
+    git.git("init", "-q")
+    git.git("config", "user.email", "fixture@example.invalid")
+    git.git("config", "user.name", "Disposable fixture")
+    git.git("add", "--", "README.md", "pyproject.toml", "src", "scripts")
+    git.git("commit", "-qm", "deployment baseline")
+    commit = git.git("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
+    edit = (marker_text + "# unstaged deployment edit\n").encode()
+    write_bytes(marker, edit)
+    index = read_bytes(source / ".git/index")
+    observation = command([script], cwd=cwd, env=env, timeout_seconds=120)
+    deployment = Path(os.fsdecode(_success(observation)).strip())
+    (wheel,) = (deployment / "wheels").iterdir()
+    with zipfile.ZipFile(io.BytesIO(read_bytes(wheel))) as archive:
+        assert archive.read("footman/_deployment_marker.py") == edit
+        (metadata,) = [
+            n for n in archive.namelist() if n.endswith(".dist-info/METADATA")
+        ]
+        version = BytesParser().parsebytes(archive.read(metadata))["Version"]
+        assert archive.namelist().count("footman/build-info.json") == 1
+        payload = archive.read("footman/build-info.json")
+    assert json.loads(payload) == {
+        "commit": commit,
+        "source": "working-tree",
+        "version": version,
+    }
+    installed = command(
+        [
+            deployment / "venv/bin/python",
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('purelib'))",
+        ],
+        cwd=cwd,
+        env=env,
+        timeout_seconds=10,
+    )
+    site = Path(os.fsdecode(_success(installed)).strip())
+    assert site.is_relative_to(deployment)
+    assert read_bytes(site / "footman/build-info.json") == payload
+    assert read_bytes(source / ".git/index") == index
     assert not canary.exists()
 
 

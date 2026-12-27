@@ -64,15 +64,15 @@ Use [testing.md](../../../docs/testing.md), including the approved external offl
 
 ```sh
 # B — standard and archive packaging contracts
-.venv/bin/python -m pytest -q tests/test_build_provenance.py
+.venv/bin/python -m pytest -q tests/test_build_provenance.py -n 4 --dist worksteal --tb=short
 # D — deployment contract
-.venv/bin/python -m pytest -q tests/test_host_deployment.py
+.venv/bin/python -m pytest -q tests/test_host_deployment.py -n 4 --dist worksteal --tb=short
 # L — real foreground service and startup regression
-.venv/bin/python -m pytest -q tests/test_host_launch.py tests/test_scaffold.py
+.venv/bin/python -m pytest -q tests/test_host_launch.py tests/test_scaffold.py -n 4 --dist worksteal --tb=short
 # A — accepted backend profile and artifact consumers
-.venv/bin/python -m pytest -q tests/test_host_acceptance_contracts.py tests/test_host_orchestration_core.py tests/test_mcp_transport.py tests/test_dispatch_acceptance.py
+.venv/bin/python -m pytest -q tests/test_host_acceptance_contracts.py tests/test_host_orchestration_core.py tests/test_mcp_transport.py tests/test_dispatch_acceptance.py -n 8 --dist worksteal --tb=short
 # C — installed inspection contract
-.venv/bin/python -m pytest -q tests/test_build_info.py
+.venv/bin/python -m pytest -q tests/test_build_info.py -n 4 --dist worksteal --tb=short
 # Shared final checks
 scripts/check-green
 uv build
@@ -81,6 +81,8 @@ uv run --locked python -m footman --help
 openspec validate record-build-provenance --strict
 git diff --check
 ```
+
+Apply the documented post-G worker budget to these phase suites without changing their worker counts, even when scheduling the commands sequentially. A collects the Phase-11 shared-results-base contract and must not overlap another invocation or operator run using that base. These commands do not replace required registered regression suites.
 
 Format Python separately before G. G is unscoped: attempt all four fast checks, preserving the first failing status; do not launch pytest unless all four pass. Run the three full pytest groups sequentially and stop after the first group failure. Retain complete gate logs with command/status/cleanup records and overall status, and follow documented post-G scheduling. No skips, xfails, xpasses, disabled plugins or hidden warnings. The documented RED run is exempt from G; nonzero or unavailable validation is not a pass. Candidate smoke installs the selected wheel in a fresh venv, offline, and runs documented imports and both help forms outside the checkout with `PYTHONPATH` unset. Retain its identity and actual command/status records. No commands depend on prior run evidence.
 
@@ -101,11 +103,11 @@ Format Python separately before G. G is unscoped: attempt all four fast checks, 
 
 No RED production scaffolding: the existing frontends and real wheel archive are the public seam. Treat the provenance delivery in each source scenario as one complete-object observation. Record any extra integration suites required by the documented profile tooling, preserving their full contents.
 
-- [ ] 1.1 **SEAMS:** Deliver P1 reachability map. Exit only when the authorized profile is mapped to all three independent preflights, exact backend/dependency inputs for both deployment and launch copies are identified, and the live scratch oracle's prelaunch readiness and transient-write control have reachable invocation paths by inspection. Identify the independent Git/version oracles and the three validator boundaries.
-- [ ] 1.2 **RED:** Deliver P1 B/D and profile coverage with causal nonzero evidence for missing direct records and reviewed-profile compatibility, separating passing guard/cleanup controls.
-- [ ] 1.3 **GREEN:** Deliver the authorized backend profile and direct wheel data, with deployment documentation. Complete when B + D + L + A and delivery checks pass, including both fixture copy closures, individually reached build/install/interruption cases, and the direct/symlink live scratch cases for both archive types, the unsafe cached-temp variant, the observer controls and scoped restoration checks. Preserve delegated metadata/editable paths.
-- [ ] 1.4 **INTROSPECT:** Deliver P1 review of Git attribution, archive/installed binding, scratch ownership and acceptance guards; resolve findings with affected checks passing. Cover operation plus close failure, sole close failure, interruption, repeat and independent cleanup/handoff where applicable to new acquisitions.
-- [ ] 1.5 **VALIDATE:** Deliver current P1 evidence for direct clean, dirty and unknown wheels, the bounded Git cases, deployment, strict profile and shared checks. Independently rebuild a P1 sdist with no checkout access and verify its backend closure and versioned wheel record. Do not claim the default build retains a Git revision across sdist before P2.
+- [x] 1.1 **SEAMS:** Deliver P1 reachability map. Exit only when the authorized profile is mapped to all three independent preflights, exact backend/dependency inputs for both deployment and launch copies are identified, and the live scratch oracle's prelaunch readiness and transient-write control have reachable invocation paths by inspection. Identify the independent Git/version oracles and the three validator boundaries.
+- [x] 1.2 **RED:** Deliver P1 B/D and profile coverage with causal nonzero evidence for missing direct records and reviewed-profile compatibility, separating passing guard/cleanup controls.
+- [x] 1.3 **GREEN:** Deliver the authorized backend profile and direct wheel data, with deployment documentation. Complete when B + D + L + A and delivery checks pass, including both fixture copy closures, individually reached build/install/interruption cases, and the direct/symlink live scratch cases for both archive types, the unsafe cached-temp variant, the observer controls and scoped restoration checks. Preserve delegated metadata/editable paths.
+- [x] 1.4 **INTROSPECT:** Deliver P1 review of Git attribution, archive/installed binding, scratch ownership and acceptance guards; resolve findings with affected checks passing. Cover operation plus close failure, sole close failure, interruption, repeat and independent cleanup/handoff where applicable to new acquisitions.
+- [x] 1.5 **VALIDATE:** Deliver current P1 evidence for direct clean, dirty and unknown wheels, the bounded Git cases, deployment, strict profile and shared checks. Independently rebuild a P1 sdist with no checkout access and verify its backend closure and versioned wheel record. Do not claim the default build retains a Git revision across sdist before P2.
 
 ## 2. P2 — Carry source fields through the sdist
 
@@ -121,11 +123,11 @@ No RED production scaffolding: the existing frontends and real wheel archive are
 
 No RED production scaffolding. Exercise current chain and archive inspection separately; don't claim two causal defects from the same failed prerequisite. Never require a future CLI command for wheel readback. Keep all archives and extracted working trees fixture-owned.
 
-- [ ] 2.1 **SEAMS:** Deliver the archive-hop reachability map, including independent member and wheel readback from the existing commands.
-- [ ] 2.2 **RED:** Deliver P2 coverage with exact causal failures for absent transfer and end-to-end provenance loss; separate path/tooling errors and existing unknown controls.
-- [ ] 2.3 **GREEN:** Deliver source-field transfer and packaging documentation. Complete when B + A, normal `uv build` and delivery checks pass without requiring Git at the archive consumer.
-- [ ] 2.4 **INTROSPECT:** Deliver review of archive inputs, Git/carry precedence, version origin, malformed-carrier treatment and scratch cleanup. Resolve findings with affected checks passing and required lifecycle branch coverage.
-- [ ] 2.5 **VALIDATE:** Deliver exact sdist/wheel readback with original checkout inaccessible and the same behavior through default build. Complete when B + A and shared checks pass.
+- [x] 2.1 **SEAMS:** Deliver the archive-hop reachability map, including independent member and wheel readback from the existing commands.
+- [x] 2.2 **RED:** Deliver P2 coverage with exact causal failures for absent transfer and end-to-end provenance loss; separate path/tooling errors and existing unknown controls.
+- [x] 2.3 **GREEN:** Deliver source-field transfer and packaging documentation. Complete when B + A, normal `uv build` and delivery checks pass without requiring Git at the archive consumer.
+- [x] 2.4 **INTROSPECT:** Deliver review of archive inputs, Git/carry precedence, version origin, malformed-carrier treatment and scratch cleanup. Resolve findings with affected checks passing and required lifecycle branch coverage.
+- [x] 2.5 **VALIDATE:** Deliver exact sdist/wheel readback with original checkout inaccessible and the same behavior through default build. Complete when B + A and shared checks pass.
 
 ## 3. P3 — Read provenance from the installed CLI
 
@@ -138,11 +140,11 @@ No RED production scaffolding. Exercise current chain and archive inspection sep
 
 No RED production scaffolding. For no-side-effect checks use bounded fixture-owned external boundaries, not replacements of CLI internals. Do not infer damaged-record behavior from failure to parse the flag.
 
-- [ ] 3.1 **SEAMS:** Deliver P3 reachability map separating valid known, valid unknown and missing-resource transcripts.
-- [ ] 3.2 **RED:** Deliver C coverage and causal evidence for inspection and absence diagnostics, separate from parser and launcher controls.
-- [ ] 3.3 **GREEN:** Deliver CLI mode and guide example. Complete when C + B + D + L and delivery checks pass with no Git/config/server dependency.
-- [ ] 3.4 **INTROSPECT:** Deliver CLI origin, ownership and argument-routing review; resolve findings and meet affected checks and lifecycle branch coverage.
-- [ ] 3.5 **VALIDATE:** Deliver the full installed tracer through P2's archive-built wheel, separate unknown and absent cases, and current C + B + D + L and shared results.
+- [x] 3.1 **SEAMS:** Deliver P3 reachability map separating valid known, valid unknown and missing-resource transcripts.
+- [x] 3.2 **RED:** Deliver C coverage and causal evidence for inspection and absence diagnostics, separate from parser and launcher controls.
+- [x] 3.3 **GREEN:** Deliver CLI mode and guide example. Complete when C + B + D + L and delivery checks pass with no Git/config/server dependency.
+- [x] 3.4 **INTROSPECT:** Deliver CLI origin, ownership and argument-routing review; resolve findings and meet affected checks and lifecycle branch coverage.
+- [x] 3.5 **VALIDATE:** Deliver the full installed tracer through P2's archive-built wheel, separate unknown and absent cases, and current C + B + D + L and shared results.
 
 ## 4. P4 — Refuse damaged installed records
 
@@ -155,11 +157,11 @@ No RED production scaffolding. For no-side-effect checks use bounded fixture-own
 
 No RED scaffolding or manufactured regression. If P3 already refuses any case correctly, keep that evidence and do not change code merely to show a failure.
 
-- [ ] 4.1 **SEAMS:** Deliver P4 reachability map with separate content and read-failure observations at the working CLI.
-- [ ] 4.2 **RED:** Deliver C damage coverage, causal evidence where behavior is missing and separate passing controls.
-- [ ] 4.3 **GREEN:** Deliver any remaining failure handling; complete when C + D + L and delivery checks pass, without unnecessary changes if all controls already passed.
-- [ ] 4.4 **INTROSPECT:** Deliver failure-precedence, ownership and valid/unknown behavior review; resolve findings and pass affected checks including lifecycle cases for new ownership branches.
-- [ ] 4.5 **VALIDATE:** Deliver final evidence with C + D + L and shared checks passing; retain current applicable evidence for P1/P2 profile and package checks or rerun if affected.
+- [x] 4.1 **SEAMS:** Deliver P4 reachability map with separate content and read-failure observations at the working CLI.
+- [x] 4.2 **RED:** Deliver C damage coverage, causal evidence where behavior is missing and separate passing controls.
+- [x] 4.3 **GREEN:** Deliver any remaining failure handling; complete when C + D + L and delivery checks pass, without unnecessary changes if all controls already passed.
+- [x] 4.4 **INTROSPECT:** Deliver failure-precedence, ownership and valid/unknown behavior review; resolve findings and pass affected checks including lifecycle cases for new ownership branches.
+- [x] 4.5 **VALIDATE:** Deliver final evidence with C + D + L and shared checks passing; retain current applicable evidence for P1/P2 profile and package checks or rerun if affected.
 
 ## Remaining blockers and workflow follow-up
 

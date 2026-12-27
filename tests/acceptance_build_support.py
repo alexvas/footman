@@ -211,7 +211,11 @@ def predict(root, env):
     project = profile["project"]
     p.require(
         profile["build-system"]
-        == {"requires": ["hatchling==1.27.0"], "build-backend": "hatchling.build"},
+        == {
+            "requires": ["hatchling==1.27.0"],
+            "build-backend": "_footman_build_backend",
+            "backend-path": ["src"],
+        },
         "unsupported build backend",
     )
     p.require(

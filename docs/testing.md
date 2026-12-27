@@ -79,6 +79,32 @@ verification. Never skip/xfail tests, disable the plugin, filter required tests
 or suppress warnings to obtain G. A green helper suite does not imply dispatcher
 phase completion.
 
+## Candidate Git diagnostics — before and after verification
+
+Some acceptance tests compare the candidate checkout's index bytes before,
+during and after an invocation. Git can rewrite the index's cached file stat
+information without changing the staged content. For example, `git status`
+and working-tree `git diff --stat` or `git diff --check` can replace
+`.git/index` when a tracked file's timestamps changed. `GIT_OPTIONAL_LOCKS=0`
+prevents the optional `status` refresh but does not by itself prevent the
+refresh by `git diff`.
+
+Collect candidate status, diff summaries and other ad hoc Git diagnostics in a
+separate preflight or postflight, outside the verification window. Finish the
+preflight before starting G or a standalone acceptance suite. Defer postflight
+commands such as `git diff --check` until G, all scheduled specialised suites
+and their owned cleanup have settled. During that window, do not run concurrent
+Git diagnostics against the candidate checkout, including automated status
+polling from an editor or agent. Use captured test logs for progress. This does
+not alter the Git commands owned by the tests or the index drift assertions.
+
+When collecting these diagnostics outside the window, prefer
+`GIT_OPTIONAL_LOCKS=0 git status --short` and
+`GIT_OPTIONAL_LOCKS=0 git -c diff.autoRefreshIndex=false diff --check`
+(or `diff --stat`) to avoid refreshing the index unnecessarily. If concurrent
+index drift is reported, keep the failing evidence and rerun with an exclusive
+verification window rather than weakening the drift checks.
+
 ## Working schedule: gate plus specialised suites
 
 **Current grouped-G scheduling:** run all three G groups and their owned cleanup

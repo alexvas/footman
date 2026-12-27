@@ -511,7 +511,8 @@ def test_acceptance_inputs_predict_without_command_coordinator(tmp_path, monkeyp
     root.mkdir()
     profile = b"""[build-system]
 requires = ["hatchling==1.27.0"]
-build-backend = "hatchling.build"
+build-backend = "_footman_build_backend"
+backend-path = ["src"]
 [project]
 name = "footman"
 version = "7.12.39"

@@ -133,7 +133,7 @@ RED may use a diagnostic-only launcher for the positive boundary. Missing/invali
 - [x] 5.3 GREEN: deliver the skill; complete when K and the real catalog show the skill and the guide pointer resolves.
 - [x] 5.4 INTROSPECT: audit discoverability and avoid duplicated settings or authorization; complete when affected K/G checks pass and findings are resolved.
 - [x] 5.5 VALIDATE: accept all local deliverables; complete with D, L, C, K, real Pi checks and shared final checks on the final candidate. H is a separate runtime acceptance gate and does not block these checks.
-- [ ] 5.6 VALIDATE (H): accept guest-to-host discovery only with evidence from an authorized pair; complete when the procedure below observes the exact tool without invoking it and independently confirms host service shutdown.
+- [x] 5.6 VALIDATE (H): accept guest-to-host discovery only with evidence from an authorized pair; complete when the procedure below observes the exact tool without invoking it and independently confirms host service shutdown.
 
 ## Remaining blocker: live guest route (5.6 only)
 

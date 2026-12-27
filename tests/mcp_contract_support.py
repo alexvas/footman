@@ -14,6 +14,7 @@ import anyio
 from mcp import ClientSession
 
 from footman.filesystem.descriptors import DirectoryDescriptor
+from footman.server import loopback_listener
 from tests import mcp_provenance as p
 from tests.dispatcher_harness import GitFixture
 from tests.mcp_transport import (
@@ -249,17 +250,23 @@ def world(root, tmp, context="development", **options):
     }
 
 
-@asynccontextmanager
-async def client(w, *, timeout=35, after_disconnect=None, listener=None):
-    env = w["env"]
-    listener_fd = None
-    if listener is not None:
-        listener_fd = listener.stream.fileno()
-        env = env | {"FOOTMAN_BOOTSTRAP_TEST_LISTENER_FD": str(listener_fd)}
+def _listener_options(env, listener):
+    if listener is None:
+        return {"env": env}
+    listener_fd = listener.stream.fileno()
 
     async def release_parent_listener():
         listener.close()
 
+    return {
+        "env": env | {"FOOTMAN_BOOTSTRAP_TEST_LISTENER_FD": str(listener_fd)},
+        "listener_fd": listener_fd,
+        "after_acquire": release_parent_listener,
+    }
+
+
+@asynccontextmanager
+async def client(w, *, timeout=35, after_disconnect=None, listener=None):
     _, entries = p.manifest_set(w["manifest"])
     parser = p.AttestationParser(entries)
     observation = TransportObservation()
@@ -267,15 +274,13 @@ async def client(w, *, timeout=35, after_disconnect=None, listener=None):
         w["argv"],
         port=w["port"],
         cwd=w["cwd"],
-        env=env,
         timeout_seconds=timeout,
         grace_seconds=HTTP_STOP_GRACE_SECONDS,
         stop_policy=HTTP_STOP_POLICY,
         parser=parser,
         observation=observation,
         after_disconnect=after_disconnect,
-        listener_fd=listener_fd,
-        after_acquire=release_parent_listener if listener is not None else None,
+        **_listener_options(w["env"], listener),
     ) as streams:
         protocol_seconds = min(10, timeout)
         async with ClientSession(
@@ -1268,31 +1273,34 @@ def exercise_build_control(root, tmp, fault):
 
 def actual_attestation(tmp):
     root = Path(__file__).resolve().parents[1]
-    w = world(root, tmp)
-    _, entries = p.manifest_set(w["manifest"])
-    parser = p.AttestationParser(entries)
-    observed = TransportObservation()
+    # Pass the live listener to the bootstrap instead of reopening a port
+    # number that was only momentarily free during fixture setup.
+    with loopback_listener(0) as listener:
+        w = world(root, tmp, port=listener.stream.getsockname()[1])
+        _, entries = p.manifest_set(w["manifest"])
+        parser = p.AttestationParser(entries)
+        observed = TransportObservation()
 
-    async def run():
-        async with http_transport(
-            w["argv"],
-            port=w["port"],
-            cwd=w["cwd"],
-            env=w["env"],
-            timeout_seconds=35,
-            grace_seconds=HTTP_STOP_GRACE_SECONDS,
-            stop_policy=HTTP_STOP_POLICY,
-            parser=parser,
-            observation=observed,
-        ) as streams:
-            async with ClientSession(*streams) as session:
-                await session.initialize()
+        async def run():
+            async with http_transport(
+                w["argv"],
+                port=w["port"],
+                cwd=w["cwd"],
+                timeout_seconds=35,
+                grace_seconds=HTTP_STOP_GRACE_SECONDS,
+                stop_policy=HTTP_STOP_POLICY,
+                parser=parser,
+                observation=observed,
+                **_listener_options(w["env"], listener),
+            ) as streams:
+                async with ClientSession(*streams) as session:
+                    await session.initialize()
 
-    anyio.run(run)
-    check(
-        parser.confirmed and observed.result.returncode == -signal.SIGTERM,
-        "actual child did not attest cleanly",
-    )
+        anyio.run(run)
+        check(
+            parser.confirmed and observed.result.returncode == -signal.SIGTERM,
+            "actual child did not attest cleanly",
+        )
     return w, parser
 
 

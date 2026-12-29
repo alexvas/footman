@@ -31,9 +31,11 @@ container_start_argv = [
 # /workspace/source requires an existing /workspace, with source absent.
 # The image or operator-controlled startup prepares the parent and readiness.
 # Image must provide mkdir supporting --. Footman runs mkdir without -p, then
-# docker cp snapshot/. ID:/workspace/source/ via the Docker connection.
+# docker cp - ID:/workspace/source/ streams the staged tree over stdin.
+# Archive production, delivery, EOF and extraction share timeout_seconds;
+# an incomplete transfer prevents exec and is never retried.
 # Ancestors must be directory-only and symlink-free, paths stable during transfer.
-# Root mkdir and ordinary docker cp create root-owned destination/copy entries.
+# Root mkdir creates the destination; the archive sets copied UID/GID to 0:0.
 # A non-root user needs traversal/read/execute and command-specific write access.
 # Operator/image/explicit wrapper supplies permissions; no inferred chown/chmod.
 # Root ownership alone does not imply all non-root commands fail.

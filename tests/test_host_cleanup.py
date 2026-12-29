@@ -164,7 +164,12 @@ def test_native_retained_run_orchestrates_cleanup_and_explicit_reconciliation(
         "container",
     ]
     assert all(helper.collections == helper.exits == 1 for helper in boundary.helpers)
-    assert all(kwargs["deadline_seconds"] > 0 for _, kwargs in boundary.calls)
+    assert boundary.calls[3][1]["deadline_monotonic"] > 0
+    assert all(
+        kwargs["deadline_seconds"] > 0
+        for argv, kwargs in boundary.calls
+        if argv[1] != "cp"
+    )
     snapshot = record["snapshot"].witness["entries"]
     assert snapshot["payload"]["sha256"] != snapshot["binary"]["sha256"]
     if fault:

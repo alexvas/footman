@@ -366,6 +366,151 @@ def install_snapshot_removal_fault(mode, target):
     snapshots.shutil.rmtree = remove_tree
 
 
+def install_snapshot_read_fault(directory):
+    """Hold exactly one real read in the bound exported tree, not in Git or a pipe."""
+    import stat
+
+    from footman.filesystem.operations import PosixDescriptorOps
+
+    p = support("mcp_provenance")
+    original = PosixDescriptorOps.read
+    original_close = PosixDescriptorOps.close
+    active_read_fd = None
+    snapshot_root = directory / "snapshots"
+    entered = directory / "copy-read-entered.json"
+    release = directory / "release-copy-read"
+    fail_read = os.environ.get("FOOTMAN_BOOTSTRAP_TEST_COPY_READ_ERROR") == "1"
+
+    def read(ops, fd, count):
+        nonlocal active_read_fd
+        if fd == active_read_fd:
+            p.write_observation(directory / "copy-read-continued", b"unexpected read\n")
+            return original(ops, fd, count)
+        try:
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        except OSError:
+            return original(ops, fd, count)
+        if (
+            path.name != "payload"
+            or path.parent.parent != snapshot_root
+            or entered.exists()
+        ):
+            return original(ops, fd, count)
+        notice = directory / "ownership-observation" / f"{path.parent.name}-owner.json"
+        owner = p.load(notice)
+        info = os.fstat(fd)
+        selected = path.stat(follow_symlinks=False)
+        root = path.parent.stat(follow_symlinks=False)
+        if (
+            owner["snapshot_root"] != str(snapshot_root)
+            or owner["snapshot_name"] != path.parent.name
+            or (root.st_dev, root.st_ino) != (owner["device"], owner["inode"])
+            or (info.st_dev, info.st_ino) != (selected.st_dev, selected.st_ino)
+            or not stat.S_ISREG(info.st_mode)
+        ):
+            return original(ops, fd, count)
+        active_read_fd = fd
+        p.write_observation(
+            entered,
+            p.canonical(
+                {"device": info.st_dev, "inode": info.st_ino, "path": str(path)}
+            ),
+        )
+        cutoff = time.monotonic() + 24
+        while not release.exists():
+            if time.monotonic() >= cutoff:
+                raise AssertionError("snapshot read fixture release expired")
+            time.sleep(0.01)
+        if fail_read:
+            p.write_observation(directory / "copy-read-failed", b"read failed\n")
+            raise OSError("selected staged file read failed")
+        data = original(ops, fd, min(count, 1))
+        assert 0 < len(data) < count, "fixture did not produce a short read"
+        p.write_observation(directory / "copy-read-returned", b"short read returned\n")
+        return data
+
+    def close(ops, fd):
+        nonlocal active_read_fd
+        watched = fd == active_read_fd
+        if watched:
+            active_read_fd = None
+        original_close(ops, fd)
+        if watched:
+            p.write_observation(directory / "copy-entry-closed", b"closed\n")
+
+    PosixDescriptorOps.read = read
+    PosixDescriptorOps.close = close
+
+
+def install_copy_verification_fault(directory):
+    """Stall the actual canonical lookup after the Docker mkdir boundary."""
+    from footman.filesystem.descriptors import DirectoryDescriptor
+
+    p = support("mcp_provenance")
+    original = Path.resolve
+    original_open = DirectoryDescriptor.open_secure_path
+    watched = None
+    root = directory / "snapshots"
+    entered = directory / "copy-read-entered.json"
+    release = directory / "release-copy-read"
+
+    def open_secure_path(cls, ops, path, **kwargs):
+        if (
+            watched is not None
+            and path == watched
+            and kwargs.get("label") == "snapshot transfer"
+        ):
+            p.write_observation(
+                directory / "copy-source-acquisition", b"acquisition attempted\n"
+            )
+        return original_open(ops, path, **kwargs)
+
+    def resolve(path, strict=False):
+        nonlocal watched
+        if strict and path.parent == root and not entered.exists():
+            journal = directory / "docker-records"
+            if any(
+                p.load(record).get("operation") == "mkdir"
+                for record in journal.glob("[!.]*.json")
+            ):
+                notice = p.load(
+                    directory / "ownership-observation" / f"{path.name}-owner.json"
+                )
+                actual = path.stat(follow_symlinks=False)
+                assert notice["snapshot_root"] == str(root)
+                assert (actual.st_dev, actual.st_ino) == (
+                    notice["device"],
+                    notice["inode"],
+                )
+                watched = path
+                p.write_observation(
+                    entered,
+                    p.canonical(
+                        {
+                            "path": str(path),
+                            "device": actual.st_dev,
+                            "inode": actual.st_ino,
+                        }
+                    ),
+                )
+                cutoff = time.monotonic() + 24
+                while not release.exists():
+                    if time.monotonic() >= cutoff:
+                        raise AssertionError(
+                            "copy verification fixture release expired"
+                        )
+                    time.sleep(0.01)
+                result = original(path, strict=strict)
+                p.write_observation(
+                    directory / "copy-read-returned", b"verification returned\n"
+                )
+                return result
+        return original(path, strict=strict)
+
+    DirectoryDescriptor.open_secure_path = classmethod(open_secure_path)
+    Path.resolve = resolve
+
+
 def install_test_faults():
     """Fixed, test-bootstrap-only fault selectors; never a production option."""
     import uuid
@@ -375,6 +520,10 @@ def install_test_faults():
 
     if removal_fault := os.environ.get("FOOTMAN_BOOTSTRAP_TEST_SNAPSHOT_REMOVAL"):
         install_snapshot_removal_fault(*removal_fault.split(":", 1))
+    if read_fault := os.environ.get("FOOTMAN_BOOTSTRAP_TEST_SNAPSHOT_READ"):
+        install_snapshot_read_fault(Path(read_fault))
+    if verification_fault := os.environ.get("FOOTMAN_BOOTSTRAP_TEST_COPY_VERIFICATION"):
+        install_copy_verification_fault(Path(verification_fault))
 
     if inherited_listener := os.environ.get("FOOTMAN_BOOTSTRAP_TEST_LISTENER_FD"):
         import socket

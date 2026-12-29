@@ -7,6 +7,7 @@ Only a failed launch handoff forwards context exit to the same sole owner.
 """
 
 import threading
+import time
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
@@ -257,7 +258,8 @@ class LaunchJournal:
     Result/record observations use that same ordinal, never filtered positions.
     """
 
-    def __init__(self, *, working, cleanup):
+    def __init__(self, *, working, cleanup, clock=time.monotonic):
+        self._clock = clock
         self._working = tuple(tuple(argv) for argv in working)
         self._cleanup = tuple(tuple(argv) for argv in cleanup)
         self._working_cursor = 0
@@ -295,11 +297,15 @@ class LaunchJournal:
             if self._cleanup_cursor < len(self._cleanup):
                 cleanup = cleanup or literal == self._cleanup[self._cleanup_cursor]
             phase = "cleanup" if cleanup else "working"
+            budget = options.get("deadline_seconds")
+            if (absolute := options.get("deadline_monotonic")) is not None:
+                assert budget is None
+                budget = absolute - self._clock()
             request = LaunchAttempt(
                 len(self._attempts),
                 phase,
                 literal,
-                options.get("deadline_seconds"),
+                budget,
                 options.get("grace_seconds"),
             )
             slot = SimpleNamespace(
@@ -467,6 +473,19 @@ class ScriptedHelper:
         self.context_exits = 0
         self.cleanup_status = LifecycleResult(True)
         self.result = None
+        self.copy_eof = (
+            threading.Event() if self.step.get("argv", [])[1:3] == ["cp", "-"] else None
+        )
+
+    def write_stdin(self, data, *, timeout_seconds):
+        assert self.copy_eof is not None and not self.copy_eof.is_set()
+        assert timeout_seconds > 0
+        return len(data)
+
+    def close_stdin(self, *, timeout_seconds):
+        assert self.copy_eof is not None and not self.copy_eof.is_set()
+        assert timeout_seconds > 0
+        self.copy_eof.set()
 
     def __enter__(self):
         return self
@@ -480,6 +499,8 @@ class ScriptedHelper:
         if self.collections:
             raise RuntimeError("scripted helper already collected")
         self.collections += 1
+        if self.copy_eof is not None and not self.copy_eof.wait(5):
+            raise AssertionError("synthetic copy did not receive EOF")
         for stream, key in (
             (ProcessStream.STDOUT, "stdout"),
             (ProcessStream.STDERR, "stderr"),
@@ -524,6 +545,7 @@ class LogicalScenario:
         self.journal = LaunchJournal(
             working=tuple(tuple(s["argv"]) for s in self.working),
             cleanup=tuple(tuple(s["argv"]) for s in self.cleanup),
+            clock=self.clock.monotonic,
         )
         self.helpers = []
         self._script = {tuple(s["argv"]): (i, s) for i, s in enumerate(self.working)}

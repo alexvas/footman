@@ -813,7 +813,7 @@ def test_mcp_stub_observations_do_not_wait_for_durability(tmp_path, operation):
             identity,
         ],
         "mkdir": ["exec", "-u", "root", identity, "mkdir", "--", "/workspace/source"],
-        "copy": ["cp", "/prepared/.", identity + ":/workspace/source/"],
+        "copy": ["cp", "-", identity + ":/workspace/source/"],
         "command": [
             "exec",
             "-u",

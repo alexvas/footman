@@ -263,6 +263,10 @@ class CleanupFlow:
         def launch(argv: Any, **kwargs: Any) -> Any:
             nonlocal armed
             started = time.monotonic()
+            absolute = kwargs.get("deadline_monotonic")
+            cutoff = (
+                started + kwargs["deadline_seconds"] if absolute is None else absolute
+            )
             run = record["run"]
             snapshot = run.snapshot
             if record["snapshot"] is None:
@@ -288,7 +292,7 @@ class CleanupFlow:
                 commands.deadline = min(
                     commands.deadline,
                     run.supervisor.cleanup._deadline,
-                    started + kwargs["deadline_seconds"],
+                    cutoff,
                 )
                 observation = record["observations"]
                 receipt = commands.run(
@@ -332,11 +336,12 @@ class CleanupFlow:
                         expected, identity(os.stat(expected))
                     )
                     armed = True
-            kwargs["deadline_seconds"] -= time.monotonic() - started
+            remaining = cutoff - time.monotonic()
             a.require(
-                kwargs["deadline_seconds"] > 0,
-                "cleanup observer exhausted original helper deadline",
+                remaining > 0, "cleanup observer exhausted original helper deadline"
             )
+            if absolute is None:
+                kwargs["deadline_seconds"] = remaining
             with OwnedProcess.launch(argv, **kwargs) as owner:
                 record["owners"].append(owner)
                 if list(argv[:2]) == ["docker", "exec"] and "-w" in argv:

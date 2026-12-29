@@ -48,9 +48,14 @@ def test_copy_paths_are_literal(tmp_path, source, destination):
         container_snapshot_directory=destination,
         container_working_directory=destination,
     )
-    run, seq, _, _ = dispatch(tmp_path, source, cfg=cfg)
-    assert seq.parameters[3][0][-1] == ID + ":" + destination + "/"
+    script = steps(source, cfg)
+    script[3]["observe_copy_stdin"] = True
+    run, seq, _, _ = dispatch(tmp_path, source, script=script, cfg=cfg)
+    calls = seq.calls()
+    assert calls[2]["argv"] == ["exec", "-u", "root", ID, "mkdir", "--", destination]
     assert run.command_result.returncode == 0
+    assert calls[3]["argv"] == ["cp", "-", ID + ":" + destination + "/"]
+    assert calls[3]["stdin_eof"] and calls[3]["archive"]
 
 
 @pytest.mark.parametrize(

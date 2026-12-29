@@ -18,6 +18,7 @@ from footman.process import StreamOutcome
 from tests import mcp_contract_support as service
 from tests import mcp_docker_child as docker
 from tests import mcp_provenance as provenance
+from tests.dispatcher_harness import write_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -799,6 +800,231 @@ def test_known_container_report_precedes_held_cleanup_settlement(tmp_path, conte
             assert events().count("launch") == 2
 
     anyio.run(scenario)
+
+
+@pytest.mark.sleepy
+@pytest.mark.parametrize("boundary", ["read", "verification"])
+def test_blocked_snapshot_read_does_not_hold_result_publication(tmp_path, boundary):
+    world = service.world(
+        ROOT,
+        tmp_path,
+        extra_fields={"timeout_seconds": 3, "admission_timeout_seconds": 1},
+    )
+    observations = tmp_path / "ownership-observation"
+    observations.mkdir()
+    world["env"].update(
+        FOOTMAN_BOOTSTRAP_TEST_OWNERSHIP_OBSERVATION=str(observations),
+    )
+    selector = (
+        "FOOTMAN_BOOTSTRAP_TEST_SNAPSHOT_READ"
+        if boundary == "read"
+        else "FOOTMAN_BOOTSTRAP_TEST_COPY_VERIFICATION"
+    )
+    world["env"][selector] = str(tmp_path)
+    prefix = tmp_path / "copy-prefix"
+    entered = tmp_path / "copy-read-entered.json"
+    released = tmp_path / "release-copy-read"
+    returned = tmp_path / "copy-read-returned"
+    closed = tmp_path / "copy-entry-closed"
+    journal = service.install_docker(world, copy_prefix=prefix)
+    acquired = tmp_path / "copy-source-acquisition"
+    continued = tmp_path / "copy-read-continued"
+
+    def copy_invocations():
+        return [provenance.load(path) for path in tmp_path.glob("copy-invoked-*.json")]
+
+    def operations():
+        return [row["operation"] for row in service.records(journal)]
+
+    async def scenario():
+        response = None
+        published = anyio.Event()
+        async with service.client(world) as (session, _), _peer(world["port"]) as peer:
+
+            async def invoke():
+                nonlocal response
+                response = await session.call_tool("run_privileged_command", {})
+                published.set()
+
+            async with anyio.create_task_group() as calls:
+                try:
+                    calls.start_soon(invoke)
+                    with anyio.move_on_after(6):
+                        while not (
+                            entered.exists()
+                            and (boundary == "verification" or prefix.exists())
+                        ):
+                            await anyio.sleep(0.01)
+                    assert entered.exists(), (
+                        f"the designated source {boundary} was not reached"
+                    )
+                    if boundary == "read":
+                        assert prefix.exists(), "Docker did not observe a prefix"
+                        block = provenance.read(prefix)
+                        assert len(block) >= 512
+                        assert block[:100].partition(b"\0")[0].rstrip(b"/") == b"."
+                    observation = provenance.load(entered)
+                    source = Path(observation["path"])
+                    snapshot = source.parent if boundary == "read" else source
+                    info = source.stat(follow_symlinks=False)
+                    assert (info.st_dev, info.st_ino) == (
+                        observation["device"],
+                        observation["inode"],
+                    )
+                    assert not released.exists() and not returned.exists()
+                    with anyio.move_on_after(7):
+                        await published.wait()
+                    assert published.is_set(), (
+                        f"result was not published while source {boundary} remained held"
+                    )
+                    assert response is not None
+                    assert not returned.exists() and not closed.exists()
+                    invocations = copy_invocations()
+                    if boundary == "verification":
+                        assert invocations == []
+                        assert not prefix.exists() and not acquired.exists()
+                    else:
+                        assert len(invocations) == 1
+                    value = response.structuredContent
+                    assert (
+                        value["outcome"] == "timed_out" and value["return_code"] is None
+                    )
+                    manifest_path = Path(value["resultPath"])
+                    retained_bytes = provenance.read(manifest_path)
+                    report = provenance.load(manifest_path)
+                    assert report["snapshot"]["path"] == str(snapshot)
+                    assert report["cleanup"]["confirmed_absent"]
+                    assert report["cleanup"]["unresolved_resources"]
+                    assert not report["cleanup"]["snapshot_deleted"]
+                    assert source.exists()
+                    assert (
+                        operations().count("launch")
+                        == operations().count("remove")
+                        == 1
+                    )
+                    assert "command" not in operations()
+                    if boundary == "read":
+                        assert invocations[0]["argv"][:2] == ["cp", "-"]
+                        assert invocations[0]["argv"][-1].startswith(
+                            report["container_id"] + ":"
+                        )
+                    snapshots = set(snapshot.parent.iterdir())
+                    with anyio.fail_after(4):
+                        competing = await peer.call_tool(
+                            "run_privileged_command", {"phase": "contended"}
+                        )
+                    assert (
+                        competing.structuredContent["outcome"] == "admission_timed_out"
+                    )
+                    assert not provenance.load(
+                        competing.structuredContent["resultPath"]
+                    )["snapshot"]["reserved"]
+                    assert set(snapshot.parent.iterdir()) == snapshots
+                    assert operations().count("launch") == 1
+                finally:
+                    provenance.write_observation(released, b"release\n")
+            with anyio.fail_after(4):
+                while not (
+                    returned.exists()
+                    and (boundary == "verification" or closed.exists())
+                ):
+                    await anyio.sleep(0.01)
+                assert source.exists()
+                fresh = await peer.call_tool(
+                    "run_privileged_command", {"phase": "fresh"}
+                )
+            assert fresh.structuredContent["outcome"] == "succeeded"
+            assert (
+                operations().count("launch") == 2 and operations().count("command") == 1
+            )
+            late_invocations = copy_invocations()
+            assert len(late_invocations) == (1 if boundary == "verification" else 2)
+            assert sum(
+                call["argv"][-1].startswith(report["container_id"] + ":")
+                for call in late_invocations
+            ) == (0 if boundary == "verification" else 1)
+            assert not acquired.exists() and not continued.exists()
+            assert provenance.read(manifest_path) == retained_bytes
+
+    anyio.run(scenario)
+
+
+@pytest.mark.sleepy
+@pytest.mark.parametrize("fault", ["producer", "early-exit", "unread"])
+def test_transfer_fault_retains_docker_and_delivery_outcome(tmp_path, fault):
+    world = service.world(ROOT, tmp_path, extra_fields={"timeout_seconds": 3})
+    if fault == "producer":
+        ownership = tmp_path / "ownership-observation"
+        ownership.mkdir()
+        world["env"].update(
+            FOOTMAN_BOOTSTRAP_TEST_SNAPSHOT_READ=str(tmp_path),
+            FOOTMAN_BOOTSTRAP_TEST_OWNERSHIP_OBSERVATION=str(ownership),
+            FOOTMAN_BOOTSTRAP_TEST_COPY_READ_ERROR="1",
+        )
+    else:
+        repo = world["repo"]
+        write_bytes(repo.path / "payload", b"x" * (2 * 1024 * 1024))
+        repo.git("add", "payload")
+    prefix = tmp_path / "copy-prefix"
+    release = tmp_path / "release-copy-read"
+    journal = service.install_docker(world, copy_prefix=prefix, copy_fault=fault)
+
+    async def scenario():
+        response = None
+        async with service.client(world) as (session, _):
+
+            async def invoke():
+                nonlocal response
+                response = await session.call_tool("run_privileged_command", {})
+
+            try:
+                with anyio.fail_after(8):
+                    async with anyio.create_task_group() as calls:
+                        try:
+                            calls.start_soon(invoke)
+                            while not prefix.exists():
+                                await anyio.sleep(0.01)
+                            if fault == "producer":
+                                while not (
+                                    tmp_path / "copy-read-entered.json"
+                                ).exists():
+                                    await anyio.sleep(0.01)
+                                provenance.write_observation(
+                                    release, b"inject read failure\n"
+                                )
+                        finally:
+                            if fault == "producer" and not release.exists():
+                                provenance.write_observation(release, b"release\n")
+            finally:
+                if fault == "unread":
+                    provenance.write_observation(release, b"release\n")
+            assert response is not None
+            return response.structuredContent
+
+    value = anyio.run(scenario)
+    manifest = provenance.load(value["resultPath"])
+    operations = [call["operation"] for call in service.records(journal)]
+    assert operations.count("launch") == operations.count("remove") == 1
+    assert "command" not in operations and value["return_code"] is None
+    assert manifest["cleanup"]["confirmed_absent"]
+    [copy] = [op for op in manifest["infrastructure_operations"] if op["name"] == "cp"]
+    message = base64.b64decode(copy["failure"]["message_base64"]).lower()
+    prefix_bytes = provenance.read(prefix)
+    if fault == "unread":
+        assert prefix_bytes == b"not reading\n"
+        assert value["outcome"] == "timed_out"
+        assert copy["timed_out"] and copy["return_code"] != 0
+        assert b"delivery" in message
+    else:
+        assert len(prefix_bytes) >= 512 and copy["return_code"] == 0
+        assert value["outcome"] == "dispatch_failed"
+        if fault == "producer":
+            assert (tmp_path / "copy-read-failed").exists()
+            assert (tmp_path / "copy-entry-closed").exists()
+            assert b"selected staged file read failed" in message
+            assert b"production" in message
+        else:
+            assert b"delivery" in message
 
 
 @pytest.mark.parametrize("disconnect", [False, True])

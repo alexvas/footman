@@ -395,9 +395,11 @@ per-request argv, status and fixture IDs, rejects unexpected order and never
 accesses Docker. Ownership faults cover each local helper, explicit collector
 failure, partial/pending stream observations and once-only collection.
 
-`dev_snapshot_copy_identity` checks real exported host staged bytes, executable
-mode and actual symlink as the requested copy source; it does not establish
-in-container preservation or absence of stale merging. `dev_image_id_forms`
+`dev_snapshot_copy_identity` checks exported staged bytes, executable mode and
+an actual symlink on the host. The launcher path-character cases and integrated
+MCP manifest flow additionally read the archive at the Docker CLI boundary,
+checking delivery through EOF before exec. They do not establish in-container
+preservation or absence of stale merging. `dev_image_id_forms`
 scripts Docker resolution errors and local hexadecimal-name collisions; literal
 operands and --pull=never are adapter observations, not Docker resolution proofs.
 `dev_exec_image_and_wrapper_argv` and the process half of
@@ -411,6 +413,37 @@ For validation also run every earlier documented phase suite, the unscoped
 full green gate, build/help and exact-wheel installation checks. Infrastructure
 summaries preserve raw sensitive prefixes; see [configuration.md](configuration.md)
 for copy prerequisites, non-root permissions and all five files' access/retention.
+
+## Streamed snapshot transfer faults
+
+Required ordering: `mkdir` → bounded source verification → Docker copy launch
+→ archive delivery → stdin EOF → successful Docker exit → configured exec.
+The archive suite covers the verified capability handoff, cancellation,
+deadline checkpoints and descriptor release:
+
+```sh
+.venv/bin/python -m pytest tests/test_snapshot_archive.py -n 4 --dist worksteal --tb=short -q
+```
+
+Run the real MCP/Docker-executable slice in addition to the launcher,
+manifest, supervisor and owned-stdin regressions and the final unscoped gate:
+
+```sh
+.venv/bin/python -m pytest tests/test_mcp_http_admission.py::test_transfer_fault_retains_docker_and_delivery_outcome tests/test_mcp_http_admission.py::test_blocked_snapshot_read_does_not_hold_result_publication -n 8 --dist worksteal --tb=short -q
+```
+
+The Docker fixture records invocation independently of stdin EOF. The blocked-read
+case identifies one staged file in the exported snapshot and returns a short
+read after the deadline, checking that the producer does not read again. The
+verification variant holds the canonical lookup before Docker copy may launch
+and checks that releasing it after expiry starts neither acquisition nor copy.
+Both verify bounded result publication, admission held through late settlement,
+and an unchanged retained manifest. They release the barrier before tearing
+down the isolated service. These tests do not require or prove behavior
+on a real rootless Docker daemon. These are the rootless-copy P1/P2 checks.
+The rootless host follow-up (P3) requires its own isolated staged-tree probe and
+separately recorded host regression. It does not require the
+[Pi HTTP P5 run](http-p5-acceptance.md).
 
 ## Phase 6 supervised lifecycle suite
 
@@ -1280,7 +1313,7 @@ generated launcher digest is attribution, not an archive-member expectation.
 Dispatch exports only staged Git bytes/modes/actual internal symlinks, not later
 workdir edits, untracked inputs or `.git`. The image/startup prepares destination
 parents; Footman creates each fresh final destination using `mkdir` without `-p`,
-then copies snapshot contents with `docker cp <snapshot>/. <id>:<destination>/`.
+then streams snapshot contents with `docker cp - <id>:<destination>/`.
 Missing parents, existing destinations or partial copy forbid command execution;
 there is no stale image-file merge. Real container cleanup removes only recorded
 IDs and confirms absence before confined host-snapshot deletion. Safe-retention

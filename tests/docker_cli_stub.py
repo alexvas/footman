@@ -41,12 +41,24 @@ def main():
             ),
             None,
         )
-    unexpected = "expected_argv" in scenario and argv != scenario["expected_argv"]
+    expected = scenario.get("expected_argv")
+    copying = argv[:2] == ["cp", "-"]
+    unexpected = expected is not None and argv != expected
+    archive = {}
+    if copying and not unexpected:
+        if scenario.get("observe_copy_stdin"):
+            from tests.docker_copy_observation import observe_copy_stdin
+
+            archive["archive"] = observe_copy_stdin()
+        else:
+            while sys.stdin.buffer.read(65536):
+                pass
     status = 97 if unexpected else scenario["status"]
     write_bytes(
         scenario["record"],
         json.dumps(
             {"argv": argv, "container_id": identity}
+            | archive
             | (
                 {
                     "status": status,

@@ -30,7 +30,14 @@ from footman.filesystem.descriptors import (
 )
 from footman.filesystem.operations import PosixDescriptorOps
 from footman.process import FailureKind, OwnedProcess, ProcessStream, StreamOutcome
+from footman.snapshot_archive import ArchiveSink, checked_acquisition_ops, write_archive
 from footman.snapshot_storage import SnapshotBindingError, SnapshotRootBinding
+
+# Authorization signals verification is complete and supplies the sink, or
+# returns None when dispatch abandons the handoff.
+type ArchiveProducer = Callable[
+    [Callable[[], ArchiveSink | None], Callable[[], None]], None
+]
 
 _RUN_ID = re.compile(r"[0-7][0123456789abcdefghjkmnpqrstvwxyz]{25}\Z")
 _PRIVATE_INDEX = ".footman-index"
@@ -194,7 +201,7 @@ class SnapshotReservation:
         self._tree: CapturedTree | None = None
         self._captured = False
         self._exported = False
-        self._export_complete = False
+        self._copy_binding: tuple[Path, int, int] | None = None
         self._closed = False
         self._removal_attempted = False
         self._removal_deadline: float | None = None
@@ -719,21 +726,66 @@ class SnapshotReservation:
             self._leaf()
             return stat.st_dev, stat.st_ino
 
-    def copy_source(self) -> Path:
-        """Borrow the validated canonical source only after complete export."""
+    def copy_source_path(self) -> Path:
+        """Read the completed export's binding without filesystem operations."""
         with self._lock:
             if not self.path.is_absolute():
                 raise SnapshotError("copy source must be an absolute path")
             if "\x00" in str(self.path):
                 raise SnapshotError("copy source contains NUL")
-            self._leaf()
-            if not self._export_complete:
+            if self._closed or self._root is None:
+                raise RuntimeError("snapshot reservation is not live")
+            if self._copy_binding is None:
                 raise SnapshotError(
                     "copy requires a successfully completed staged export"
                 )
-            if self.path.resolve(strict=True) != self.path:
-                raise SnapshotError("copy source canonical identity changed")
+            if self._copy_binding[0] != self.path:
+                raise SnapshotError("snapshot source identity changed")
             return self.path
+
+    def copy_source(self) -> Path:
+        """Validate the live canonical source for a synchronous observation."""
+        with self._lock:
+            source = self.copy_source_path()
+            self._leaf()
+            if source.resolve(strict=True) != source:
+                raise SnapshotError("copy source canonical identity changed")
+            return source
+
+    def prepare_copy_archive(self, expected_path: Path) -> ArchiveProducer:
+        """Bind the export before handoff; producer work borrows no reservation."""
+        with self._lock:
+            source = self.copy_source_path()
+            if source != expected_path:
+                raise SnapshotError("snapshot source identity changed")
+            ops = self._ops
+            assert self._copy_binding is not None
+            _, device, inode = self._copy_binding
+
+        def produce(
+            authorize: Callable[[], ArchiveSink | None],
+            check_deadline: Callable[[], None],
+        ) -> None:
+            # No verification borrows a live reservation descriptor or lock.
+            # Keep this same independently owned descriptor through handoff.
+            check_deadline()
+            if source.resolve(strict=True) != source:
+                raise SnapshotError("snapshot source canonical identity changed")
+            acquisition = checked_acquisition_ops(ops, check_deadline)
+            check_deadline()
+            with DirectoryDescriptor.open_secure_path(
+                acquisition, source, label="snapshot transfer"
+            ) as transfer:
+                check_deadline()
+                actual = ops.fstat(transfer.fd)
+                check_deadline()
+                if (actual.st_dev, actual.st_ino) != (device, inode):
+                    raise SnapshotError("snapshot source identity changed")
+                deliver = authorize()
+                if deliver is not None:
+                    write_archive(ops, transfer, deliver, check_deadline)
+
+        return produce
 
     def export(self, tree: CapturedTree) -> None:
         with self._lock:
@@ -787,7 +839,8 @@ class SnapshotReservation:
                     )
             except DescriptorError as error:
                 raise SnapshotError("unsafe snapshot export directory") from error
-            self._export_complete = True
+            info = self._ops.fstat(root.fd)
+            self._copy_binding = self.path, info.st_dev, info.st_ino
 
 
 def reopen_snapshot(

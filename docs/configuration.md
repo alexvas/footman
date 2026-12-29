@@ -142,17 +142,33 @@ without -p, then copies the complete exported staged snapshot contents:
 
 ```text
 docker exec -u root <id> mkdir -- <destination>
-docker cp <canonical-host-snapshot>/. <id>:<destination>/
+docker cp - <id>:<destination>/
 docker exec -u <user> -w <destination>/<relative-cwd> <id> <command-argv...>
 ```
 
-Missing parent or existing destination fails mkdir and prevents copy/command
-execution; partial/failing copy likewise prevents command execution, preserving
-the known ID for applicable cleanup. No launch/copy retry or stale-tree merge.
-The source is the staged export, never the workdir; `/.` avoids an extra run-ID
-nesting level. Absolute paths containing spaces, colons and newlines remain
-literal argv; NUL/non-absolute paths and unresolvable host-source identities
-fail explicitly. The Docker CLI connection transfers bytes; the daemon need not
+The sequence is `mkdir` → bounded source verification → Docker copy launch →
+archive delivery → stdin EOF → successful Docker exit → configured exec.
+After `mkdir`, a tracked worker resolves the source, independently opens the
+staged directory and verifies its device/inode against the completed export.
+Only then does Footman launch `docker cp` and authorize delivery using the same
+verified directory. Missing parent, existing destination, or failed verification
+prevents both copy and configured exec. A copy launch failure releases the held
+capability without starting archive production.
+
+Verification, delivery and successful copy exit share the absolute execution
+deadline. The worker checks it before starting new archive filesystem work,
+including continuation of short reads and archive finalization. There is no
+retry or stale-tree merge. The `cp` record distinguishes archive production or
+stdin delivery errors from Docker status and diagnostics. The known ID remains
+subject to cleanup. A blocked lookup or read can outlive result publication;
+Footman retains the snapshot and holds admission until the original owners
+settle. Once the blocked call returns after expiry, the worker unwinds without
+starting new filesystem work. Settlement does not rewrite the report or delete
+the retained snapshot.
+Footman streams an archive of the verified staged export, never the workdir,
+without adding an enclosing run-ID directory. Spaces, colons and newlines in
+absolute paths are handled literally; NUL/non-absolute paths and unresolvable
+host-source identities fail explicitly. The Docker CLI connection transfers bytes; the daemon need not
 access the host snapshot path. Actual local/remote Docker environment support,
 byte/mode/symlink preservation and fresh-destination semantics remain subject to
 real-Docker host acceptance, not established by a scripted development CLI.
@@ -160,7 +176,8 @@ Follow the [operator-only host protocol](testing.md#operator-only-host-acceptanc
 for the single manual command and exact-path evidence handoff; documented
 Docker-free controls are not observations that these host semantics passed.
 
-Root mkdir and ordinary docker cp produce root-owned destination/copy entries.
+Root mkdir creates the destination, and the streamed tar explicitly assigns
+numeric container UID/GID `0:0` to copied entries without changing the host export.
 A non-root configured user needs traversal/read/execute permissions and whatever
 command-specific write access it requires. The operator/image or an explicitly
 configured command wrapper supplies suitable permissions. Root ownership alone

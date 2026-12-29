@@ -451,7 +451,16 @@ def exercise_invalid_request(root, tmp, arguments):
 
 
 def install_docker(
-    w, *, failure="command", status=0, delay=0, release_gates=None, store=None
+    w,
+    *,
+    failure="command",
+    status=0,
+    delay=0,
+    release_gates=None,
+    store=None,
+    observe_copy_stdin=False,
+    copy_prefix=None,
+    copy_fault=None,
 ):
     if store is None:
         store = w["tmp"] / "docker-store"
@@ -473,6 +482,9 @@ def install_docker(
                 "status": status,
                 "delay": delay,
                 "release_gates": release_gates or {},
+                "observe_copy_stdin": observe_copy_stdin,
+                "copy_prefix": str(copy_prefix) if copy_prefix is not None else None,
+                "copy_fault": copy_fault,
                 "store": str(store) if store is not None else None,
             }
         ),

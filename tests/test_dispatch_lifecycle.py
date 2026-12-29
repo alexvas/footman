@@ -2,6 +2,7 @@
 
 import os
 import threading
+import time
 
 import pytest
 
@@ -120,6 +121,7 @@ def test_dev_survivor_removal_order(tmp_path, source):
     directory = tmp_path / "stub"
     directory.mkdir()
     sequence = DockerSequence(directory, script)
+    copy_deadlines = []
 
     def launch(argv, **kwargs):
         if list(argv) == script[0]["argv"]:
@@ -127,6 +129,13 @@ def test_dev_survivor_removal_order(tmp_path, source):
             # budget, without spending logical policy time.
             threading.Event().wait(0.5)
         if list(argv) == script[3]["argv"]:
+            # Observe the absolute policy deadline, then translate clock frames
+            # before the real child starts. This does not renew its allowance.
+            deadline = kwargs["deadline_monotonic"]
+            copy_deadlines.append(deadline)
+            kwargs["deadline_monotonic"] = time.monotonic() + (
+                deadline - clock.monotonic()
+            )
             clock.advance(9.6, label="copy admission before exec")
         return sequence.launch(argv, **kwargs)
 
@@ -135,12 +144,12 @@ def test_dev_survivor_removal_order(tmp_path, source):
             config(timeout_seconds=10, cleanup_grace_seconds=2), source, launch=launch
         )
         run.execute(lambda *_: None, lambda *_: None)
-    assert [options["deadline_seconds"] for _, options in sequence.parameters[:4]] == [
-        10,
+    assert [options["deadline_seconds"] for _, options in sequence.parameters[:3]] == [
         10,
         10,
         10,
     ]
+    assert copy_deadlines == [10]
     assert sequence.parameters[4][1]["deadline_seconds"] == pytest.approx(0.4)
     assert [(entry.seconds, entry.label) for entry in clock.journal()] == [
         (9.6, "copy admission before exec")

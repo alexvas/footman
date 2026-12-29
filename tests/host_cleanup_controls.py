@@ -100,6 +100,13 @@ class DockerBoundary:
                 if selected is not None and selected is not exc:
                     raise selected
 
+            def write_stdin(self, data, *, timeout_seconds):
+                assert kwargs["stdin_mode"] == "pipe"
+                return len(data)
+
+            def close_stdin(self, *, timeout_seconds):
+                assert kwargs["stdin_mode"] == "pipe"
+
             def stream(self, chunk, *, on_stream_end):
                 self.collections += 1
                 if boundary.fail in {"operation-close", "interruption-close"}:

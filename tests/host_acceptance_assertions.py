@@ -139,7 +139,7 @@ def verify_copy(manifest, destination):
             == [
                 "docker",
                 "cp",
-                manifest["snapshot"]["path"] + "/.",
+                "-",
                 identity + ":" + destination + "/",
             ],
             "contents copy identity mismatch",

@@ -1,6 +1,7 @@
 """Execution argv, retained stream bytes and staged-source copy contracts."""
 
 import os
+import stat
 
 import pytest
 
@@ -21,7 +22,13 @@ def test_dev_exec_image_and_wrapper_argv(tmp_path, source, executable):
     assert run.config.image_id == "d9e853e87e55"
     assert len(sequence.calls()) == 5
     assert all(p[1]["capture_limit"] == 0 for p in sequence.parameters)
-    deadlines = [p[1]["deadline_seconds"] for p in sequence.parameters]
+    deadlines = [
+        options["deadline_seconds"]
+        for _, options in sequence.parameters
+        if "deadline_seconds" in options
+    ]
+    assert len(deadlines) == 4
+    assert sequence.parameters[3][1]["deadline_monotonic"] == run._deadline
     assert all(a > b for a, b in zip(deadlines, deadlines[1:], strict=False))
     assert (
         sum(p[1]["grace_seconds"] for p in sequence.parameters)
@@ -80,12 +87,32 @@ def test_dev_snapshot_copy_identity(tmp_path, source):
     assert (source.path / "link").is_symlink()
     assert os.readlink(source.path / "link") == "payload"
     assert not (source.path / ".git").exists()
-    run, sequence, _, _ = dispatch(tmp_path, source)
+
+    def host_metadata():
+        return {
+            path.relative_to(source.path): (
+                info.st_uid,
+                info.st_gid,
+                stat.S_IMODE(info.st_mode),
+            )
+            for path in (source.path, *source.path.iterdir())
+            for info in (path.lstat(),)
+        }
+
+    before = host_metadata()
+    script = steps(source)
+    script[3]["observe_copy_stdin"] = True
+    run, sequence, _, _ = dispatch(tmp_path, source, script=script)
+    assert host_metadata() == before
+    assert all(
+        (entry["uid"], entry["gid"]) == (0, 0)
+        for entry in sequence.calls()[3]["archive"]
+    )
     assert [op.name for op in run.infrastructure_operations] == [
         "inspect",
         "mkdir",
         "cp",
     ]
     assert all(op.result.returncode == 0 for op in run.infrastructure_operations)
-    assert sequence.calls()[3]["argv"][1] == str(source.path) + "/."
+    assert sequence.calls()[3]["argv"][1] == "-"
     assert all(call["container_id"] == ID for call in sequence.calls())

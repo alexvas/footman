@@ -1,5 +1,6 @@
 """Docker-free integrated acceptance; stub observations are not Docker proofs."""
 
+import base64
 import json
 import os
 import subprocess
@@ -1685,12 +1686,16 @@ def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status):
     provenance.write(repo.path / "wrapper", b"#!/bin/sh\nexit 0\n")
     os.chmod(repo.path / "wrapper", 0o755)
     os.symlink("payload", repo.path / "internal-link")
-    repo.git("add", "payload", "wrapper", "internal-link")
+    (repo.path / "nested").mkdir()
+    write_bytes(repo.path / "nested" / "line\nbreak", b"nested staged bytes\n")
+    repo.git("add", "payload", "wrapper", "internal-link", "nested")
     tree = repo.git("write-tree").stdout.decode().strip()
     write_bytes(repo.path / "payload", b"unstaged before capture\n")
     provenance.write(repo.path / "untracked", b"not an input\n")
     initial = repo.identity()
-    records = service.install_docker(world, status=status, delay=1)
+    records = service.install_docker(
+        world, status=status, delay=1, observe_copy_stdin=True
+    )
     ownership = tmp_path / "ownership-observation"
     ownership.mkdir()
     world["env"]["FOOTMAN_BOOTSTRAP_TEST_OWNERSHIP_OBSERVATION"] = str(ownership)
@@ -1714,8 +1719,14 @@ def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status):
                             break
                         await anyio.sleep(0.01)
                 repo.assert_unchanged(initial)
-                copy = next(call for call in calls if call["operation"] == "copy")
-                source = Path(copy["argv"][1].removesuffix("/."))
+                [owner_path] = ownership.glob("*-owner.json")
+                owner = provenance.load(owner_path)
+                root = tmp_path / "snapshots"
+                assert Path(owner["snapshot_root"]) == root
+                source = root / owner["snapshot_name"]
+                assert source.resolve(strict=True).parent == root.resolve(strict=True)
+                info = source.stat()
+                assert (info.st_dev, info.st_ino) == (owner["device"], owner["inode"])
                 assert (
                     provenance.read(source / "payload")
                     == b"staged acceptance\x00\xff\n"
@@ -1783,11 +1794,6 @@ def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status):
         "confirm",
     ]
     assert calls[7]["argv"] == expected_argv
-    assert calls[6]["argv"] == [
-        "cp",
-        str(observed["source"]) + "/.",
-        identity + ":/workspace/source/",
-    ]
     evidence = provenance.load(ownership / f"{manifest['run_id']}-owner.json")
     assert evidence["snapshot_name"] == manifest["run_id"]
     assert calls[2]["argv"] == [
@@ -1823,6 +1829,39 @@ def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status):
     retained = provenance.load(tmp_path / "verified-set.json")
     assert retained["context"] == "development"
     assert retained["wheel_sha256"] is None
+
+    archive = calls[6].get("archive")
+    assert archive is not None, "copy did not deliver a complete stdin archive"
+    assert calls[6]["argv"] == ["cp", "-", identity + ":/workspace/source/"]
+    [copy] = [op for op in manifest["infrastructure_operations"] if op["name"] == "cp"]
+    assert copy["argv"] == ["docker", *calls[6]["argv"]]
+    assert copy["return_code"] == 0 and copy["failure"] is None
+    entries = {entry["name"].removeprefix("./"): entry for entry in archive}
+    assert len(entries) == len(archive)
+    assert set(entries) == {
+        ".",
+        "payload",
+        "wrapper",
+        "internal-link",
+        "nested",
+        "nested/line\nbreak",
+    }
+    assert all((entry["uid"], entry["gid"]) == (0, 0) for entry in archive)
+    assert (
+        base64.b64decode(entries["payload"]["data"]) == b"staged acceptance\x00\xff\n"
+    )
+    assert base64.b64decode(entries["wrapper"]["data"]) == b"#!/bin/sh\nexit 0\n"
+    assert entries["payload"]["mode"] == 0o644
+    assert entries["wrapper"]["mode"] == 0o755
+    assert entries["nested"]["type"] == "5"
+    assert entries["nested"]["mode"] == 0o700
+    assert (
+        base64.b64decode(entries["nested/line\nbreak"]["data"])
+        == b"nested staged bytes\n"
+    )
+    assert entries["nested/line\nbreak"]["mode"] == 0o644
+    assert entries["internal-link"]["type"] == "2"
+    assert entries["internal-link"]["link"] == "payload"
 
 
 @pytest.mark.parametrize("kind", ["esrch", "permission", "interruption"])

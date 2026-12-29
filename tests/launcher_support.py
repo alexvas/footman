@@ -36,6 +36,7 @@ class DockerSequence:
             "container_id": step.get("container_id"),
             "record": str(record),
             "expected_argv": step["argv"][1:],
+            "observe_copy_stdin": step.get("observe_copy_stdin", False),
         }
         options = dict(kwargs.get("popen_kwargs") or {})
         environment = dict(os.environ if options.get("env") is None else options["env"])
@@ -68,7 +69,7 @@ class DockerSequence:
             if call["argv"] != argv[1:]:
                 raise AssertionError("unexpected child argv")
             if call["stdin_eof"] is not True:
-                raise AssertionError("every helper must receive closed stdin")
+                raise AssertionError("every helper must observe stdin EOF")
 
     def assert_settled(self):
         """Require completion and strict records, not operation success.

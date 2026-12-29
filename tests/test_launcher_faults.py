@@ -1,9 +1,12 @@
 """Adapter failure handoff and once-only collection, without raw child authority."""
 
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
+from footman.filesystem.operations import PosixDescriptorOps
 from footman.process import (
     FailureInfo,
     FailureKind,
@@ -13,7 +16,15 @@ from footman.process import (
     ProcessStream,
     StreamOutcome,
 )
-from tests.launcher_case_support import ID, IMAGE, api, config
+from tests.launcher_case_support import ID, IMAGE, api, config, source
+
+__all__ = ["source"]
+
+
+def _produce(verify, checkpoint):
+    deliver = verify()
+    if deliver is not None:
+        deliver(b"archive stand-in")
 
 
 class PreparedOwner:
@@ -37,6 +48,13 @@ class PreparedOwner:
 
     def wait_cleanup(self, timeout):
         return self.cleanup_status
+
+    def write_stdin(self, data, *, timeout_seconds):
+        assert timeout_seconds > 0
+        return len(data)
+
+    def close_stdin(self, *, timeout_seconds):
+        assert timeout_seconds > 0
 
     def stream(self, chunk, *, on_stream_end):
         self.collections += 1
@@ -99,7 +117,8 @@ def test_each_child_failure_retains_owner_and_primary(stage, kind):
 
     snapshot = SimpleNamespace(
         path=__import__("pathlib").Path("/snapshot"),
-        copy_source=lambda: __import__("pathlib").Path("/snapshot"),
+        copy_source_path=lambda: __import__("pathlib").Path("/snapshot"),
+        prepare_copy_archive=lambda _path: _produce,
     )
     run = module.ContainerExecution(config(), snapshot, launch=launch)
     if kind == "operation-close":
@@ -138,9 +157,13 @@ def test_each_child_failure_retains_owner_and_primary(stage, kind):
     assert len(owners) == stage + 1
     assert run.processes == owners
     assert all(p.collections == 1 and p.exits == 1 for p in owners)
+    if stage >= 3:
+        assert run._copy_transfer.wait(1)
     for _ in range(2):
         statuses = run.cleanup_status
-        assert len(statuses) == len(owners)
+        assert len(statuses) == len(owners) + (stage >= 3)
+        if stage >= 3:
+            assert statuses[-1].complete and not statuses[-1].failures
     assert all(p.collections == 1 and p.exits == 1 for p in owners)
 
 
@@ -201,7 +224,7 @@ def test_unsupported_source_prevents_acquisition():
     for path in (Path("relative"), Path("/missing-source")):
         snapshot = SimpleNamespace(
             path=path,
-            copy_source=lambda: (_ for _ in ()).throw(
+            copy_source_path=lambda: (_ for _ in ()).throw(
                 ValueError("invalid snapshot source")
             ),
         )
@@ -283,7 +306,10 @@ def test_rejected_command_retains_returned_result(monkeypatch, status, failure):
         if failure == "sink" and len(launched) == 5:
             raise error
 
-    snapshot = SimpleNamespace(copy_source=lambda: "/snapshot")
+    snapshot = SimpleNamespace(
+        copy_source_path=lambda: "/snapshot",
+        prepare_copy_archive=lambda _path: _produce,
+    )
     run = module.ContainerExecution(config(), snapshot, launch=launch)
     # Intentionally use the SAME sink for startup and command: invocation
     # identity must be explicit, never guessed from the sink or argv.
@@ -307,7 +333,8 @@ def test_rejected_command_retains_returned_result(monkeypatch, status, failure):
     assert run.command_result.timed_out == (failure == "timeout")
     assert run.command_result.lifecycle.complete == (failure != "incomplete")
     for _ in range(2):
-        assert len(run.cleanup_status) == 5
+        assert len(run.cleanup_status) == 6
+        assert run.cleanup_status[-1] == LifecycleResult(True)
         for owner in owners:
             owner.wait_cleanup(0)
     with pytest.raises(RuntimeError, match="already attempted"):
@@ -316,6 +343,176 @@ def test_rejected_command_retains_returned_result(monkeypatch, status, failure):
     assert run.command_result is returned
     assert launched == owners
     assert all(owner.collections == 1 and owner.exits == 1 for owner in owners)
+
+
+@pytest.mark.parametrize("primary", [None, OSError("source read"), KeyboardInterrupt()])
+def test_copy_production_and_eof_error_precedence(primary):
+    module = api()
+    failure = OSError("stdin close")
+    calls = []
+
+    class Owner(PreparedOwner):
+        def close_stdin(self, *, timeout_seconds):
+            assert timeout_seconds > 0
+            calls.append("close")
+            raise failure
+
+    def produce(authorize, checkpoint):
+        deliver = authorize()
+        assert deliver is not None
+        if primary is not None:
+            raise primary
+        deliver(b"archive stand-in")
+
+    run = module.ContainerExecution(config(), SimpleNamespace())
+    transfer = module._CopyTransfer(lambda _: None)
+    transfer.authorize_delivery(Owner())
+    with pytest.raises(BaseException) as caught:
+        run._feed_copy(transfer, produce)
+    if isinstance(primary, KeyboardInterrupt):
+        assert caught.value is primary
+    else:
+        assert caught.value.__cause__ is (primary if primary is not None else failure)
+        expected = "archive production" if primary is not None else "stdin delivery"
+        assert expected in str(caught.value)
+    assert calls == ["close"]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_copy_start_failure_never_hands_off_source(monkeypatch, interrupted):
+    module = api()
+    produced = []
+    transfer = module._CopyTransfer(lambda _: produced.append(True))
+    original = transfer._thread.start
+    error = KeyboardInterrupt() if interrupted else RuntimeError("thread unavailable")
+
+    def start():
+        if interrupted:
+            original()
+        raise error
+
+    monkeypatch.setattr(transfer._thread, "start", start)
+    with pytest.raises(type(error)) as caught:
+        transfer.start()
+    assert caught.value is error
+    with pytest.raises(RuntimeError, match="already attempted"):
+        transfer.start()
+    if interrupted:
+        transfer._thread.join(1)
+        assert not transfer._thread.is_alive()
+    for _ in range(2):
+        assert transfer.cleanup_status.complete
+        [failure] = transfer.cleanup_status.failures
+        assert failure.error is error
+    assert produced == []
+
+
+@pytest.mark.parametrize(
+    "fault", ["launch", "interrupt", "expired", "expired-in-launch"]
+)
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_verified_source_is_released_without_delivery(
+    source, monkeypatch, fault, close_fails
+):
+    module = api()
+    error = (
+        KeyboardInterrupt("waiting for delivery authorization")
+        if fault == "interrupt"
+        else OSError("Docker launch failed")
+    )
+    close_error = OSError("verified source close failed")
+    opened = []
+    closed = []
+    filesystem_work = []
+    calls = []
+    real_open = PosixDescriptorOps.openat
+    real_close = PosixDescriptorOps.close
+    real_stat = PosixDescriptorOps.fstat
+    wait_ready = module._CopyTransfer.wait_ready
+
+    def openat(ops, parent, name, flags, mode=0):
+        fd = real_open(ops, parent, name, flags, mode)
+        if name == source.path.name:
+            opened.append(fd)
+        return fd
+
+    def close(ops, fd):
+        real_close(ops, fd)
+        if fd in opened:
+            closed.append(fd)
+            if close_fails:
+                raise close_error
+
+    def fstat(ops, fd):
+        if fd in opened and threading.current_thread().name == "footman-snapshot-copy":
+            filesystem_work.append(fd)
+        return real_stat(ops, fd)
+
+    def ready(transfer, timeout):
+        assert wait_ready(transfer, timeout)
+        assert opened and not closed
+        if fault == "interrupt":
+            raise error
+        if fault == "expired":
+            run._deadline = time.monotonic() - 1
+        return True
+
+    class CopyOwner(PreparedOwner):
+        def write_stdin(self, *args, **kwargs):
+            pytest.fail("expired handoff wrote to stdin")
+
+    def launch(argv, **kwargs):
+        calls.append(argv[1])
+        if argv[1] == "cp":
+            assert opened and not closed
+            assert run._copy_transfer is not None
+            assert not run._copy_transfer.cleanup_status.complete
+            if fault == "launch":
+                raise error
+            assert fault == "expired-in-launch"
+            run._deadline = time.monotonic() - 1
+            return CopyOwner()
+        owner = PreparedOwner()
+        if argv[1] == "run":
+            owner.chunks = (ID + "\n").encode()
+        elif argv[1] == "container":
+            owner.chunks = f"{ID}|running|{IMAGE}".encode()
+        return owner
+
+    monkeypatch.setattr(PosixDescriptorOps, "openat", openat)
+    monkeypatch.setattr(PosixDescriptorOps, "fstat", fstat)
+    monkeypatch.setattr(PosixDescriptorOps, "close", close)
+    monkeypatch.setattr(module._CopyTransfer, "wait_ready", ready)
+    run = module.ContainerExecution(config(), source, launch=launch)
+    expected_type = (
+        module.ContainerError if fault.startswith("expired") else type(error)
+    )
+    with pytest.raises(expected_type) as caught:
+        run.execute(lambda *args: None, lambda *args: None)
+    if fault.startswith("expired"):
+        assert "deadline exhausted" in str(caught.value)
+    else:
+        assert caught.value is error
+    assert calls == ["run", "container", "exec"] + (
+        ["cp"] if fault in {"launch", "expired-in-launch"} else []
+    )
+    assert (
+        run.container_id == ID and run.command_result is None and not run.command_argv
+    )
+    transfer = run._copy_transfer
+    assert transfer is not None and transfer.wait(4)
+    for _ in range(2):
+        assert run.cleanup_status[-1].complete
+        if close_fails:
+            [failure] = run.cleanup_status[-1].failures
+            assert isinstance(failure.error, module._CopyFailure)
+            assert failure.error.__cause__ is close_error
+        else:
+            assert not run.cleanup_status[-1].failures
+        assert len(opened) == 1 and closed == opened
+        assert (
+            filesystem_work == opened * 2
+        )  # adoption and binding check, no archive traversal
 
 
 def test_command_collection_without_result_retains_none():
@@ -335,7 +532,10 @@ def test_command_collection_without_result_retains_none():
 
     run = module.ContainerExecution(
         config(),
-        SimpleNamespace(copy_source=lambda: "/snapshot"),
+        SimpleNamespace(
+            copy_source_path=lambda: "/snapshot",
+            prepare_copy_archive=lambda _path: _produce,
+        ),
         launch=launch,
     )
     with pytest.raises(KeyboardInterrupt) as caught:
@@ -344,7 +544,8 @@ def test_command_collection_without_result_retains_none():
     assert run.failure is interruption
     assert run.command_result is None
     for _ in range(2):
-        assert len(run.cleanup_status) == 5
+        assert len(run.cleanup_status) == 6
+        assert run.cleanup_status[-1] == LifecycleResult(True)
         for owner in owners:
             owner.wait_cleanup(0)
     with pytest.raises(RuntimeError, match="already attempted"):

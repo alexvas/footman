@@ -9958,7 +9958,7 @@ def test_host_producer_success_pipeline_retains_separate_sessions(
                 operations["cp"]["argv"] = [
                     "docker",
                     "cp",
-                    manifest["snapshot"]["path"] + "/.",
+                    "-",
                     identity + ":" + destination + "/",
                 ]
                 value.update(paths, return_code=0, outcome="succeeded")

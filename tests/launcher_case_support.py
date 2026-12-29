@@ -93,7 +93,7 @@ def steps(source, cfg=None):
             "argv": [
                 "docker",
                 "cp",
-                str(source.path) + "/.",
+                "-",
                 ID + ":" + cfg.container_snapshot_directory + "/",
             ]
         },

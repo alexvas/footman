@@ -63,10 +63,41 @@ def main():
         if "mkdir" in argv
         else "command"
     )
-    record = Path(value["records"]) / f"{time.time_ns()}-{os.getpid()}.json"
     # Call records are ephemeral observations, not durable provenance. File and
     # directory fsync must not consume the native helper's cleanup allowance.
-    p.write_observation(record, p.canonical({"operation": operation, "argv": argv}))
+    observed = {"operation": operation, "argv": argv}
+    if argv[:2] == ["cp", "-"]:
+        # Fault tests observe invocation separately from the EOF-sequenced journal.
+        if value.get("copy_prefix") is not None:
+            started = Path(value["records"]).parent / f"copy-invoked-{os.getpid()}.json"
+            p.write_observation(started, p.canonical(observed))
+        if value.get("observe_copy_stdin"):
+            from tests.docker_copy_observation import observe_copy_stdin
+
+            observed["archive"] = observe_copy_stdin()
+        else:
+            fault = value.get("copy_fault")
+            marker = value.get("copy_prefix")
+            if marker is not None and not Path(marker).exists():
+                prefix = (
+                    b"not reading\n"
+                    if fault == "unread"
+                    else sys.stdin.buffer.read1(4096)
+                )
+                p.write_observation(Path(marker), prefix)
+            if fault == "unread":
+                release = Path(value["records"]).parent / "release-copy-read"
+                end = time.monotonic() + 20
+                while not release.exists():
+                    if time.monotonic() >= end:
+                        raise SystemExit("unread copy fixture release expired")
+                    time.sleep(0.01)
+            if fault != "early-exit":
+                while sys.stdin.buffer.read(65536):
+                    pass
+    # A copy record is sequenced at EOF, not when the child first started.
+    record = Path(value["records"]) / f"{time.time_ns()}-{os.getpid()}.json"
+    p.write_observation(record, p.canonical(observed))
     gate = value.get("release_gates", {}).get(operation)
     if gate is not None:
         release = Path(gate)

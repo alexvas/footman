@@ -19,16 +19,20 @@ from typing import Any
 from footman.configuration import RESOURCE_OWNER_LABEL, Configuration
 from footman.filesystem.cleanup import CleanupFailures
 from footman.process import (
+    FailureInfo,
     FailureKind,
+    FailurePhase,
     LifecycleResult,
     OwnedProcess,
     ProcessResult,
     ProcessStream,
+    StdinStateError,
+    StdinWriteError,
     StopPolicy,
     StopStage,
     StreamOutcome,
 )
-from footman.snapshot import SnapshotReservation
+from footman.snapshot import ArchiveProducer, SnapshotReservation
 
 _PREFIX_LIMIT = 4096
 _CONTAINER_ID = re.compile(rb"[0-9A-Fa-f]{64}")
@@ -39,6 +43,100 @@ type ChunkSink = Callable[[ProcessStream, bytes], None]
 
 class ContainerError(Exception):
     """Dispatch failed; retained adapter state supplies reconciliation identity."""
+
+
+class _CopyFailure(ContainerError):
+    def __init__(self, stage: str, error: Exception) -> None:
+        super().__init__(stage)
+        self.error = error
+
+    def __str__(self) -> str:
+        error = self.error
+        detail = error.cause if isinstance(error, StdinWriteError) else error
+        return f"cp {self.args[0]} failed: {detail}"
+
+
+class _CopyTransfer:
+    """One producer and its release path, observable after result publication."""
+
+    def __init__(self, produce: Callable[[_CopyTransfer], None]) -> None:
+        self._produce = produce
+        self._claim = threading.Lock()
+        self._started = threading.Event()
+        self._ready_or_settled = threading.Event()
+        self._delivery = threading.Event()
+        self._settled = threading.Event()
+        self._authorized = False
+        self._owner: OwnedProcess | None = None
+        self.failure: BaseException | None = None
+        self._thread = threading.Thread(
+            target=self._work, name="footman-snapshot-copy", daemon=True
+        )
+
+    def start(self) -> None:
+        if not self._claim.acquire(blocking=False):
+            raise RuntimeError("snapshot transfer already attempted")
+        try:
+            self._thread.start()
+            self._authorized = True
+        except BaseException as error:
+            # Even if start was interrupted after the OS created the thread,
+            # its gated entry cannot acquire a source or start writing.
+            self._authorized = False
+            self.failure = error
+            self._settled.set()
+            raise
+        finally:
+            self._started.set()
+
+    def _work(self) -> None:
+        self._started.wait()
+        if not self._authorized:
+            return
+        try:
+            self._produce(self)
+        except BaseException as error:  # noqa: BLE001 - publish producer failure after its owner releases
+            self.failure = error
+        finally:
+            self._settled.set()
+            self._ready_or_settled.set()
+
+    def await_delivery(self, remaining: Callable[[], float]) -> OwnedProcess | None:
+        timeout = remaining()
+        self._ready_or_settled.set()
+        delivered_or_cancelled = self._delivery.wait(timeout)
+        if not delivered_or_cancelled or self._owner is not None:
+            remaining()
+        return self._owner
+
+    def wait_ready(self, timeout: float) -> bool:
+        return self._ready_or_settled.wait(timeout)
+
+    def authorize_delivery(self, owner: OwnedProcess) -> None:
+        self._owner = owner
+        self._delivery.set()
+
+    def cancel_pending_delivery(self) -> None:
+        self._delivery.set()
+
+    def wait(self, timeout: float) -> bool:
+        return self._settled.wait(timeout)
+
+    @property
+    def cleanup_status(self) -> LifecycleResult:
+        if not self._settled.is_set():
+            return LifecycleResult(False)
+        error = self.failure
+        if error is None:
+            return LifecycleResult(True)
+        kind = (
+            FailureKind.ORDINARY
+            if isinstance(error, ContainerError)
+            else FailureKind.UNEXPECTED
+            if isinstance(error, Exception)
+            else FailureKind.INTERRUPTION
+        )
+        return LifecycleResult(True, (FailureInfo(error, kind, FailurePhase.ACTION),))
 
 
 @dataclass
@@ -186,6 +284,7 @@ class ContainerExecution:
         self.snapshot = snapshot
         self._launch = launch
         self.processes: list[OwnedProcess] = []
+        self._copy_transfer: _CopyTransfer | None = None
         self.container_id: str | None = None
         self.observed_image_id: str | None = None
         self.startup_result: ProcessResult | None = None
@@ -220,7 +319,9 @@ class ContainerExecution:
 
     @property
     def cleanup_status(self) -> tuple[LifecycleResult, ...]:
-        return tuple(owner.cleanup_status for owner in self.processes)
+        processes = tuple(owner.cleanup_status for owner in self.processes)
+        transfer = self._copy_transfer
+        return processes if transfer is None else (*processes, transfer.cleanup_status)
 
     def _remaining(self, operation_name: str) -> float:
         remaining = self._deadline - time.monotonic()
@@ -231,6 +332,55 @@ class ContainerExecution:
             )
         return remaining
 
+    def _feed_copy(self, transfer: _CopyTransfer, produce: ArchiveProducer) -> None:
+        owner: OwnedProcess | None = None
+
+        def remaining() -> float:
+            return self._remaining("cp archive")
+
+        def check_deadline() -> None:
+            remaining()
+
+        def authorize() -> Callable[[bytes], None] | None:
+            nonlocal owner
+            owner = transfer.await_delivery(remaining)
+            if owner is None:
+                return None
+            pipe = owner
+
+            def deliver(data: bytes) -> None:
+                try:
+                    pipe.write_stdin(
+                        data, timeout_seconds=self._remaining("cp delivery")
+                    )
+                except (
+                    ContainerError,
+                    StdinWriteError,
+                    StdinStateError,
+                    OSError,
+                ) as error:
+                    raise _CopyFailure("stdin delivery", error) from error
+
+            return deliver
+
+        def eof() -> None:
+            if owner is not None:
+                owner.close_stdin(timeout_seconds=self._remaining("cp EOF"))
+
+        try:
+            produce(authorize, check_deadline)
+        except BaseException as error:
+            failures = CleanupFailures(error)
+            failures.run(eof, ordinary=(ContainerError, StdinStateError, OSError))
+            failures.complete()
+            if isinstance(error, Exception) and not isinstance(error, _CopyFailure):
+                raise _CopyFailure("archive production", error) from error
+            raise
+        try:
+            eof()
+        except (ContainerError, StdinStateError, OSError) as error:
+            raise _CopyFailure("stdin delivery (EOF)", error) from error
+
     def _run(
         self,
         argv: tuple[str, ...],
@@ -239,6 +389,7 @@ class ContainerExecution:
         parser: _Record | None = None,
         operation: InfrastructureOperation | None = None,
         configured_command: bool = False,
+        copy_archive: ArchiveProducer | None = None,
         on_stream_end: Callable[[ProcessStream, StreamOutcome], None] | None = None,
     ) -> ProcessResult:
         collector = operation.collector if operation else InfrastructureCollector()
@@ -276,10 +427,24 @@ class ContainerExecution:
                 if sink_failure is None:
                     sink_failure = error
 
+        transfer = None
         try:
             remaining = self._remaining(operation_name)
             if operation is not None:
                 operation.started_at = _timestamp()
+            if copy_archive is not None:
+                transfer = _CopyTransfer(
+                    lambda worker: self._feed_copy(worker, copy_archive)
+                )
+                self._copy_transfer = transfer
+                transfer.start()
+                if not transfer.wait_ready(self._remaining("cp source verification")):
+                    self.deadline_expired = True
+                    raise ContainerError(
+                        "cp: source verification remained incomplete at the execution deadline"
+                    )
+                if transfer.failure is not None:
+                    raise transfer.failure
             action = self.command_cleanup_action if configured_command else None
             grace = self.local_grace_seconds
             policy = StopPolicy((), grace)
@@ -302,15 +467,37 @@ class ContainerExecution:
                 # An acquisition exception cannot in general prove that the
                 # child never ran. Only failures before this boundary can.
                 self.startup_submission_attempted = True
+            deadline = (
+                {"deadline_monotonic": self._deadline}
+                if copy_archive
+                else {"deadline_seconds": remaining}
+            )
+            if transfer is not None:
+                self._remaining("cp launch")
             with self._launch(
                 argv,
-                deadline_seconds=remaining,
+                **deadline,
                 grace_seconds=total,
                 stop_policy=policy,
                 capture_limit=0,
+                stdin_mode="pipe" if copy_archive else "closed",
             ) as owner:
                 self.processes.append(owner)
+                if transfer is not None:
+                    self._remaining("cp delivery handoff")
+                    transfer.authorize_delivery(owner)
                 result = owner.stream(chunk, on_stream_end=end)
+                if transfer is not None:
+                    assert operation is not None
+                    operation.result = result
+                    collector.finish(result)
+                    if not transfer.wait(max(0, self._deadline - time.monotonic())):
+                        self.deadline_expired = True
+                        raise ContainerError(
+                            "cp: archive production or stdin delivery remained incomplete at the execution deadline"
+                        )
+                    if transfer.failure is not None:
+                        raise transfer.failure
                 if configured_command:
                     # An observation, not a success claim: retain before owner
                     # exit or any sink/collector/lifecycle failure can raise.
@@ -362,6 +549,8 @@ class ContainerExecution:
                 operation.failure = error
             raise
         finally:
+            if transfer is not None:
+                transfer.cancel_pending_delivery()
             if operation is not None and operation.started_at is not None:
                 operation.ended_at = _timestamp()
 
@@ -413,7 +602,7 @@ class ContainerExecution:
             self._started = True
         parser = _Record()
         try:
-            source = self.snapshot.copy_source()
+            source = self.snapshot.copy_source_path()
             self.startup_argv = tuple(
                 self.config.image_id if arg == "{image_id}" else arg
                 for arg in self.config.container_start_argv
@@ -481,9 +670,6 @@ class ContainerExecution:
             if self.observer is not None:
                 self.observer()
             destination = self.config.container_snapshot_directory
-            # Revalidate the host capability at the transfer boundary too.
-            if self.snapshot.copy_source() != source:
-                raise ContainerError("snapshot source identity changed")
             for op, argv in (
                 (
                     mkdir,
@@ -503,14 +689,15 @@ class ContainerExecution:
                     (
                         "docker",
                         "cp",
-                        str(source) + "/.",
+                        "-",
                         identity + ":" + destination.rstrip("/") + "/",
                     ),
                 ),
             ):
-                if op is copy and self.snapshot.copy_source() != source:
-                    raise ContainerError("snapshot source identity changed")
-                result = self._run(argv, operation=op)
+                producer = (
+                    self.snapshot.prepare_copy_archive(source) if op is copy else None
+                )
+                result = self._run(argv, operation=op, copy_archive=producer)
                 if result.returncode != 0:
                     error = ContainerError(
                         f"{op.name} failed: return code {result.returncode}; configured command not started"

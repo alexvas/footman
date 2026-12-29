@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 from tests import mcp_provenance as p
+from tests.docker_copy_observation import observe_copy_stdin
 
 IMAGE = "sha256:" + "a" * 64
 
@@ -105,19 +106,19 @@ def main(directory, argv, *, observed_uid=0):
         selected, destination = target.split(":", 1)
         state = p.load(root / (selected + ".json"))
         p.require(
-            source.endswith("/.") and destination == state["destination"] + "/",
+            source == "-" and destination == state["destination"] + "/",
             "copy operands changed",
         )
-        source = Path(source[:-2])
+        entries = {entry["name"]: entry for entry in observe_copy_stdin()}
         changed = True
         state["copied"] = {
-            "payload": base64.b64encode(p.read(source / "payload")).decode(),
-            "binary": base64.b64encode(p.read(source / "binary")).decode(),
-            "payload_mode": (source / "payload").stat().st_mode & 0o777,
-            "wrapper_mode": (source / "probe-wrapper").stat().st_mode & 0o777,
-            "link": (source / "internal-link").is_symlink(),
-            "target": os.readlink(source / "internal-link"),
-            "wrapper": p.read(source / "probe-wrapper").decode(),
+            "payload": entries["./payload"]["data"],
+            "binary": entries["./binary"]["data"],
+            "payload_mode": entries["./payload"]["mode"],
+            "wrapper_mode": entries["./probe-wrapper"]["mode"],
+            "link": entries["./internal-link"]["type"] == "2",
+            "target": entries["./internal-link"]["link"],
+            "wrapper": base64.b64decode(entries["./probe-wrapper"]["data"]).decode(),
         }
     elif argv[:1] == ["exec"]:
         p.require(argv[1:3] == ["-u", "root"], "execution identity changed")

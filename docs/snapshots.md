@@ -155,8 +155,9 @@ The [Phase 4 suite](testing.md#phase-4-staged-snapshot-suite) uses real disposab
 Git repositories and filesystem resources without Docker. Its
 `test_dev_snapshot_mount_identity` is the historical export-only node name and
 proves staged-byte identity, not a mount. Phase 5's `dev_snapshot_copy_identity`
-checks this host export as the literal Docker copy source. Actual in-container
-copy visibility, bytes/modes/symlinks and execution remain real-Docker host
+checks the host export, and the launcher and MCP integration suites inspect its
+root-owned tar stream at the Docker CLI's stdin. Actual in-container copy
+visibility, bytes/modes/symlinks and execution remain real-Docker host
 acceptance obligations. The [operator-only host protocol](testing.md#operator-only-host-acceptance)
 describes the single manual command, independent wheel/input attribution and
 exact-path handoff; neither export tests nor Docker-free complete-profile

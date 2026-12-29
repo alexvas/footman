@@ -25,19 +25,26 @@ def test_helpers_cannot_read_live_parent_protocol_stdin(tmp_path):
     script = """
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from footman.container import ContainerExecution
+from footman.snapshot import reserve_snapshot
+from tests.dispatcher_harness import GitFixture
 from tests.launcher_support import DockerSequence
-from tests.launcher_case_support import config, steps
-source = SimpleNamespace(path=Path('/snapshot'), copy_source=lambda: Path('/snapshot'))
+from tests.launcher_case_support import RUN_ID, config, steps
 with TemporaryDirectory() as directory:
-    sequence = DockerSequence(Path(directory), steps(source))
-    run = ContainerExecution(config(), source, launch=sequence.launch)
-    run.execute(lambda *args: None, lambda *args: None)
-    sequence.assert_settled()
-    if len(sequence.calls()) != 5:
-        raise AssertionError('not every Docker helper executed')
-print('all five helpers received closed stdin')
+    root = Path(directory)
+    repo = GitFixture.create(root / 'repo')
+    with reserve_snapshot(root / 'snapshots', RUN_ID) as source:
+        source.export(source.capture(repo.path))
+        script = steps(source)
+        script[3]['observe_copy_stdin'] = True
+        sequence = DockerSequence(root, script)
+        run = ContainerExecution(config(), source, launch=sequence.launch)
+        run.execute(lambda *args: None, lambda *args: None)
+        sequence.assert_settled()
+        calls = sequence.calls()
+        assert len(calls) == 5 and all(call['stdin_eof'] for call in calls)
+        assert calls[3]['archive'] and calls[3]['argv'][1] == '-'
+print('no Docker helper received parent protocol stdin')
 """
     environment = dict(os.environ)
     environment.pop("PYTHONPATH", None)
@@ -51,7 +58,7 @@ print('all five helpers received closed stdin')
             timeout=30,
         )
         assert result.returncode == 0, result.stderr
-        assert result.stdout == b"all five helpers received closed stdin\n"
+        assert result.stdout == b"no Docker helper received parent protocol stdin\n"
         assert os.read(owner.fd, len(PAYLOAD)) == PAYLOAD
 
 
@@ -107,7 +114,7 @@ def test_startup_close_failure_preserves_attributable_identity():
     error = OSError("sole release failure")
     owner = PreparedOwner(error=error)
     owner.chunks = (ID + "\n").encode()
-    snapshot = SimpleNamespace(copy_source=lambda: "/snapshot")
+    snapshot = SimpleNamespace(copy_source_path=lambda: "/snapshot")
     run = module.ContainerExecution(config(), snapshot, launch=lambda *a, **kw: owner)
     with pytest.raises(OSError) as caught:
         run.execute(lambda *a: None, lambda *a: None)
@@ -141,7 +148,7 @@ def test_startup_sink_failure_does_not_stop_id_parser():
 
     run = module.ContainerExecution(
         config(),
-        SimpleNamespace(copy_source=lambda: "/snapshot"),
+        SimpleNamespace(copy_source_path=lambda: "/snapshot"),
         launch=lambda *a, **kw: SplitOwner(),
     )
     with pytest.raises(OSError) as caught:
@@ -151,7 +158,7 @@ def test_startup_sink_failure_does_not_stop_id_parser():
 
 
 @pytest.mark.sleepy
-def test_revalidate_source_after_mkdir_before_copy(tmp_path, source):
+def test_revalidate_source_after_mkdir_before_delivering_archive(tmp_path, source):
     module = api()
     seq = DockerSequence(tmp_path, steps(source))
     moved = source.path.with_name("moved")
@@ -170,11 +177,19 @@ def test_revalidate_source_after_mkdir_before_copy(tmp_path, source):
         return owner
 
     run = module.ContainerExecution(config(), source, launch=launch)
-    with pytest.raises(Exception, match="moved"):
+    with pytest.raises(
+        module.ContainerError, match="archive production.*No such file"
+    ) as caught:
         run.execute(lambda *a: None, lambda *a: None)
-    assert len(seq.calls()) == 3
+    assert isinstance(caught.value.__cause__, FileNotFoundError)
+    assert [call["argv"][0] for call in seq.calls()] == [
+        "run",
+        "container",
+        "exec",
+    ]
     assert run.container_id == ID
-    assert run.command_result is None
+    assert not run.command_argv and run.command_result is None
+    assert all(status.complete for status in run.cleanup_status)
     seq.assert_settled()
 
 

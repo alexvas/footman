@@ -159,16 +159,21 @@ def test_native_retained_run_orchestrates_cleanup_and_explicit_reconciliation(
         "container",
         "exec",
         "cp",
+        "exec",  # Named-root UID probe, not configured exec.
         "exec",
         "rm",
         "container",
     ]
     assert all(helper.collections == helper.exits == 1 for helper in boundary.helpers)
-    assert boundary.calls[3][1]["deadline_monotonic"] > 0
+    uid_argv, uid_kwargs = boundary.calls[4]
+    assert uid_argv == ["docker", "exec", "-u", "root", controls.ID, "id", "-u"]
+    assert boundary.calls[5][0][4:5] == ["-w"]
+    cutoff = boundary.calls[3][1]["deadline_monotonic"]
+    assert cutoff > 0 and uid_kwargs["deadline_monotonic"] == cutoff
     assert all(
         kwargs["deadline_seconds"] > 0
-        for argv, kwargs in boundary.calls
-        if argv[1] != "cp"
+        for index, (_, kwargs) in enumerate(boundary.calls)
+        if index not in (3, 4)
     )
     snapshot = record["snapshot"].witness["entries"]
     assert snapshot["payload"]["sha256"] != snapshot["binary"]["sha256"]
@@ -647,6 +652,24 @@ def test_cleanup_protocol_negative_controls_use_native_manifests(
         a.verify_cleanup_protocol(manifest)
     producer.finish()
     flow.finish()
+
+
+@pytest.mark.sleepy
+def test_timeout_verifier_accepts_authored_named_root_preparation(
+    tmp_path, monkeypatch
+):
+    from tests import host_acceptance_assertions as a
+    from tests import host_cleanup_controls as controls
+    from tests.host_preparation_controls import named_root_manifest
+
+    producer, flow, _, _ = controls.prepare(tmp_path, monkeypatch)
+    try:
+        record = producer.run("image", "timeout")
+        assert record["manifest"]["outcome"] == "timed_out"
+        a.verify_cleanup_protocol(named_root_manifest(record["manifest"]))
+    finally:
+        producer.finish()
+        flow.finish()
 
 
 @pytest.mark.parametrize("fail", [False, True])

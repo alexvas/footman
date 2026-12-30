@@ -16,6 +16,11 @@ listener, grant the agent Docker access, or repair or retry during measurement.
    that leaves a quiet interval longer than the ordinary client MCP request
    timer while fitting the execution budget; for a 60-second baseline, a
    90-second sleep with a 150-second execution allowance is one example.
+   Start from the [annotated TOML example](../examples/footman.toml) and keep
+   the measurement's TOML operator-owned. Use a fresh image-specific staging
+   destination (for example `/tmp/footman-staging` if `/tmp` is prepared and
+   the final directory is absent). When using the default `"root"`, confirm
+   the image can run the `id -u` probe before the timed command.
 2. **Launch and connect.** On the host run `scripts/start-footman "$deployment"
    "$config"` from the checked checkout, in the foreground, retaining stderr
    separately. In the agent container set `mcpServers.footman` in Pi's user

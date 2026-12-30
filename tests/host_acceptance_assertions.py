@@ -223,7 +223,7 @@ def verify_safe_retention(manifest, *, snapshot_present):
     )
 
 
-def _expected_infrastructure(manifest):
+def _expected_infrastructure(manifest, preparation):
     startup = manifest.get("startup", {}).get("argv", [])
     prefix = "--label=io.footman.resource-owner="
     labels = (
@@ -235,7 +235,7 @@ def _expected_infrastructure(manifest):
         if "--" in startup
         else []
     )
-    expected = ["inspect", "mkdir", "cp", "rm", "confirmation"]
+    expected = ["inspect", "mkdir", "cp", *preparation, "rm", "confirmation"]
     if labels:
         require(len(labels) == 1, "duplicate ownership label")
         proof = manifest["infrastructure_operations"][0]
@@ -258,7 +258,72 @@ def _expected_infrastructure(manifest):
     return expected
 
 
-def verify_cleanup_protocol(manifest):
+def _preparation_expectations(identity, user, uid, gid, destination):
+    """Use caller-authored effective IDs; None means an explicit bypass."""
+    if uid is None:
+        return {}
+    prefix = ["docker", "exec", "-u", user, identity, "id"]
+    expected = {"resolve-exec-uid": ([*prefix, "-u"], uid)}
+    if uid != 0:
+        require(
+            type(gid) is int and destination is not None,
+            "missing ownership expectation",
+        )
+        expected.update(
+            {
+                "resolve-exec-gid": ([*prefix, "-g"], gid),
+                "prepare-snapshot-ownership": (
+                    [
+                        "docker",
+                        "exec",
+                        "-u",
+                        "root",
+                        identity,
+                        "chown",
+                        "-h",
+                        "-R",
+                        "-P",
+                        "--",
+                        f"+{uid}:+{gid}",
+                        destination,
+                    ],
+                    None,
+                ),
+            }
+        )
+    return expected
+
+
+def _verify_preparation(operations, expected):
+    for op in operations:
+        if op["name"] not in expected:
+            continue
+        argv, effective_id = expected[op["name"]]
+        require(op["argv"] == argv, "preparation argv mismatch")
+        require(
+            op["state"] == "finished"
+            and op["started_at"]
+            and op["ended_at"]
+            and op["timed_out"] is False
+            and not op["parse_diagnostics"],
+            "preparation observation incomplete or unsuccessful",
+        )
+        if effective_id is not None:
+            stream = op["stdout"]
+            raw = base64.b64decode(stream["excerpt_base64"], validate=True)
+            digits = raw.removesuffix(b"\n")
+            require(
+                stream["truncated"] is False
+                and stream["observed_bytes"] == stream["retained_bytes"] == len(raw)
+                and re.fullmatch(rb"[0-9]+", digits) is not None
+                and (digits.lstrip(b"0") or b"0") == str(effective_id).encode(),
+                "preparation effective ID mismatch",
+            )
+
+
+def verify_cleanup_protocol(
+    manifest, *, user="root", expected_uid=0, expected_gid=None, destination=None
+):
     """Pin complete successful recorded-ID removal, not counts or inspect errors."""
     identity = manifest["container_id"]
     require(
@@ -266,10 +331,15 @@ def verify_cleanup_protocol(manifest):
         "invalid cleanup identity",
     )
     operations = manifest["infrastructure_operations"]
+    preparation = _preparation_expectations(
+        identity, user, expected_uid, expected_gid, destination
+    )
     require(
-        [op["name"] for op in operations] == _expected_infrastructure(manifest),
+        [op["name"] for op in operations]
+        == _expected_infrastructure(manifest, preparation),
         "cleanup operation order mismatch",
     )
+    _verify_preparation(operations, preparation)
     require(
         operations[-2]["argv"] == ["docker", "rm", "-f", identity],
         "cleanup removal identity mismatch",
@@ -363,6 +433,9 @@ def verify_run(
     snapshot_present,
     staged_bytes,
     expected_staged_bytes,
+    expected_uid=0,
+    expected_gid=None,
+    destination=None,
 ):
     """Verify a completed command and mandatory staged evidence at any status."""
     verify_expectation("staged_bytes", staged_bytes, expected_staged_bytes)
@@ -417,10 +490,15 @@ def verify_run(
     require(not cleanup["unresolved_resources"], "unresolved resources")
     require(snapshot_present is False, "snapshot still present")
     operations = manifest["infrastructure_operations"]
+    preparation = _preparation_expectations(
+        identity, user, expected_uid, expected_gid, destination
+    )
     require(
-        [op["name"] for op in operations] == _expected_infrastructure(manifest),
+        [op["name"] for op in operations]
+        == _expected_infrastructure(manifest, preparation),
         "infrastructure operation order mismatch",
     )
+    _verify_preparation(operations, preparation)
     removal = ["docker", "rm", "-f", identity]
     confirmation = [
         "docker",

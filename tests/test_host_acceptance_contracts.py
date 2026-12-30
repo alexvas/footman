@@ -1500,6 +1500,7 @@ def simulated_host_run(request, tmp_path_factory):
         "inspect",
         "mkdir",
         "copy",
+        "resolve-exec-uid",
         "command",
         "remove",
         "confirm",
@@ -1519,6 +1520,7 @@ def simulated_host_run(request, tmp_path_factory):
         "phase": phase,
         "command_argv": ["image-tool", "two words", "; $literal"],
         "user": "root",
+        "expected_uid": 0,
         "cwd": "/workspace/source",
         "configured_image": "d9e853e87e55",
         "expected_stdout": b"command stdout\x00\xff\n",
@@ -1537,6 +1539,15 @@ def test_host_assertions_accept_actual_mcp_stub_manifest_observations(
     verify_run(**simulated_host_run)
 
 
+def test_host_verifier_accepts_authored_named_root_preparation(simulated_host_run):
+    from tests.host_acceptance_assertions import verify_run
+    from tests.host_preparation_controls import named_root_manifest
+
+    value = dict(simulated_host_run)
+    value["manifest"] = named_root_manifest(value["manifest"])
+    verify_run(**value)
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -1547,6 +1558,11 @@ def test_host_assertions_accept_actual_mcp_stub_manifest_observations(
         "wrong-removal-id",
         "wrong-confirm-filter",
         "duplicate-cleanup",
+        "missing-preparation",
+        "reordered-preparation",
+        "invented-preparation",
+        "wrong-preparation-argv",
+        "wrong-effective-uid",
         "incomplete-stream",
         "visible-container",
         "snapshot-present",
@@ -1584,6 +1600,27 @@ def test_host_assertions_reject_controlled_observation_mismatches(
         operations[-1]["argv"][6] = "id=" + "b" * 64
     elif fault == "duplicate-cleanup":
         operations.append(copy.deepcopy(operations[-2]))
+    elif fault in {
+        "missing-preparation",
+        "reordered-preparation",
+        "invented-preparation",
+        "wrong-preparation-argv",
+        "wrong-effective-uid",
+    }:
+        index = next(
+            i for i, op in enumerate(operations) if op["name"] == "resolve-exec-uid"
+        )
+        probe = operations[index]
+        if fault == "missing-preparation":
+            operations.pop(index)
+        elif fault == "reordered-preparation":
+            operations.insert(index - 1, operations.pop(index))
+        elif fault == "invented-preparation":
+            operations.insert(index + 1, dict(probe, name="resolve-exec-gid"))
+        elif fault == "wrong-preparation-argv":
+            probe["argv"][3] = "wrong-user"
+        else:
+            probe["stdout"]["excerpt_base64"] = "MQo="  # 1\n
     elif fault == "incomplete-stream":
         operations[-1]["stdout"]["completeness_name"] = "READ_FAILED"
     elif fault == "visible-container":

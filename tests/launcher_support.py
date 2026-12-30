@@ -15,15 +15,23 @@ class DockerSequence:
         self.steps = steps
         self.owners = []
         self.parameters = []
+        self._cursor = 0
         self.lock = threading.Lock()
 
     def launch(self, argv, **kwargs):
         with self.lock:
             index = len(self.parameters)
             self.parameters.append((list(argv), kwargs.copy()))
-            if index >= len(self.steps):
+            while (
+                self._cursor < len(self.steps)
+                and self.steps[self._cursor].get("observe_if_called")
+                and list(argv) != self.steps[self._cursor]["argv"]
+            ):
+                self._cursor += 1
+            if self._cursor >= len(self.steps):
                 raise AssertionError("unexpected additional Docker invocation")
-            step = self.steps[index]
+            step = self.steps[self._cursor]
+            self._cursor += 1
             record = self.stub.executable.parent / f"sequence-{index}.json"
             self.stub.records.append(record)
         scenario = {

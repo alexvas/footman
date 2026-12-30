@@ -28,7 +28,17 @@ def _produce(verify, checkpoint):
 
 
 class PreparedOwner:
-    def __init__(self, *, error=None, complete=True, interrupt=None):
+    def __init__(
+        self,
+        *,
+        error=None,
+        complete=True,
+        interrupt=None,
+        code=0,
+        stdout_outcome=StreamOutcome.EOF,
+    ):
+        self.returncode = code
+        self.stdout_outcome = stdout_outcome
         self.error = error
         self.complete = complete
         self.interrupt = interrupt
@@ -59,7 +69,7 @@ class PreparedOwner:
     def stream(self, chunk, *, on_stream_end):
         self.collections += 1
         chunk(ProcessStream.STDOUT, self.chunks)
-        on_stream_end(ProcessStream.STDOUT, StreamOutcome.EOF)
+        on_stream_end(ProcessStream.STDOUT, self.stdout_outcome)
         on_stream_end(ProcessStream.STDERR, StreamOutcome.EOF)
         if self.interrupt:
             raise self.interrupt
@@ -78,10 +88,13 @@ class PreparedOwner:
         return ProcessResult(
             b"tail must not be used",
             b"tail",
-            0,
+            self.returncode,
             False,
             LifecycleResult(self.complete, failures),
-            tuple((s, StreamOutcome.EOF) for s in ProcessStream),
+            (
+                (ProcessStream.STDOUT, self.stdout_outcome),
+                (ProcessStream.STDERR, StreamOutcome.EOF),
+            ),
         )
 
 
@@ -165,6 +178,160 @@ def test_each_child_failure_retains_owner_and_primary(stage, kind):
         if stage >= 3:
             assert statuses[-1].complete and not statuses[-1].failures
     assert all(p.collections == 1 and p.exits == 1 for p in owners)
+
+
+@pytest.mark.parametrize(
+    ("index", "fault"),
+    [
+        (0, "status-close"),
+        (1, "status-close"),
+        (2, "status-close"),
+        (0, "parse-close"),
+        (1, "parse-close"),
+        (2, "close"),
+        (2, "interrupt"),
+        (1, "incomplete"),
+        (0, "missing-eof"),
+        (0, "launch"),
+        (2, "launch"),
+        (0, "expired"),
+    ],
+)
+def test_preparation_failure_preserves_observations(source, index, fault):
+    from tests.clock_support import ManualClock, module_clock
+    from tests.launcher_case_support import steps
+
+    module = api()
+    cfg = config(user="worker:staff")
+    base = [(item["argv"], item.get("stdout", b"")) for item in steps(source, cfg)[:4]]
+    prep = [
+        (
+            "resolve-exec-uid",
+            ["docker", "exec", "-u", cfg.user, ID, "id", "-u"],
+            b"271\n",
+        ),
+        (
+            "resolve-exec-gid",
+            ["docker", "exec", "-u", cfg.user, ID, "id", "-g"],
+            b"392\n",
+        ),
+        (
+            "prepare-snapshot-ownership",
+            [
+                "docker",
+                "exec",
+                "-u",
+                "root",
+                ID,
+                "chown",
+                "-h",
+                "-R",
+                "-P",
+                "--",
+                "+271:+392",
+                cfg.container_snapshot_directory,
+            ],
+            b"",
+        ),
+    ]
+    target, target_argv, _ = prep[index]
+    close_error = OSError("ordinary pipe close failure")
+    launch_error = OSError("preparation could not launch")
+    interruption = KeyboardInterrupt("preparation collection interrupted")
+    script = base + [(argv, data) for _, argv, data in prep[: index + 1]]
+    owners, calls = [], []
+    clock = ManualClock()
+
+    def launch(argv, **kwargs):
+        step = len(calls)
+        calls.append(list(argv))
+        expected, stdout = script[step]
+        assert list(argv) == expected
+        if step >= len(base):
+            assert kwargs["deadline_monotonic"] == run._deadline
+            assert not kwargs["stop_policy"].stages
+            assert kwargs["stdin_mode"] == "closed"
+        selected = list(argv) == target_argv
+        if selected and fault == "launch":
+            raise launch_error
+        owner = PreparedOwner(
+            error=close_error
+            if selected and fault in {"status-close", "parse-close", "close"}
+            else None,
+            complete=not (selected and fault == "incomplete"),
+            interrupt=interruption if selected and fault == "interrupt" else None,
+            code=37
+            if selected and fault == "status-close"
+            else -2
+            if selected and fault == "interrupt"
+            else 0,
+            stdout_outcome=StreamOutcome.READ_FAILED
+            if selected and fault == "missing-eof"
+            else StreamOutcome.EOF,
+        )
+        owner.chunks = b"1\nextra\n" if selected and fault == "parse-close" else stdout
+        owners.append(owner)
+        return owner
+
+    with module_clock(module, clock):
+        run = module.ContainerExecution(cfg, source, launch=launch)
+        if fault == "expired":
+
+            def after_helper():
+                if len(calls) == len(base):
+                    clock.advance(cfg.timeout_seconds)
+
+            run.observer = after_helper
+        error_type = {
+            "launch": OSError,
+            "close": OSError,
+            "interrupt": KeyboardInterrupt,
+        }.get(fault, module.ContainerError)
+        with pytest.raises(error_type) as caught:
+            run.execute(
+                lambda *_: None, lambda *_: pytest.fail("configured exec reached")
+            )
+
+    attempted = 0 if fault == "expired" else index + 1
+    assert calls == [argv for argv, _ in script[: len(base) + attempted]]
+    assert len(owners) == len(calls) - int(fault == "launch")
+    assert run.processes == owners and run.container_id == ID and run.command_argv == ()
+    assert [op.name for op in run.infrastructure_operations[3:]] == [
+        name for name, _, _ in prep[:attempted]
+    ]
+    if fault == "expired":
+        assert run.deadline_expired and target in str(caught.value)
+    else:
+        operation = run.infrastructure_operations[-1]
+        assert (
+            operation.argv == tuple(target_argv) and operation.failure is caught.value
+        )
+        if fault == "launch":
+            assert caught.value is launch_error and operation.result is None
+        elif fault == "interrupt":
+            from footman.results import operation_record
+
+            assert caught.value is interruption
+            record = operation_record(operation)
+            assert record["return_code"] == -2 and record["signal"] == 2
+        else:
+            assert operation.result.returncode == (37 if fault == "status-close" else 0)
+    if fault in {"status-close", "parse-close"}:
+        assert target in str(caught.value)
+        assert (
+            "return code 37" if fault == "status-close" else "ASCII decimal ID"
+        ) in str(caught.value)
+        assert close_error in caught.value._transaction_secondary
+    if fault == "close":
+        assert caught.value is close_error
+    retained = run.cleanup_status
+    assert run.cleanup_status == retained and run.cleanup_status == retained
+    assert len(retained) == len(owners) + 1 and retained[-1].complete
+    if fault == "incomplete":
+        assert not retained[-2].complete
+        owners[-1].complete = True
+        assert run.cleanup_status[-2].complete
+    assert all(owner.collections == owner.exits == 1 for owner in owners)
 
 
 @pytest.mark.parametrize(

@@ -1033,7 +1033,7 @@ def test_relocated_managed_stop_during_accepted_work(
                     group.start_soon(invoke)
                     with anyio.fail_after(2):
                         while not any(
-                            row[:2] == ["exec", "-u"] and "mkdir" not in row
+                            row[:2] == ["exec", "-u"] and row[3:4] == ["-w"]
                             for row in calls()
                         ):
                             await anyio.sleep(0.025)
@@ -1679,8 +1679,9 @@ def test_acceptance_registration_and_documented_commands():
 @pytest.mark.parametrize("phase", [None, "review_2"])
 @pytest.mark.parametrize("status", [0, 7])
 @pytest.mark.sleepy
-def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status):
-    world = service.world(ROOT, tmp_path)
+@pytest.mark.parametrize("user", ["root", "worker:builders"])
+def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status, user):
+    world = service.world(ROOT, tmp_path, extra_fields={"user": user})
     repo = world["repo"]
     write_bytes(repo.path / "payload", b"staged acceptance\x00\xff\n")
     provenance.write(repo.path / "wrapper", b"#!/bin/sh\nexit 0\n")
@@ -1694,7 +1695,13 @@ def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status):
     provenance.write(repo.path / "untracked", b"not an input\n")
     initial = repo.identity()
     records = service.install_docker(
-        world, status=status, delay=1, observe_copy_stdin=True
+        world,
+        status=status,
+        delay=1,
+        observe_copy_stdin=True,
+        exec_uid_stdout="0\n" if user == "root" else "271\n",
+        exec_gid_stdout="392\n",
+        copy_prefix=tmp_path / "copy-prefix",
     )
     ownership = tmp_path / "ownership-observation"
     ownership.mkdir()
@@ -1762,7 +1769,7 @@ def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status):
         else [
             "exec",
             "-u",
-            "root",
+            user,
             "-w",
             "/workspace/source",
             identity,
@@ -1789,11 +1796,51 @@ def test_staged_fixture_real_mcp_manifest_flow(tmp_path, phase, status):
         "inspect",
         "mkdir",
         "copy",
+        "resolve-exec-uid",
+        *(["resolve-exec-gid", "prepare-snapshot-ownership"] if user != "root" else []),
         "command",
         "remove",
         "confirm",
     ]
-    assert calls[7]["argv"] == expected_argv
+    assert calls[-3]["argv"] == expected_argv
+    preparation = [["exec", "-u", user, identity, "id", "-u"]]
+    if user != "root":
+        preparation.extend(
+            [
+                ["exec", "-u", user, identity, "id", "-g"],
+                [
+                    "exec",
+                    "-u",
+                    "root",
+                    identity,
+                    "chown",
+                    "-h",
+                    "-R",
+                    "-P",
+                    "--",
+                    "+271:+392",
+                    "/workspace/source",
+                ],
+            ]
+        )
+    assert [call["argv"] for call in calls[7:-3]] == preparation
+    operations = manifest["infrastructure_operations"]
+    assert [operation["name"] for operation in operations] == [
+        "verify-ownership",
+        "inspect",
+        "mkdir",
+        "cp",
+        "resolve-exec-uid",
+        *(["resolve-exec-gid", "prepare-snapshot-ownership"] if user != "root" else []),
+        "rm",
+        "confirmation",
+    ]
+    for op, argv in zip(operations[4:-2], preparation, strict=True):
+        assert op["argv"] == ["docker", *argv]
+        assert op["return_code"] == 0 and op["failure"] is None
+        assert op["stdout"]["completeness_name"] == "EOF"
+    [copy_invocation] = tmp_path.glob("copy-invoked-*.json")
+    assert provenance.load(copy_invocation)["argv"] == calls[6]["argv"]
     evidence = provenance.load(ownership / f"{manifest['run_id']}-owner.json")
     assert evidence["snapshot_name"] == manifest["run_id"]
     assert calls[2]["argv"] == [

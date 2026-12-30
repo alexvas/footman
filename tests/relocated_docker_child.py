@@ -59,6 +59,8 @@ def main():
         if arguments[0] == "rm"
         else "confirm"
         if arguments[:2] == ["container", "ls"]
+        else "resolve-exec-uid"
+        if arguments[:2] == ["exec", "-u"] and arguments[4:] == ["id", "-u"]
         else "mkdir"
         if "mkdir" in arguments
         else "command"
@@ -128,6 +130,8 @@ def main():
         ).encode()
     elif operation == "inspect":
         output = (arguments[-1] + "|running|sha256:" + "b" * 64 + "\n").encode()
+    elif operation == "resolve-exec-uid":
+        output = b"0\n"
     elif operation == "command":
         output = b"relocated stdout\x00\xff\n"
     else:

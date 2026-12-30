@@ -36,13 +36,16 @@ container_start_argv = [
 # an incomplete transfer prevents exec and is never retried.
 # Ancestors must be directory-only and symlink-free, paths stable during transfer.
 # Root mkdir creates the destination; the archive sets copied UID/GID to 0:0.
-# A non-root user needs traversal/read/execute and command-specific write access.
-# Operator/image/explicit wrapper supplies permissions; no inferred chown/chmod.
-# Root ownership alone does not imply all non-root commands fail.
+# After a successful copy, Footman changes ownership of only the disposable
+# tree for a non-root user. Modes and link targets are unchanged; ancestor
+# traversal and permissions outside the destination remain operator-owned.
 container_snapshot_directory = "/workspace/source"
 # Relative, normalized inside the copied snapshot, not a host working path.
 working_directory = "."
-# Optional: defaults to root. Privileged staged code is NOT a security sandbox.
+# Optional: user = 1000 and user = "1000" use the same Docker identity.
+# A group override is also allowed, e.g. user = "dev:builders".
+# 0 or "0" skips identity probes; the default "root" is resolved with id -u.
+# Privileged staged code is NOT a security sandbox.
 user = "root"
 # Every element of both argv arrays must be nonempty and NUL-free at startup.
 # Literal argv; no shell parsing, rewriting, implicit flags or phase selection.

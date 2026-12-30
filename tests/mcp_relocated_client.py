@@ -351,7 +351,7 @@ def main():
                                     ]
                                 if any(
                                     item["argv"][:2] == ["exec", "-u"]
-                                    and "mkdir" not in item["argv"]
+                                    and item["argv"][3:4] == ["-w"]
                                     for item in seen
                                 ):
                                     break

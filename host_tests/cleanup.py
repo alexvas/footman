@@ -193,7 +193,7 @@ class CleanupFlow:
             "MCP timeout command status mismatch",
         )
         a.verify_copy(result["manifest"], scenario["destination"])
-        a.verify_cleanup_protocol(result["manifest"])
+        a.verify_cleanup_protocol(result["manifest"], user="root", expected_uid=0)
         a.require(
             not os.path.lexists(result["manifest"]["snapshot"]["path"]),
             "MCP timeout snapshot retained",
@@ -416,7 +416,7 @@ class CleanupFlow:
                 "cleanup run configuration/tree/exec attribution mismatch",
             )
             a.verify_copy(manifest, scenario["destination"])
-            a.verify_cleanup_protocol(manifest)
+            a.verify_cleanup_protocol(manifest, user="root", expected_uid=0)
             if fault is not None:
                 a.verify_safe_retention(
                     manifest, snapshot_present=os.path.lexists(expected)

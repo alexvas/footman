@@ -117,6 +117,8 @@ class DockerBoundary:
                     data = (ID + "\n").encode()
                 elif argv[1:3] == ["container", "inspect"]:
                     data = (ID + "|running|" + IMAGE + "\n").encode()
+                elif argv == ["docker", "exec", "-u", "root", ID, "id", "-u"]:
+                    data = b"0\n"
                 elif "-w" in argv:
                     data = (
                         p.canonical({"pid": 31, "start_ticks": "1234", "uid": 0})

@@ -125,16 +125,23 @@ def main(directory, argv, *, observed_uid=0):
         if argv[3] != "-w":
             selected, command = argv[3], argv[4:]
             state = p.load(root / (selected + ".json"))
-            p.require(command[:2] == ["mkdir", "--"], "unexpected preparation")
-            destination = command[2]
-            if destination == "/tmp" or destination.endswith("/source"):
-                status, stderr = (
-                    1,
-                    b"simulated mkdir: existing destination or missing parent\n",
+            if command == ["id", "-u"]:
+                p.require(
+                    state["active"] and state["copied"] is not None,
+                    "UID probe before copy",
                 )
+                stdout = b"0\n"
             else:
-                state["destination"] = destination
-                changed = True
+                p.require(command[:2] == ["mkdir", "--"], "unexpected preparation")
+                destination = command[2]
+                if destination == "/tmp" or destination.endswith("/source"):
+                    status, stderr = (
+                        1,
+                        b"simulated mkdir: existing destination or missing parent\n",
+                    )
+                else:
+                    state["destination"] = destination
+                    changed = True
         else:
             destination, selected, command = argv[4], argv[5], argv[6:]
             state = p.load(root / (selected + ".json"))

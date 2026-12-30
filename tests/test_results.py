@@ -489,6 +489,9 @@ def prepared(
         path=cfg.snapshot_directory / output.identity.run_id
     )
     script = steps(planned_source, cfg)
+    script[-1:-1] = [
+        {"argv": ["docker", "exec", "-u", "root", ID, "id", "-u"], "stdout": b"0\n"}
+    ]
     script[-1].update(status=status, stdout=b"command\x00\xff\n", stderr=b"warning\r\n")
     script[0]["stderr"] = b"startup warning\xff"
     script[1]["stderr"] = b"https://u:pw@example.invalid token=secret\xff" * 150
@@ -631,11 +634,12 @@ def test_dev_exec_status_and_streams_persisted_manifest(config, tmp_path, status
         "inspect",
         "mkdir",
         "cp",
+        "resolve-exec-uid",
         "rm",
         "confirmation",
     ]
     for op, call in zip(
-        operations, sequence.calls()[1:4] + sequence.calls()[5:], strict=True
+        operations, sequence.calls()[1:5] + sequence.calls()[-2:], strict=True
     ):
         assert op["argv"][1:] == call["argv"]
         assert op["return_code"] == call["status"]
@@ -658,7 +662,7 @@ def test_code_zero_cannot_mask_other_failures(config, tmp_path, monkeypatch, fau
 
         def launch(argv, **kwargs):
             owner = original(argv, **kwargs)
-            if len(sequence.parameters) == 5:
+            if argv[4:5] == ("-w",):
                 stream = owner.stream
 
                 def timed_out(*args, **kwargs):
@@ -720,7 +724,7 @@ def test_launch_acquisition_failure_is_dispatch_failure(config, tmp_path, stage)
     run, sequence, output = prepared(config, tmp_path)
     failure = OSError("docker executable unavailable")
     original = sequence.launch
-    failed_index = 0 if stage == "startup" else 4
+    failed_index = 0 if stage == "startup" else 5
     sequence.steps.pop(failed_index)
     attempted = False
 
@@ -882,7 +886,7 @@ def test_retained_output_close_failure_is_once_only_and_unsuccessful(
     run, sequence, output = prepared(config, tmp_path)
     if prior:
         sequence.steps[3]["status"] = 125
-        sequence.steps = sequence.steps[:4] + sequence.steps[5:]
+        sequence.steps = sequence.steps[:4] + sequence.steps[-2:]
     real = PosixDescriptorOps.close
     targets = {o.fd for o in output._files.values()}
     closed = []
@@ -1037,7 +1041,7 @@ def test_publication_escalation_preserves_cleanup_and_never_retries(
     confirmed = None
     visible = None
     if stage == "known_id":
-        sequence.steps = sequence.steps[:1] + sequence.steps[5:]
+        sequence.steps = sequence.steps[:1] + sequence.steps[-2:]
 
     def fsync(fd):
         nonlocal failed, confirmed, visible

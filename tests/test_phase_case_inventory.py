@@ -22,6 +22,7 @@ import pytest
                 "test_dev_exec_status_and_streams",
                 "test_dev_snapshot_copy_identity",
                 "test_nonroot_prerequisite_error_status",
+                "test_snapshot_ownership_branch",
                 "test_dev_image_id_forms",
                 "test_invalid_inspection_forbids_copy",
                 "test_invalid_startup_forbids_inspection",

@@ -461,6 +461,9 @@ def install_docker(
     observe_copy_stdin=False,
     copy_prefix=None,
     copy_fault=None,
+    exec_uid_stdout="0\n",
+    exec_gid_stdout="0\n",
+    partial_ownership=False,
 ):
     if store is None:
         store = w["tmp"] / "docker-store"
@@ -485,6 +488,9 @@ def install_docker(
                 "observe_copy_stdin": observe_copy_stdin,
                 "copy_prefix": str(copy_prefix) if copy_prefix is not None else None,
                 "copy_fault": copy_fault,
+                "exec_uid_stdout": exec_uid_stdout,
+                "exec_gid_stdout": exec_gid_stdout,
+                "partial_ownership": partial_ownership,
                 "store": str(store) if store is not None else None,
             }
         ),

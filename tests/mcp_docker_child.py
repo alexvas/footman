@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import sys
 import time
 import uuid
@@ -59,13 +60,24 @@ def main():
         if any(term.partition("=")[0] == "label" for term in filters)
         else "confirm"
         if argv[:2] == ["container", "ls"]
+        else "resolve-exec-uid"
+        if argv[:2] == ["exec", "-u"] and argv[4:] == ["id", "-u"]
+        else "resolve-exec-gid"
+        if argv[:2] == ["exec", "-u"] and argv[4:] == ["id", "-g"]
+        else "prepare-snapshot-ownership"
+        if len(argv) == 11
+        and argv[:3] == ["exec", "-u", "root"]
+        and argv[4:9] == ["chown", "-h", "-R", "-P", "--"]
         else "mkdir"
-        if "mkdir" in argv
+        if argv[:3] == ["exec", "-u", "root"] and argv[4:6] == ["mkdir", "--"]
         else "command"
     )
     # Call records are ephemeral observations, not durable provenance. File and
     # directory fsync must not consume the native helper's cleanup allowance.
     observed = {"operation": operation, "argv": argv}
+    if operation == "prepare-snapshot-ownership" and value.get("partial_ownership"):
+        # External fixture marker for a prefix of simulated work, not a chown.
+        observed["simulated_partial_ownership"] = True
     if argv[:2] == ["cp", "-"]:
         # Fault tests observe invocation separately from the EOF-sequenced journal.
         if value.get("copy_prefix") is not None:
@@ -169,6 +181,10 @@ def main():
             )
             else (identity + "\n").encode()
         )
+    elif operation == "resolve-exec-uid":
+        data = value.get("exec_uid_stdout", "0\n").encode()
+    elif operation == "resolve-exec-gid":
+        data = value.get("exec_gid_stdout", "0\n").encode()
     elif operation == "command":
         time.sleep(value["delay"])
         data = b"command stdout\x00\xff\n"
@@ -178,4 +194,7 @@ def main():
     sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
     sys.stderr.buffer.flush()
+    if status < 0:
+        # The peer terminates itself; the test owns no borrowed signal/wait path.
+        os.kill(os.getpid(), signal.Signals(-status))
     raise SystemExit(status)

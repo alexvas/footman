@@ -64,7 +64,9 @@ def config(**overrides):
         container_start_argv=tuple([*START[:5], "{image_id}", *START[6:]]),
         container_snapshot_directory="/workspace/source",
         container_working_directory="/workspace/source/subdir",
-        user="root",
+        # The base lifecycle scripts isolate transfer/exec from post-copy
+        # preparation; named-root and non-root have separate authored steps.
+        user="0",
         command_argv=("tool", "two words", "; $literal", "{phase}"),
         timeout_seconds=20,
         cleanup_grace_seconds=2,

@@ -49,7 +49,10 @@ storage root, for example when investigating retained snapshots. Footman does
 not remove an explicit root. The generated path is not part of configuration
 identity; manifests still report the actual snapshot path.
 
-Optional `user` defaults to `root`; when supplied it is a nonempty string.
+Optional `user` defaults to `"root"`. Supply a Docker user string (including
+`"user:group"`) or a TOML integer UID. Standalone ASCII decimal UIDs must be in
+0–2147483647. `1000` and `"1000"` pass the same `-u 1000`; strings retain their
+original spelling, including leading zeros and group overrides.
 Boolean timeouts/grace, NUL-containing strings, invalid TOML and nonregular
 configuration files are rejected. The configuration file itself is opened
 no-follow; point `--config` at the regular operator file rather than a symlink.
@@ -147,7 +150,8 @@ docker exec -u <user> -w <destination>/<relative-cwd> <id> <command-argv...>
 ```
 
 The sequence is `mkdir` → bounded source verification → Docker copy launch →
-archive delivery → stdin EOF → successful Docker exit → configured exec.
+archive delivery → stdin EOF → successful Docker exit and transfer settlement
+→ identity/ownership preparation if required → configured exec.
 After `mkdir`, a tracked worker resolves the source, independently opens the
 staged directory and verifies its device/inode against the completed export.
 Only then does Footman launch `docker cp` and authorize delivery using the same
@@ -178,13 +182,30 @@ Docker-free controls are not observations that these host semantics passed.
 
 Root mkdir creates the destination, and the streamed tar explicitly assigns
 numeric container UID/GID `0:0` to copied entries without changing the host export.
-A non-root configured user needs traversal/read/execute permissions and whatever
-command-specific write access it requires. The operator/image or an explicitly
-configured command wrapper supplies suitable permissions. Root ownership alone
-does not imply all non-root commands fail. Footman infers no chown/chmod, provisions
-no UID/GID, imposes no root-only execution restriction and propagates access
-errors through the relevant operation's status. Exec uses closed stdin, no TTY,
-exact configured user/argv and normalized copied-snapshot-relative cwd.
+After a successful copy, Footman runs `id -u` under the configured Docker `-u`
+(including the default `"root"`), then `id -g` only for a nonzero effective UID.
+Explicit numeric UID zero (`0`, `"0"`, or an unambiguous zero UID with a valid
+group operand) skips both probes; the command still uses the original Docker
+identity. The image must run the required probes from its inherited working
+directory before ownership changes, with stable account resolution and mapped
+UID/GID. If the effective UID is zero, the destination remains root-owned.
+
+For non-root execution the image must provide a GNU-compatible `chown` and
+in-container root authority on the destination. Footman runs literal
+`chown -h -R -P -- +<uid>:+<gid> <destination>` as container root. This changes
+ownership only of the disposable destination and its contents, including link
+objects without following them. It does not change bytes, modes, link targets
+or original host files. Traversal of container ancestors, stable symlink-free
+paths, mount policy, and permissions for caches and dependencies outside the
+copy remain operator responsibilities. The image must not mount or modify the
+destination concurrently with preparation.
+
+Preparation shares the original execution deadline and fails closed. A failed,
+incomplete or interrupted operation prevents configured exec, even if ownership
+partly changed. The result identifies attempted preparation and preserves known
+container identity for exact-ID cleanup; there is no retry, chmod or fallback
+identity. Configured exec uses closed stdin, no TTY, exact configured user/argv
+and normalized copied-snapshot-relative cwd.
 Observed UID/GID and mode describe access conditions; they do not substitute for
 configuration or content identity. The acceptance-only shared-directory read
 roles do not change runtime ownership checks. Simulated foreign metadata and

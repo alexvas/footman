@@ -16,7 +16,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from footman.configuration import RESOURCE_OWNER_LABEL, Configuration
+from footman.configuration import (
+    MAX_DOCKER_ID,
+    RESOURCE_OWNER_LABEL,
+    Configuration,
+    is_explicit_numeric_root,
+)
 from footman.filesystem.cleanup import CleanupFailures
 from footman.process import (
     FailureInfo,
@@ -37,6 +42,7 @@ from footman.snapshot import ArchiveProducer, SnapshotReservation
 _PREFIX_LIMIT = 4096
 _CONTAINER_ID = re.compile(rb"[0-9A-Fa-f]{64}")
 _IMAGE_ID = re.compile(rb"sha256:[0-9A-Fa-f]{64}")
+_EXEC_ID = re.compile(rb"[0-9]+")
 INSPECT_FORMAT = "{{.Id}}|{{.State.Status}}|{{.Image}}"
 type ChunkSink = Callable[[ProcessStream, bytes], None]
 
@@ -222,6 +228,19 @@ class _Record:
             raise ContainerError(message)
         return record.decode("ascii")
 
+    def effective_id(self) -> int:
+        message = f"expected one ASCII decimal ID in range 0–{MAX_DOCKER_ID}"
+        try:
+            record = self.record()
+        except ContainerError as error:
+            raise ContainerError(message) from error
+        if self.size > len(self.prefix) or _EXEC_ID.fullmatch(record) is None:
+            raise ContainerError(message)
+        value = int(record)
+        if value > MAX_DOCKER_ID:
+            raise ContainerError(message)
+        return value
+
 
 @dataclass
 class InfrastructureOperation:
@@ -233,6 +252,10 @@ class InfrastructureOperation:
     collector: InfrastructureCollector = field(default_factory=InfrastructureCollector)
     diagnostics: list[str] = field(default_factory=list)
     failure: BaseException | None = None
+    # An interrupted collection may never return a ProcessResult. Preserve
+    # only the status/lifecycle already observed by the same owner, if any.
+    observed_returncode: int | None = None
+    observed_lifecycle: LifecycleResult | None = None
 
 
 def owned_launch_argv(config: Configuration, resource_owner: str) -> tuple[str, ...]:
@@ -281,6 +304,7 @@ class ContainerExecution:
         launch: Callable[..., Any] = OwnedProcess.launch,
     ) -> None:
         self.config = config
+        self._numeric_root = is_explicit_numeric_root(config.user)
         self.snapshot = snapshot
         self._launch = launch
         self.processes: list[OwnedProcess] = []
@@ -313,8 +337,11 @@ class ContainerExecution:
 
     @property
     def local_grace_seconds(self) -> float:
+        helpers = 6 if self.resource_owner is not None else 5
+        # A probe-required identity can add up to three helpers. Allocate
+        # their local releases within the original reserve, not in addition.
         return self.cleanup_allowance_reserved / (
-            6 if self.resource_owner is not None else 5
+            helpers if self._numeric_root else helpers + 3
         )
 
     @property
@@ -389,6 +416,7 @@ class ContainerExecution:
         parser: _Record | None = None,
         operation: InfrastructureOperation | None = None,
         configured_command: bool = False,
+        preparation_check: Callable[[], None] | None = None,
         copy_archive: ArchiveProducer | None = None,
         on_stream_end: Callable[[ProcessStream, StreamOutcome], None] | None = None,
     ) -> ProcessResult:
@@ -427,7 +455,71 @@ class ContainerExecution:
                 if sink_failure is None:
                     sink_failure = error
 
+        def validate(result: ProcessResult) -> None:
+            reasons: list[str] = []
+            if result.timed_out:
+                reasons.append("timed out")
+            if not result.lifecycle.complete:
+                reasons.append("process observation incomplete")
+            for stream in ProcessStream:
+                outcome = collector.summaries[stream].outcome
+                if outcome is not StreamOutcome.EOF:
+                    state = outcome.name if outcome else "unobserved"
+                    reasons.append(f"{stream.name.lower()} did not reach EOF ({state})")
+            incomplete = (
+                ContainerError(
+                    f"{operation_name}: local child or stream observation incomplete: {'; '.join(reasons)}"
+                )
+                if reasons
+                else None
+            )
+            primary = sink_failure or collector.failure
+            if preparation_check is not None and primary is None:
+                assert operation is not None
+                # Attribute a known unsuccessful exit or invalid complete
+                # probe before processing ordinary release failures.
+                if result.returncode not in (None, 0) and not result.timed_out:
+                    primary = ContainerError(
+                        f"{operation_name} failed: return code {result.returncode}"
+                    )
+                elif incomplete is not None:
+                    primary = incomplete
+                elif result.returncode is None:
+                    primary = ContainerError(
+                        f"{operation_name}: exit status unavailable"
+                    )
+                else:
+                    try:
+                        preparation_check()
+                    except ContainerError as error:
+                        primary = error
+                if isinstance(primary, ContainerError) and primary is not incomplete:
+                    operation.diagnostics.append(str(primary))
+            failures = CleanupFailures(primary)
+
+            def report(
+                error: BaseException, ordinary: tuple[type[Exception], ...]
+            ) -> None:
+                def propagate() -> None:
+                    raise error
+
+                failures.run(propagate, ordinary=ordinary)
+
+            for info in result.lifecycle.failures:
+                report(
+                    info.error,
+                    (Exception,) if info.kind is FailureKind.ORDINARY else (),
+                )
+            if incomplete is not None and incomplete is not primary:
+                report(incomplete, (ContainerError,))
+            selected = failures.complete()
+            if selected is not None:
+                raise selected
+            if primary is not None:
+                raise primary
+
         transfer = None
+        owner = None
         try:
             remaining = self._remaining(operation_name)
             if operation is not None:
@@ -469,11 +561,15 @@ class ContainerExecution:
                 self.startup_submission_attempted = True
             deadline = (
                 {"deadline_monotonic": self._deadline}
-                if copy_archive
+                if copy_archive is not None or preparation_check is not None
                 else {"deadline_seconds": remaining}
             )
             if transfer is not None:
                 self._remaining("cp launch")
+            if preparation_check is not None:
+                assert operation is not None
+                self._remaining(operation_name)
+                self.infrastructure_operations.append(operation)
             with self._launch(
                 argv,
                 **deadline,
@@ -487,6 +583,12 @@ class ContainerExecution:
                     self._remaining("cp delivery handoff")
                     transfer.authorize_delivery(owner)
                 result = owner.stream(chunk, on_stream_end=end)
+                if preparation_check is not None:
+                    assert operation is not None
+                    operation.result = result
+                    collector.finish(result)
+                    validate(result)
+                    return result
                 if transfer is not None:
                     assert operation is not None
                     operation.result = result
@@ -507,46 +609,18 @@ class ContainerExecution:
                 operation.result = result
             if operation is self.startup_operation:
                 self.startup_result = result
-            failures = CleanupFailures(sink_failure or collector.failure)
-            for info in result.lifecycle.failures:
-
-                def propagate(error: BaseException = info.error) -> None:
-                    raise error
-
-                failures.run(
-                    propagate,
-                    ordinary=(Exception,) if info.kind is FailureKind.ORDINARY else (),
-                )
-            reasons: list[str] = []
-            if result.timed_out:
-                reasons.append("timed out")
-            if not result.lifecycle.complete:
-                reasons.append("process observation incomplete")
-            for stream in ProcessStream:
-                outcome = collector.summaries[stream].outcome
-                if outcome is not StreamOutcome.EOF:
-                    state = outcome.name if outcome else "unobserved"
-                    reasons.append(f"{stream.name.lower()} did not reach EOF ({state})")
-            if reasons:
-                detail = "; ".join(reasons)
-
-                def incomplete() -> None:
-                    raise ContainerError(
-                        f"{operation_name}: local child or stream observation incomplete: {detail}"
-                    )
-
-                failures.run(incomplete, ordinary=(ContainerError,))
-            selected = failures.complete()
-            if selected is not None:
-                raise selected
-            if sink_failure is not None:
-                raise sink_failure
-            if collector.failure is not None:
-                raise collector.failure
+            validate(result)
             return result
         except BaseException as error:
             if operation is not None:
                 operation.failure = error
+                if (
+                    preparation_check is not None
+                    and operation.result is None
+                    and owner is not None
+                ):
+                    operation.observed_returncode = owner.returncode
+                    operation.observed_lifecycle = owner.cleanup_status
             raise
         finally:
             if transfer is not None:
@@ -587,6 +661,58 @@ class ContainerExecution:
             operation.diagnostics.append(str(error))
             operation.failure = error
             raise
+
+    def _preparation(
+        self, name: str, argv: tuple[str, ...], *, probe: bool = False
+    ) -> int | None:
+        operation = InfrastructureOperation(name)
+        parser = _Record() if probe else None
+        effective_id = None
+
+        def check() -> None:
+            nonlocal effective_id
+            if parser is not None:
+                try:
+                    effective_id = parser.effective_id()
+                except ContainerError as error:
+                    raise ContainerError(f"{name}: {error}") from error
+
+        self._run(argv, operation=operation, parser=parser, preparation_check=check)
+        return effective_id
+
+    def _resolve_execution_id(self, identity: str, kind: str, flag: str) -> int:
+        effective_id = self._preparation(
+            f"resolve-exec-{kind}",
+            ("docker", "exec", "-u", self.config.user, identity, "id", flag),
+            probe=True,
+        )
+        assert effective_id is not None
+        return effective_id
+
+    def _prepare_snapshot(self, identity: str, destination: str) -> None:
+        if self._numeric_root:
+            return
+        uid = self._resolve_execution_id(identity, "uid", "-u")
+        if uid == 0:
+            return
+        gid = self._resolve_execution_id(identity, "gid", "-g")
+        self._preparation(
+            "prepare-snapshot-ownership",
+            (
+                "docker",
+                "exec",
+                "-u",
+                "root",
+                identity,
+                "chown",
+                "-h",
+                "-R",
+                "-P",
+                "--",
+                f"+{uid}:+{gid}",
+                destination,
+            ),
+        )
 
     def execute(
         self,
@@ -707,6 +833,7 @@ class ContainerExecution:
                     raise error
                 if self.observer is not None:
                     self.observer()
+            self._prepare_snapshot(identity, destination)
             self.command_argv = (
                 "docker",
                 "exec",

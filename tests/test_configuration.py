@@ -99,6 +99,64 @@ def test_toml_unknown_field_is_rejected(settings, tmp_path):
         module.load_configuration(config)
 
 
+@pytest.mark.parametrize(
+    ("literal", "token"),
+    [
+        ("0", "0"),
+        ('"0"', "0"),
+        ("123", "123"),
+        ('"123"', "123"),
+        ("2147483647", "2147483647"),
+        ('"2147483647"', "2147483647"),
+        ('"000123"', "000123"),
+        ('"worker:staff"', "worker:staff"),
+        ('"٠"', "٠"),
+    ],
+)
+def test_toml_docker_user_token(settings, tmp_path, literal, token):
+    path = save(tmp_path / "operator.toml", settings)
+    write_bytes(path, read_bytes(path) + f"\nuser = {literal}\n".encode())
+    assert configuration_module().load_configuration(path).user == token
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [
+        "-1",
+        "2147483648",
+        '"2147483648"',
+        '"0002147483648"',
+        pytest.param('"' + "9" * 5000 + '"', id="long-decimal"),
+        "true",
+        "1.5",
+        "[]",
+        "{}",
+        '""',
+        r'"bad\u0000user"',
+    ],
+)
+def test_toml_rejects_invalid_docker_user(settings, tmp_path, literal):
+    path = save(tmp_path / "operator.toml", settings)
+    write_bytes(path, read_bytes(path) + f"\nuser = {literal}\n".encode())
+    module = configuration_module()
+    with pytest.raises(module.ConfigurationError, match=r"\buser\b"):
+        module.load_configuration(path)
+
+
+def test_toml_rejects_unquoted_long_decimal_uid(settings, tmp_path):
+    path = save(tmp_path / "operator.toml", settings)
+    write_bytes(path, read_bytes(path) + b"\nuser = " + b"9" * 5000 + b"\n")
+    module = configuration_module()
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(4300)
+        with pytest.raises(module.ConfigurationError) as caught:
+            module.load_configuration(path)
+        assert type(caught.value.__cause__) is ValueError
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+
 def test_toml_port_is_required(settings, tmp_path):
     settings.pop("port", None)
     config = save(tmp_path / "operator.toml", settings)
@@ -148,7 +206,7 @@ def test_toml_port_rejects_invalid_values(settings, tmp_path, port):
         ("snapshot_directory", ""),
         ("snapshot_directory", False),
         ("user", ""),
-        ("user", 0),
+        ("user", False),
         ("user", "bad\x00user"),
         ("working_directory", 42),
         ("working_directory", "/absolute"),

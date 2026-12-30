@@ -194,7 +194,8 @@ def _error(error: BaseException | None) -> dict[str, Any] | None:
 
 def operation_record(operation: InfrastructureOperation) -> dict[str, Any]:
     result = operation.result
-    status = None if result is None else result.returncode
+    status = operation.observed_returncode if result is None else result.returncode
+    lifecycle = operation.observed_lifecycle if result is None else result.lifecycle
     record: dict[str, Any] = {
         "name": operation.name,
         "state": "not_started"
@@ -208,9 +209,9 @@ def operation_record(operation: InfrastructureOperation) -> dict[str, Any]:
         "return_code": status,
         "signal": -status if status is not None and status < 0 else None,
         "timed_out": False if result is None else result.timed_out,
-        "lifecycle_complete": None if result is None else result.lifecycle.complete,
+        "lifecycle_complete": None if lifecycle is None else lifecycle.complete,
         "lifecycle_failures": []
-        if result is None
+        if lifecycle is None
         else [
             {
                 "kind": f.kind.name.lower(),
@@ -218,7 +219,7 @@ def operation_record(operation: InfrastructureOperation) -> dict[str, Any]:
                 "stream": None if f.stream is None else f.stream.name.lower(),
                 "error": _error(f.error),
             }
-            for f in result.lifecycle.failures
+            for f in lifecycle.failures
         ],
         "failure": _error(operation.failure),
         "collector_failure": _error(operation.collector.failure),

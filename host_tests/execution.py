@@ -457,6 +457,7 @@ class HostFlow:
             phase=scenario["phase"],
             command_argv=scenario["command"],
             user="root",
+            expected_uid=0,
             cwd=destination,
             configured_image=self.context["configured_image_id"],
             expected_stdout=p.canonical(expected) + b"\nSTDOUT\x00\xff\n",

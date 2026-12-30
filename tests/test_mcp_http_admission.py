@@ -1027,6 +1027,152 @@ def test_transfer_fault_retains_docker_and_delivery_outcome(tmp_path, fault):
             assert b"delivery" in message
 
 
+@pytest.mark.sleepy
+@pytest.mark.parametrize(
+    ("stage", "fault"),
+    [
+        ("copy", "exit"),
+        ("resolve-exec-uid", "malformed"),
+        ("resolve-exec-uid", "exit"),
+        ("resolve-exec-gid", "malformed"),
+        ("resolve-exec-gid", "exit"),
+        ("prepare-snapshot-ownership", "exit"),
+        ("prepare-snapshot-ownership", "signal"),
+        ("prepare-snapshot-ownership", "timeout"),
+    ],
+)
+def test_preparation_refusal_retains_exact_observation(tmp_path, stage, fault):
+    world = service.world(
+        ROOT, tmp_path, extra_fields={"user": "dev:builders", "timeout_seconds": 6}
+    )
+    prefix = tmp_path / "copy-prefix"
+    hold = tmp_path / "do-not-release-before-cutoff"
+    ownership = stage == "prepare-snapshot-ownership"
+    authored_status = {"exit": 17, "signal": -15}.get(fault, 0)
+    journal = service.install_docker(
+        world,
+        failure=stage,
+        status=authored_status,
+        observe_copy_stdin=True,
+        copy_prefix=prefix,
+        partial_ownership=ownership,
+        exec_uid_stdout="271\nextra\n"
+        if stage == "resolve-exec-uid" and fault == "malformed"
+        else "271\n",
+        exec_gid_stdout="2147483648\n"
+        if stage == "resolve-exec-gid" and fault == "malformed"
+        else "392\n",
+        release_gates={stage: str(hold)} if fault == "timeout" else None,
+    )
+
+    async def scenario():
+        async with service.client(world) as (session, _):
+            return await session.call_tool("run_privileged_command", {})
+
+    response = anyio.run(scenario)
+    assert response.isError
+    value = response.structuredContent
+    path = value["resultPath"]
+    manifest = provenance.load(path)
+    identity = manifest["container_id"]
+    assert len(identity) == 64
+    assert value["return_code"] is manifest["return_code"] is None
+    assert (
+        manifest["command_started_at"] is None and manifest["docker_command_argv"] == []
+    )
+    assert (
+        value["outcome"]
+        == manifest["outcome"]
+        == ("timed_out" if fault == "timeout" else "dispatch_failed")
+    )
+    sequence = [
+        "copy",
+        "resolve-exec-uid",
+        "resolve-exec-gid",
+        "prepare-snapshot-ownership",
+    ]
+    attempted = sequence[: sequence.index(stage) + 1]
+    calls = service.records(journal)
+    assert [call["operation"] for call in calls] == [
+        "discover",
+        "discover",
+        "launch",
+        "verify-ownership",
+        "inspect",
+        "mkdir",
+        *attempted,
+        "remove",
+        "confirm",
+    ]
+    [invocation] = tmp_path.glob("copy-invoked-*.json")
+    assert provenance.load(invocation)["argv"] == calls[6]["argv"]
+    assert calls[6]["archive"] and all(
+        (entry["uid"], entry["gid"]) == (0, 0) for entry in calls[6]["archive"]
+    )
+    if ownership:
+        assert calls[-3]["simulated_partial_ownership"] is True
+        assert calls[-3]["argv"] == [
+            "exec",
+            "-u",
+            "root",
+            identity,
+            "chown",
+            "-h",
+            "-R",
+            "-P",
+            "--",
+            "+271:+392",
+            "/workspace/source",
+        ]
+    operations = manifest["infrastructure_operations"]
+    assert [op["name"] for op in operations] == [
+        "verify-ownership",
+        "inspect",
+        "mkdir",
+        "cp",
+        *attempted[1:],
+        "rm",
+        "confirmation",
+    ]
+    for op, call in zip(operations, calls[3:], strict=True):
+        assert op["argv"] == ["docker", *call["argv"]]
+    for op in operations[:-3]:
+        assert op["return_code"] == 0 and op["failure"] is None
+        assert op["stdout"]["completeness_name"] == "EOF"
+    failed = operations[-3]
+    failure = base64.b64decode(failed["failure"]["message_base64"])
+    assert failed["name"].encode() in failure
+    assert failed["timed_out"] is (fault == "timeout")
+    if fault == "timeout":
+        assert failed["return_code"] in {-15, -9} and b"timed out" in failure
+    else:
+        assert failed["return_code"] == authored_status
+        assert failed["stdout"]["completeness_name"] == "EOF"
+    if fault == "malformed":
+        assert b"ASCII decimal ID" in failure
+    if fault == "signal":
+        assert failed["signal"] == 15
+    assert calls[-2]["argv"] == ["rm", "-f", identity]
+    assert calls[-1]["argv"] == [
+        "container",
+        "ls",
+        "--all",
+        "--no-trunc",
+        "--filter",
+        "id=" + identity,
+        "--format",
+        "{{.ID}}",
+    ]
+    assert operations[-2]["return_code"] == operations[-1]["return_code"] == 0
+    assert operations[-1]["stdout"]["completeness_name"] == "EOF"
+    assert operations[-1]["stdout"]["observed_bytes"] == 0
+    assert not (tmp_path / "docker-store" / f"{identity}.json").exists()
+    assert (
+        manifest["cleanup"]["confirmed_absent"]
+        and manifest["cleanup"]["snapshot_deleted"]
+    )
+
+
 @pytest.mark.parametrize("disconnect", [False, True])
 def test_waiter_expires_without_snapshot_or_docker(tmp_path, disconnect):
     world = service.world(

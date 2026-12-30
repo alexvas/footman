@@ -26,6 +26,11 @@ MAX_TIMEOUT_SECONDS = 86400
 MAX_CLEANUP_GRACE_SECONDS = 300
 DEFAULT_ADMISSION_TIMEOUT_SECONDS = 300.0
 RESOURCE_OWNER_LABEL = "io.footman.resource-owner"
+MAX_DOCKER_ID = 2147483647
+_ASCII_DECIMAL = re.compile(r"[0-9]+")
+# Only conventional unambiguous names qualify for the shortcut. Other
+# Docker strings are still passed verbatim to the daemon for resolution.
+_GROUP_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\$?")
 _REQUIRED = frozenset(
     {
         "version",
@@ -145,6 +150,39 @@ def _string(value: object, field: str) -> str:
             f"configuration {field} must be a nonempty NUL-free string"
         )
     return value
+
+
+def _decimal_id_in_range(digits: str) -> bool:
+    normalized = digits.lstrip("0")
+    limit = str(MAX_DOCKER_ID)
+    return len(normalized) < len(limit) or (
+        len(normalized) == len(limit) and normalized <= limit
+    )
+
+
+def is_explicit_numeric_root(user: str) -> bool:
+    uid, separator, group = user.partition(":")
+    if not uid or uid.strip("0"):
+        return False
+    if not separator:
+        return True
+    if _ASCII_DECIMAL.fullmatch(group):
+        return _decimal_id_in_range(group)
+    return _GROUP_NAME.fullmatch(group) is not None
+
+
+def _docker_user(value: object) -> str:
+    if type(value) is int and 0 <= value <= MAX_DOCKER_ID:
+        return str(value)
+    if type(value) is int or (
+        isinstance(value, str)
+        and _ASCII_DECIMAL.fullmatch(value) is not None
+        and not _decimal_id_in_range(value)
+    ):
+        raise ConfigurationError(
+            f"configuration user numeric UID must be between 0 and {MAX_DOCKER_ID}"
+        )
+    return _string(value, "user")
 
 
 def _argv(value: object, field: str) -> tuple[str, ...]:
@@ -359,7 +397,7 @@ def validate_configuration(data: Mapping[str, object], path: Path) -> Configurat
         container_start_argv=launch,
         image_id=image_id,
         command_argv=command,
-        user=_string(data.get("user", "root"), "user"),
+        user=_docker_user(data.get("user", "root")),
         working_directory=working,
         snapshot_directory=snapshot,
         container_snapshot_directory=mount,
@@ -396,7 +434,9 @@ def load_configuration(path: str | Path) -> Configuration:
                 chunks.append(chunk)
             try:
                 data = tomllib.loads(b"".join(chunks).decode("utf-8"))
-            except (UnicodeError, tomllib.TOMLDecodeError) as error:
+            except ValueError as error:
+                # Includes invalid TOML/UTF-8 and tomllib's plain ValueError
+                # when converting an integer exceeds Python's digit limit.
                 raise ConfigurationError(
                     "configuration load failed: invalid TOML/UTF-8"
                 ) from error

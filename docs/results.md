@@ -110,8 +110,13 @@ solely from command code, manifest contents or file existence.
 
 ## Infrastructure summaries and sensitive evidence
 
-Ordered `infrastructure_operations` cover inspect, mkdir, cp, removal (`rm`) and
-confirmation, including not-started/pending operations. Records contain literal
+Ordered `infrastructure_operations` cover inspect, mkdir, cp, attempted
+post-copy preparation, removal (`rm`) and confirmation. After `cp`, successful
+non-root preparation records `resolve-exec-uid`, `resolve-exec-gid` and
+`prepare-snapshot-ownership` in order. A resolved UID of zero records only the
+UID probe; explicit numeric root records none. A refused preparation records
+only the attempted prefix, with an unknown status when none was observed. The
+configured command is separate. Records contain literal
 argv, nullable start/end timestamps and status/signal, lifecycle failures, parse
 diagnostics, collector failure and independent stdout/stderr observations.
 Each domain-owned `stream()` collector uses `capture_limit=0`, counts every raw
@@ -121,6 +126,14 @@ Buffered `capture()` results and generic process tails are not excerpt sources.
 `excerpt_base64` is the direct Base64 encoding of that unchanged raw prefix.
 `observed_bytes` counts delivered raw bytes; `retained_bytes` counts decoded
 prefix bytes; `truncated` means more than 4096 source bytes were observed.
+For a preparation refusal, inspect the last attempted preparation operation:
+`failure` distinguishes a reported status, invalid effective-ID output, or
+incomplete observation. An interruption preserves a status already observed by
+the original owner; lack of status is explicit. An ordinary release failure is
+retained separately and does not replace a known operation failure. Check
+`rm` and the successful empty exact-ID confirmation independently of the helper
+failure. Unsettled local owners remain with the original cleanup continuation;
+late settlement neither reruns preparation nor rewrites the retained result.
 `completeness` independently records pending, EOF, READ_FAILED or ABORTED terminal
 observations (serialized using the process enum values). Incomplete observation
 has only a partial observed count, not a guessed total. `truncated: false` on an

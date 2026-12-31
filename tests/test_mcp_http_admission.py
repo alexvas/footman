@@ -18,7 +18,7 @@ from footman.process import StreamOutcome
 from tests import mcp_contract_support as service
 from tests import mcp_docker_child as docker
 from tests import mcp_provenance as provenance
-from tests.dispatcher_harness import write_bytes
+from tests.dispatcher_harness import read_bytes, write_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,8 +70,15 @@ def test_startup_and_admitted_dispatch_reconcile_independently(
             # No request has reserved output or dispatched at startup.
             assert operations() == ["discover"]
             response = await session.call_tool("run_privileged_command", {})
-            assert response.structuredContent["outcome"] == "succeeded"
+            result = response.structuredContent
             observed = operations()
+            assert result is not None, (response, observed)
+            if result["outcome"] != "succeeded":
+                path = result.get("resultPath")
+                manifest = (
+                    read_bytes(Path(path)) if path and Path(path).is_file() else None
+                )
+                pytest.fail(f"Unexpected outcome: {result}\n{observed=}\n{manifest=}")
             assert observed[:3] == ["discover", "discover", "launch"], observed
         if discovery_fails:
             assert b"reconcil" in observed_service.stderr_tail.lower()

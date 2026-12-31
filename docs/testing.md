@@ -1466,6 +1466,25 @@ The stop/resume/fix/re-run protocol (planning tasks 11.14–11.18) is:
    changes or missing/stale evidence require affected-leg re-verification; stub
    success cannot replace host-only observations or unresolved cleanup.
 
+## Manual Pi HTTP acceptance (P5)
+
+Outside pytest, follow the [P5 runbook](http-p5-acceptance.md) on the approved
+host and in the actual Pi agent container. In GREEN, review the invocation
+against the approved host and guest inputs without making the long call. Only
+in VALIDATE, invoke `run_privileged_command` once from Pi. Require early
+reservation progress and a successful final result, with the interval from
+Pi's last matching progress update to the final result exceeding Pi's ordinary
+MCP request timeout. Match the result to the retained host report for a fresh
+test container, then independently confirm removal by full ID on the same
+Docker daemon. Stop the foreground service through its original terminal and
+record shutdown and resource settlement separately.
+
+Keep the timed Pi call, the separate operator-run `scripts/verify_host_acceptance.py`
+regression and the local green gate as three separate evidence records. Neither
+SDK discovery nor the dedicated snapshot controls replace the timed call.
+Short disconnect and managed-stop coverage remains in
+`tests/test_mcp_http_lifecycle.py`.
+
 ## Dedicated writable non-root snapshot acceptance
 
 This operator-only control is separate from `verify_host_acceptance.py`. Use

@@ -51,11 +51,12 @@ def installed(deployment_source):
 
 def test_foreground_launcher_selects_deployment_and_config(installed):
     deployment, cwd, env = installed
-    _, config = configuration(cwd)
-    port = configured_port(config)
-    original = read_bytes(config)
+    direct_dir = cwd / "direct"
+    direct_dir.mkdir()
+    _, direct_config = configuration(direct_dir)
 
-    async def discover(argv):
+    async def discover(config, argv):
+        port = configured_port(config)
         observation = TransportObservation()
         async with http_transport(
             argv,
@@ -78,13 +79,19 @@ def test_foreground_launcher_selects_deployment_and_config(installed):
             for row in read_bytes(Path("/proc/net/tcp")).splitlines()[1:]
         )
 
+    direct_original = read_bytes(direct_config)
     anyio.run(
         discover,
-        [str(deployment / "venv" / "bin" / "footman"), "--config", str(config)],
+        direct_config,
+        [str(deployment / "venv" / "bin" / "footman"), "--config", str(direct_config)],
     )
+    # Shutdown verifies listener closure, not a reservation for another launch.
+    _, config = configuration(cwd)
+    original = read_bytes(config)
     try:
         anyio.run(
             discover,
+            config,
             [
                 str(ROOT / "scripts" / "start-footman"),
                 os.path.relpath(deployment, cwd),
@@ -95,6 +102,7 @@ def test_foreground_launcher_selects_deployment_and_config(installed):
         pytest.fail(
             f"selected installation did not reach foreground discovery: {error}"
         )
+    assert read_bytes(direct_config) == direct_original
     assert read_bytes(config) == original
 
 

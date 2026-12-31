@@ -1,7 +1,7 @@
 # host-deployment Specification
 
 ## Purpose
-TBD - Update Purpose after archive.
+Define how operators build and install Footman in isolation, inspect the installed build's provenance, and explicitly launch the selected installation. Describe how a trusted Pi guest discovers the service over an existing connection to the host.
 
 ## Requirements
 

@@ -80,6 +80,22 @@ The dispatcher SHALL validate versioned configuration once at startup, immutable
 - **WHEN** the server restarts after the TOML file changes
 - **THEN** it loads and validates the new file once, uses it if valid, and refuses startup if invalid
 
+### Requirement: Configured Docker execution identity
+The existing `footman.toml` `user` field SHALL accept a TOML integer UID or a Docker user string and default to `"root"` when omitted. A standalone string is numeric only if it consists entirely of ASCII decimal digits. Standalone numeric UIDs SHALL be in the inclusive range 0–2147483647. Existing named-user and `user:group` forms SHALL remain supported.
+
+#### Scenario: Numeric UID configuration
+- **WHEN** the operator supplies a valid TOML integer UID or a standalone ASCII decimal string within range
+- **THEN** every identity probe and configured command uses the same Docker `-u` argument, rendered as unsigned ASCII decimal for an integer and preserved verbatim for a string
+- **AND** an explicit numeric UID zero bypasses identity probes and ownership preparation, while the name `"root"` requires an effective UID probe
+
+#### Scenario: Named identity or group override
+- **WHEN** the operator supplies an existing named user or a Docker `user:group` string
+- **THEN** Footman retains the original string for Docker, including the group override, and does not interpret Unicode digits as a numeric UID or use an ambiguous or malformed token for the numeric-zero bypass
+
+#### Scenario: Invalid numeric value or TOML type
+- **WHEN** `user` is a negative TOML integer, a standalone numeric UID above the supported limit, a boolean, a float or another unsupported TOML type
+- **THEN** configuration loading rejects the value before any Docker invocation
+
 ### Requirement: Nonempty configured argv elements
 `command_argv` and `container_start_argv` SHALL each be a nonempty array of nonempty NUL-free strings. This SHALL apply to every element, not only the executable.
 
@@ -235,22 +251,27 @@ After launch and container identity/running-state inspection, the dispatcher SHA
 
 #### Scenario: Snapshot copy path characters
 - **WHEN** absolute host source or container destination paths contain spaces, colons or newlines
-- **THEN** startup/per-request validation accepts those characters and literal copy argv preserves each path as one argument
+- **THEN** startup/per-request validation accepts those characters, archive production handles the source path literally, and copy argv preserves the destination as one argument
 
 #### Scenario: Invalid copy source or destination
 - **WHEN** a path contains NUL, is non-absolute, or the host source's canonical identity cannot be resolved/validated under snapshot ownership
 - **THEN** validation fails with the specific cause; later filesystem/Docker errors retain their actual diagnostics
 
 ### Requirement: Fresh copy destination and transfer failure
-The dispatcher SHALL run literal `docker exec -u root <id> mkdir -- <destination>`, then, only on success, `docker cp <host-snapshot>/. <id>:<destination>/`. Existing destination, missing parent or failed/partial copy SHALL prevent command execution and retain the ID for cleanup without retry. Preparation/copy argv, status and diagnostics SHALL form infrastructure-summary records in `result.json`.
+The dispatcher SHALL run literal `docker exec -u root <id> mkdir -- <destination>`, then, only on success, stream a tar archive of the verified snapshot contents into `docker cp - <id>:<destination>/`. Existing destination, missing parent or failed/partial copy SHALL prevent command execution and retain the ID for cleanup without retry. Preparation/copy argv, status and diagnostics SHALL form infrastructure-summary records in `result.json`.
 
 #### Scenario: Missing parent or preexisting destination
 - **WHEN** the destination's parent is missing or the destination already exists
 - **THEN** `mkdir` fails, snapshot copying and the configured command do not start, and dispatch reports failure with applicable container cleanup
 
 #### Scenario: Partial snapshot transfer
-- **WHEN** copying fails after creating some container files
+- **WHEN** copying fails after creating some container files, including when archive production fails but Docker exits zero
 - **THEN** the configured command does not run, transfer failure is reported separately, and the attributable container remains subject to cleanup
+
+#### Scenario: Transfer completion and deadline
+- **WHEN** archive production and Docker extraction run under the dispatch execution deadline
+- **THEN** dispatch starts the configured command only after successful production, complete delivery with stdin EOF, and successful Docker extraction
+- **AND** any transfer error, deadline expiry or interruption prevents command execution; the report distinguishes failed archive production or delivery from a Docker failure and never reports an unobserved exit status as zero
 
 ### Requirement: Container copy prerequisites
 The image SHALL provide `mkdir` supporting `--`. The operator SHALL provide an existing destination parent with directory-only, symlink-free ancestors and keep that path stable during preparation/copy. Footman SHALL create only the final directory using `mkdir` without `-p`. Operator documentation and the annotated TOML SHALL state these prerequisites; in-container path stability is an operator responsibility.
@@ -260,11 +281,30 @@ The image SHALL provide `mkdir` supporting `--`. The operator SHALL provide an e
 - **THEN** the image or operator-controlled startup supplies `/workspace` before copying, `/workspace/source` is initially absent, and Footman creates `source` before copying the snapshot contents
 
 ### Requirement: Copied source permissions
-Operator documentation and the annotated TOML SHALL explain root-owned destination creation and ordinary `docker cp` container-root ownership. The operator SHALL arrange traversal/read/execute access and command-required write permissions for a non-root configured user. Footman SHALL preserve the configured identity and report access failures through the applicable operation status.
+The transfer SHALL set copied entries to numeric container UID/GID `0:0` without changing host source ownership. After successful copy and before running a configured command with nonzero effective UID, Footman SHALL assign the container destination and every copied entry to the effective UID/GID of that command, without following symlinks or changing bytes, modes or link targets. Root execution SHALL leave the copy root-owned.
 
 #### Scenario: Non-root configured execution
-- **WHEN** the operator configures a non-root user
-- **THEN** instructions explain the required permissions for the copied tree and any operator-supplied permission step, without assuming root ownership alone prohibits execution or automatically provisioning ownership
+- **WHEN** the configured Docker execution identity resolves to a nonzero effective UID and its effective GID in the receiving container, and the image provides the documented prerequisites
+- **THEN** the destination directory and its copied directories, regular files and symlinks have that numeric ownership before the command begins
+- **AND** the command runs with the unchanged configured Docker identity and can traverse the copied `0700` directories, read and modify copied regular files and create new entries in those directories under the preserved modes
+
+#### Scenario: Root configured execution
+- **WHEN** the configured Docker execution identity has effective UID zero
+- **THEN** the command runs with its unchanged configured identity on the root-owned copy, without a recursive ownership change
+
+#### Scenario: Unmapped source ownership
+- **WHEN** the host snapshot UID/GID is not a usable internal UID/GID in the receiving rootless container
+- **THEN** transfer still produces the normalized container `0:0` copy, with staged bytes, executable modes and symlinks preserved and the host source unchanged
+- **AND** any subsequent ownership preparation applies only to the in-container destination, not the host snapshot, host ID mapping or container ancestors
+
+#### Scenario: Ownership preparation cannot complete
+- **WHEN** the execution identity cannot be determined, or required ownership preparation fails, times out or is interrupted, including after a partial ownership change
+- **THEN** the configured command does not begin and the applicable infrastructure operation retains the failure and actual observed status
+- **AND** the already attributable container is reconciled by the existing cleanup path without an ownership retry, permission widening or fallback to running tests as root
+
+#### Scenario: Operator-provided prerequisites
+- **WHEN** an operator configures a non-root user
+- **THEN** documentation identifies the image utilities and ownership authority required for preparation, and distinguishes the prepared staged tree from parent traversal, mount policy, caches or dependencies outside the copy, all of which remain operator responsibilities
 
 ### Requirement: Container launch output contract
 Startup SHALL exit zero and return only one full Docker container ID on stdout, optionally followed by one newline; diagnostics SHALL go to stderr. The ID SHALL identify the new dedicated container. Nonzero exit, malformed output or a container not running SHALL prevent configured-command execution. Startup output and status SHALL be retained separately.
@@ -300,14 +340,27 @@ The dispatcher SHALL run one literal `docker container inspect --format {{.Id}}|
 - **THEN** dispatch fails before mkdir/copy/command execution and retains diagnostics and the recorded launch ID for applicable cleanup
 
 ### Requirement: Configured container execution
-The dispatcher SHALL execute configured command argv in the newly launched container as the configured user from the in-container cwd `{container_snapshot_directory}/{working_directory}`, normalized and confined below the configured snapshot destination. The dispatcher SHALL NOT substitute the host snapshot path into exec argv. It SHALL use literal argv, closed stdin and no TTY. It SHALL NOT infer test organization, add filters or provision project-specific identities.
+The dispatcher SHALL execute only after launch validation, snapshot copying and required identity and ownership preparation succeed or an applicable root bypass satisfies the preparation gate. It SHALL execute in the new container as the configured user, with the normalized in-container cwd confined to the snapshot destination, never a host snapshot path. It SHALL use literal argv, closed stdin and no TTY, without inferring test organization, adding filters or provisioning identities.
 
 #### Scenario: Configured execution
-- **WHEN** launch validation and snapshot copying succeed
+- **WHEN** launch validation and snapshot copying succeed and the required identity resolution and ownership preparation have succeeded or been bypassed under the applicable root rules
 - **THEN** execution uses the returned container ID, configured user, copied staged snapshot and exact command argv
 
+#### Scenario: Non-root preparation gate
+- **WHEN** copy succeeds and the effective execution UID is nonzero
+- **THEN** the command starts only after effective GID resolution and ownership preparation of the container copy both succeed
+
+#### Scenario: Root preparation bypass
+- **WHEN** the effective UID resolves to zero after successful copy, or the configuration explicitly supplies an applicable numeric UID-zero identity
+- **THEN** execution does not require GID resolution or ownership preparation
+- **AND** only the explicit numeric UID-zero form also bypasses UID resolution
+
+#### Scenario: Required preparation cannot complete
+- **WHEN** required identity resolution or ownership preparation fails, expires or is interrupted
+- **THEN** the configured command does not start
+
 #### Scenario: Container working directory
-- **WHEN** the snapshot destination is `/workspace` and the configured relative working directory is `subdir`
+- **WHEN** configured execution proceeds with snapshot destination `/workspace` and configured relative working directory `subdir`
 - **THEN** execution uses `/workspace/subdir`, not the host snapshot path; `.` uses `/workspace`
 
 #### Scenario: Missing execution prerequisite
@@ -904,7 +957,25 @@ Each run directory SHALL contain complete separate command streams in `stdout.tx
 - **THEN** the dispatcher drains both streams without pipe deadlock and reports any incomplete retention as unsuccessful
 
 ### Requirement: Infrastructure diagnostic summary
-`result.json` SHALL record inspect, mkdir, cp and cleanup operations in order: argv, timestamps, status/lifecycle failure and parse diagnostics. Stream summaries SHALL select the first 4096 source bytes and publish raw Base64 excerpts with observed/retained byte counts, truncation disclosure and terminal completeness. Adapters SHALL drain within operation budgets. Unavailable observations SHALL remain explicit.
+`result.json` SHALL record inspect, mkdir, cp, attempted execution UID and GID probes, attempted snapshot ownership preparation and cleanup operations in order: argv, timestamps, status/lifecycle failure and parse diagnostics. Stream summaries SHALL select the first 4096 source bytes and publish raw Base64 excerpts with observed/retained byte counts, truncation disclosure and terminal completeness. Adapters SHALL drain within operation budgets. Unavailable observations SHALL remain explicit.
+
+#### Scenario: Non-root preparation records
+- **WHEN** successful copy is followed by successful non-root ownership preparation
+- **THEN** `resolve-exec-uid`, `resolve-exec-gid` and `prepare-snapshot-ownership` appear exactly once in that order, after `cp` and before cleanup records
+- **AND** the configured command starts only after those operations succeed, retains its existing separate result, and is not recorded as an infrastructure operation
+
+#### Scenario: Named-root preparation records
+- **WHEN** a named execution identity is resolved to UID zero after successful copy
+- **THEN** the sole new infrastructure record is `resolve-exec-uid`, after `cp` and before cleanup
+
+#### Scenario: Numeric-root preparation bypass
+- **WHEN** a successful copy is followed by execution using an explicit numeric UID-zero identity without a probe
+- **THEN** none of the three preparation records appears
+
+#### Scenario: Preparation refuses before a later operation
+- **WHEN** copy is unsuccessful or preparation fails, expires or is interrupted before a later preparation helper is attempted
+- **THEN** only the attempted preparation operations are recorded in order; their actual observations, including an unavailable status for an attempted launch, are retained without adding unattempted preparation records or inventing success
+- **AND** the existing ownership-verification prefix when applicable and the cleanup observations retain their existing meanings and relative order
 
 #### Scenario: Infrastructure output exceeds summary limit
 - **WHEN** an infrastructure helper emits more than 4096 bytes on a stream

@@ -1466,6 +1466,45 @@ The stop/resume/fix/re-run protocol (planning tasks 11.14–11.18) is:
    changes or missing/stale evidence require affected-leg re-verification; stub
    success cannot replace host-only observations or unresolved cleanup.
 
+## Dedicated writable non-root snapshot acceptance
+
+This operator-only control is separate from `verify_host_acceptance.py`. Use
+`docker-dev` on `fua`, the approved `rootless` daemon/store and local
+`jigbox:latest`. Before measuring, verify and install the handed-off P2 wheel
+without rebuilding. Keep `p2-wheel-install.json` beside, not inside, its
+`deployment.*` directory and verify the reported digest and installed build-info
+against the handoff. Neither the live service nor its configuration is used.
+
+With `deployment` set to the absolute isolated installation path, prepare the
+approved TOMLs and their staged repositories without Docker:
+
+```sh
+base=${deployment%/*}/acceptance
+non_root_toml=$base/non-root/footman.toml
+root_toml=$base/named-root/footman.toml
+python3.14 scripts/verify_non_root_snapshot.py --prepare --deployment "$deployment" --non-root-config "$non_root_toml" --root-config "$root_toml"
+```
+
+Do not rerun preparation if those fixtures have already been generated. The
+runner only creates a fresh `acceptance/` directory; it never replaces existing
+TOMLs or prior results. Inspect the TOMLs before measuring. Both use the approved
+local image, `sleep infinity`, no mounts or extra privileges, and distinct
+host-side repositories, snapshot storage and result directories.
+
+```sh
+DOCKER_CONTEXT=rootless python3.14 scripts/verify_non_root_snapshot.py --deployment "$deployment" --non-root-config "$non_root_toml" --root-config "$root_toml"
+```
+
+The runner checks the daemon and image and requires the disposable helper gate
+(including the external sentinel and successful empty exact-ID listing) to
+pass before either MCP dispatch. It then checks `dev:dev` can modify and create
+files inside the copied `0700` directory and checks the named-root control
+separately. Capture the command, its complete output and actual exit status.
+The runner prints result paths, full IDs and command statuses and retains the
+preflight, absence queries and verification observations under `acceptance/`.
+A failed or incomplete check is not acceptance; do not retry over retained
+state. Run the separate host regression with its own provenance and results.
+
 ## Phase 11 host-runner RED contracts
 
 Register the Docker-free runner/build/inventory contracts before Phase-11 RED:

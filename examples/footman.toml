@@ -1,15 +1,26 @@
 # Operator-owned configuration, loaded once at startup; restart after edits.
 version = 1
+
 # Required IPv4 loopback listener port; changes apply on restart.
 port = 8765
-# Relative host paths resolve against THIS FILE's directory, never caller cwd.
+
+# Existing Git repository. Relative host paths resolve against this file's
+# directory, never the caller's working directory.
 repository = "repository"
+
+# Optional: when omitted, Footman manages a temporary snapshot root.
+# An explicit snapshot directory must not overlap the repository or results root.
 snapshot_directory = "snapshots"
-# Storage must be outside the repository and not overlap each other.
+
+# Results storage must not overlap the repository or snapshot root.
 # {utc_datetime} is recommended for repeat use, but collisions still fail.
 # Static results/once or results/{phase} are valid: existing destinations
 # make subsequent runs fail; no overwrite, renaming or automatic retry.
 # A {phase} placeholder requires a 3–20 character ASCII phase label.
+# All five result files are sensitive: command/startup output, raw infrastructure
+# excerpts and generated messages may contain credentials/environment secrets.
+# There is no content redaction; Base64 offers no secrecy. Restrict access and
+# manage retention yourself; plan disk space for complete command/startup logs.
 output_dir = "results/{phase}/{utc_datetime}"
 
 # Prepare the image yourself. It must supply the command, a long-running main
@@ -19,15 +30,14 @@ output_dir = "results/{phase}/{utc_datetime}"
 # Replace this illustrative full ID with your image ID; update/restart after rebuild.
 # Accepted: sha256: plus exactly 64 hex characters, or 12–64 unprefixed hex.
 image_id = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 # Exact prefix, optional --name=value options, then -- and sole {image_id}.
 # --name= has an empty value but is a nonempty argv element. No extra pull/detach.
 # Docker resolves the literal operand locally with --pull=never; no pull fallback.
 # Local hexadecimal-name tags can select another image; avoid conflicting names.
 # Observed image identity is diagnostic-only, not an equality gate.
-container_start_argv = [
-  "docker", "run", "--detach=true", "--pull=never", "--privileged=true", "--",
-  "{image_id}", "sleep", "infinity",
-]
+container_start_argv = ["docker", "run", "--detach=true", "--pull=never", "--privileged=true", "--", "{image_id}", "sleep", "infinity"]
+
 # /workspace/source requires an existing /workspace, with source absent.
 # The image or operator-controlled startup prepares the parent and readiness.
 # Image must provide mkdir supporting --. Footman runs mkdir without -p, then
@@ -40,24 +50,27 @@ container_start_argv = [
 # tree for a non-root user. Modes and link targets are unchanged; ancestor
 # traversal and permissions outside the destination remain operator-owned.
 container_snapshot_directory = "/workspace/source"
+
 # Relative, normalized inside the copied snapshot, not a host working path.
 working_directory = "."
-# Optional: user = 1000 and user = "1000" use the same Docker identity.
+
+# Optional (default "root"): 1000 and "1000" use the same Docker identity.
 # A group override is also allowed, e.g. user = "dev:builders".
 # 0 or "0" skips identity probes; the default "root" is resolved with id -u.
 # Privileged staged code is NOT a security sandbox.
 user = "root"
+
 # Every element of both argv arrays must be nonempty and NUL-free at startup.
 # Literal argv; no shell parsing, rewriting, implicit flags or phase selection.
 # Alternatives: ["./gradlew", "test"] or ["npm", "test"].
 command_argv = ["cargo", "test", "--locked"]
-# Finite numbers, 0 < timeout <= 86400; 0 < cleanup grace <= 300 (seconds).
+
+# Execution budget in seconds. Must be finite: 0 < timeout_seconds <= 86400.
 timeout_seconds = 3600
+
+# Cleanup budget in seconds. Must be finite: 0 < cleanup_grace_seconds <= 300.
 cleanup_grace_seconds = 10
+
 # Optional (default 300): maximum time waiting for the server-wide dispatch slot.
 # Budget the client result timeout for waiting plus execution, cleanup and publication.
 admission_timeout_seconds = 300
-# All five result files are sensitive: command/startup output, raw infrastructure
-# excerpts and generated messages may contain credentials/environment secrets.
-# There is no content redaction; Base64 offers no secrecy. Restrict access and
-# manage retention yourself; plan disk space for complete command/startup logs.

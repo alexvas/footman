@@ -9,7 +9,11 @@ import pytest
 
 from footman.process import StreamOutcome
 from tests.dispatcher_harness import read_bytes
-from tests.test_green_gate import assert_documented_suite, assert_registered_suite
+from tests.test_green_gate import (
+    DOCUMENTED_GATE_PATHS,
+    assert_documented_suite,
+    assert_registered_suite,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,7 +74,7 @@ def test_registered_suite():
             "tests/test_mcp_http.py",
         ),
     )
-    for name in ("docs/testing.md", "docs/python-checks.md", "README.md"):
+    for name in DOCUMENTED_GATE_PATHS:
         assert_documented_suite(read_bytes(ROOT / name).decode())
 
 

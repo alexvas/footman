@@ -189,8 +189,9 @@ Marker deselection in these complementary groups is not a skip or an exclusion
 from G: all three groups must succeed to establish complete passing coverage.
 Any nonzero status, including no tests collected, is unsuccessful verification.
 
-Document the exact three mandated group commands above once in each testing
-guide or README. Additional phase-suite commands may select narrower test
+Document the exact three mandated group commands above once in each of the
+maintenance guides (`docs/testing.md` and `docs/python-checks.md`). The README
+is a user guide. Additional phase-suite commands may select narrower test
 paths for RED/regression recording, but do not replace G. Every fenced pytest
 suite example must use `-n <N>` (an integer from 1 through 1024, or `auto`
 for G group 1) and

@@ -22,7 +22,11 @@ from tests import mcp_attribution_support as attribution
 from tests import mcp_provenance as p
 from tests import mcp_wheel_support as wheel
 from tests.python_check_fixtures import load_check_module
-from tests.test_green_gate import assert_documented_suite, assert_registered_suite
+from tests.test_green_gate import (
+    DOCUMENTED_GATE_PATHS,
+    assert_documented_suite,
+    assert_registered_suite,
+)
 from tests.test_python_check_lifecycle import scannable as scannable
 from tests.wheel_attribution_cases import CASES
 
@@ -785,9 +789,7 @@ def test_acceptance_descriptor_driver_rejects_invalid_requests(tmp_path, field):
     assert not observation.exists()
 
 
-@pytest.mark.parametrize(
-    "relative", ["docs/testing.md", "docs/python-checks.md", "README.md"]
-)
+@pytest.mark.parametrize("relative", DOCUMENTED_GATE_PATHS)
 def test_host_registration_preserves_documented_development_commands(relative):
     assert_documented_suite(p.read(h.ROOT / relative).decode())
 

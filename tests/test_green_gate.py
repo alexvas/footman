@@ -77,7 +77,7 @@ def test_local_plan_preserves_every_required_command():
     assert gate.COMMANDS == EXPECTED_COMMANDS
 
 
-DOCUMENTED_GATE_PATHS = ("docs/testing.md", "docs/python-checks.md", "README.md")
+DOCUMENTED_GATE_PATHS = ("docs/testing.md", "docs/python-checks.md")
 
 
 def assert_documented_suite(text):

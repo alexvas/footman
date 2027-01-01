@@ -6,7 +6,7 @@ Docker container, without giving the MCP client access to Docker. It runs as
 
 ## Run your tests
 
-1. **Prepare the host and image.** On the host, install Git, Docker and Python
+1. **Prepare the host and image.** _On the host_, install Git, Docker and Python
    3.14 with `venv` and pip. Use an account that can access the Docker daemon.
    Prepare a local image containing your test tools and any required
    dependencies. The container must stay running while Footman executes the
@@ -15,8 +15,8 @@ Docker container, without giving the MCP client access to Docker. It runs as
    `footman.toml` in the Footman checkout. Set `repository` to the Git checkout
    you want to test, `image_id` to your local image ID, and `command_argv` to the
    command and its arguments. Set `container_snapshot_directory` to an absolute
-   path inside the container whose parent exists and whose final directory does
-   not. Set `output_dir` to a location on the host outside the repository. Relative
+   path _inside the container_ whose parent exists and whose final directory does
+   not. Set `output_dir` to a location _on the host_ outside the repository. Relative
    host paths are resolved from the TOML file's directory. See the
    [configuration reference](docs/configuration.md) for the remaining settings.
 
@@ -36,7 +36,7 @@ Docker container, without giving the MCP client access to Docker. It runs as
      command_argv = ["mvn", "test", "-Dgroups=integration"]
      ```
 
-3. **Start the service.** From the Footman checkout, run:
+3. **Start the MCP service.** From the Footman checkout _on the host_, run:
 
    ```sh
    deployment=$(./scripts/deploy-footman) &&
@@ -72,8 +72,8 @@ Docker container, without giving the MCP client access to Docker. It runs as
 
 ## Read the result
 
-The MCP response reports the outcome and available paths to the files on the
-host. Open the report at `resultPath` and use the logs to investigate failures.
+The MCP response reports the outcome and available paths to the files _on the
+host_. Open the report at `resultPath` and use the logs to investigate failures.
 The files are stored in the run directory created from `output_dir`; existing
 run directories are not overwritten. `succeeded` means the command exited with
 code `0` and the run completed successfully, including result retention and

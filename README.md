@@ -1,85 +1,48 @@
+**Русский** | [ English ](README.en.md) | [ 中文 ](README.zh.md)
+
 # Footman
 
-Footman runs tests or other configured commands as a privileged user inside a
-Docker container, without giving the MCP client access to Docker. It runs as
-`root` inside the container by default; set `user` to run as a different user.
+Footman запускает тесты или другие настроенные команды от имени привилегированного пользователя внутри контейнера Docker, не предоставляя клиенту MCP доступ к Docker. По умолчанию команды выполняются от имени `root` внутри контейнера. Чтобы выбрать другого пользователя, задайте `user`.
 
-## Run your tests
+## Запуск тестов
 
-1. **Prepare the host and image.** _On the host_, install Git, Docker and Python
-   3.14 with `venv` and pip. Use an account that can access the Docker daemon.
-   Prepare a local image containing your test tools and any required
-   dependencies. The container must stay running while Footman executes the
-   command. Footman does not build or pull the image for you.
-2. **Configure Footman.** Copy [the example](examples/footman.toml) to
-   `footman.toml` in the Footman checkout. Set `repository` to the Git checkout
-   you want to test, `image_id` to your local image ID, and `command_argv` to the
-   command and its arguments. Set `container_snapshot_directory` to an absolute
-   path _inside the container_ whose parent exists and whose final directory does
-   not. Set `output_dir` to a location _on the host_ outside the repository. Relative
-   host paths are resolved from the TOML file's directory. See the
-   [configuration reference](docs/configuration.md) for the remaining settings.
+1. **Подготовьте хост и образ.** _На хосте_ установите Git, Docker и Python 3.14 с `venv` и pip. Используйте учётную запись с доступом к демону Docker. Подготовьте локальный образ с инструментами для тестирования и всеми необходимыми зависимостями. Контейнер должен оставаться запущенным, пока Footman выполняет команду. Footman не собирает и не загружает образ за вас.
+2. **Настройте Footman.** Скопируйте [пример конфигурации](examples/footman.toml) в файл `footman.toml` в локальной копии репозитория Footman. В `repository` укажите локальную копию Git-репозитория, которую хотите протестировать, в `image_id` — идентификатор локального образа, а в `command_argv` — команду и её аргументы. В `container_snapshot_directory` укажите абсолютный путь _внутри контейнера_: родительский каталог должен существовать, а каталог по указанному пути — нет. В `output_dir` укажите путь _на хосте_ вне репозитория. Относительные пути на хосте вычисляются от каталога, в котором находится TOML-файл. Остальные параметры описаны в [справочнике по конфигурации](docs/configuration.md).
 
-   Choose one `command_argv` for your project:
+   Выберите один вариант `command_argv` для своего проекта:
 
-   - **Python / pytest:** Run tests marked with `@pytest.mark.integration`:
+   - **Python / pytest:** запустить тесты с меткой `@pytest.mark.integration`:
      ```toml
      command_argv = ["python", "-m", "pytest", "-m", "integration"]
      ```
-   - **Rust / Cargo:** Run only the `integration` test target defined in
-     `tests/integration.rs`:
+   - **Rust / Cargo:** запустить только тестовую цель `integration`, определённую в `tests/integration.rs`:
      ```toml
      command_argv = ["cargo", "test", "--test", "integration"]
      ```
-   - **JUnit 5 / Maven Surefire:** Run tests marked with `@Tag("integration")`:
+   - **JUnit 5 / Maven Surefire:** запустить тесты с меткой `@Tag("integration")`:
      ```toml
      command_argv = ["mvn", "test", "-Dgroups=integration"]
      ```
 
-3. **Start the MCP service.** From the Footman checkout _on the host_, run:
+3. **Запустите сервис MCP.** В каталоге локальной копии Footman _на хосте_ выполните:
 
    ```sh
    deployment=$(./scripts/deploy-footman) &&
      ./scripts/start-footman "$deployment" "$PWD/footman.toml"
    ```
 
-   The service runs in the foreground and listens on `127.0.0.1` at the port in
-   the TOML. Stop it with Ctrl+C and restart it to apply configuration changes.
-4. **Request a run.** In the repository you want to test, stage the changes
-   with `git add`. Connect your client to `/mcp` over Streamable HTTP and call
-   `run_privileged_command`. With the example port, a client on the host uses
-   `http://127.0.0.1:8765/mcp`. For Pi in a guest, follow the
-   [MCP client setup](docs/mcp.md) to connect over your trusted guest-to-host
-   route. The client cannot override the command or user. The example's
-   `output_dir` contains `{phase}`, so call the tool with `{"phase": "test"}`.
+   Сервис работает на переднем плане и слушает `127.0.0.1` на порту, заданном в TOML-файле. Чтобы применить изменения конфигурации, остановите его сочетанием Ctrl+C и запустите снова.
+4. **Запросите запуск.** В репозитории, который хотите протестировать, добавьте изменения в индекс командой `git add`. Подключите клиент к `/mcp` по протоколу Streamable HTTP и вызовите `run_privileged_command`. Для порта из примера клиент на хосте использует адрес `http://127.0.0.1:8765/mcp`. Если Pi работает в гостевой системе, следуйте [инструкции по настройке клиента MCP](docs/mcp.md), чтобы подключиться к хосту по доверенному сетевому маршруту. Клиент не может переопределить команду или пользователя. В примере `output_dir` содержит `{phase}`, поэтому вызовите инструмент с параметром `{"phase": "test"}`.
 
-## What happens during a run
+## Что происходит при запуске
 
-1. **Capture the snapshot.** Footman exports the Git index of the configured
-   `repository`. Staged changes are included; unstaged changes and untracked
-   files are not. You do not need to commit before running tests.
-2. **Copy the snapshot.** Footman starts a fresh container from the configured
-   image and copies the snapshot to `container_snapshot_directory`. The command
-   works on a copy, not on the host checkout.
-3. **Run the command.** Footman runs `command_argv` as the configured `user`,
-   in `working_directory` relative to the copied snapshot. Use `.` to run from
-   the snapshot root.
-4. **Save the result.** Footman captures the command's standard output and error
-   in `stdout.txt` and `stderr.txt`. Container startup output goes to
-   `startup-stdout.txt` and `startup-stderr.txt`. Footman attempts to remove the
-   container and clean up the temporary snapshot, then records the run outcome,
-   command exit code (if observed), and cleanup status in `result.json`.
+1. **Создание снимка.** Footman экспортирует индекс Git репозитория, указанного в `repository`. В снимок попадают изменения, добавленные в индекс; неиндексированные изменения и неотслеживаемые файлы не попадают. Перед запуском тестов не обязательно создавать коммит.
+2. **Копирование снимка.** Footman запускает новый контейнер из указанного образа и копирует снимок в `container_snapshot_directory`. Команда работает с копией, а не с репозиторием на хосте.
+3. **Выполнение команды.** Footman выполняет `command_argv` от имени пользователя `user` в каталоге `working_directory`, который задаётся относительно скопированного снимка. Чтобы выполнить команду из корня снимка, укажите `.`.
+4. **Сохранение результата.** Footman записывает стандартный вывод и поток ошибок команды в `stdout.txt` и `stderr.txt`. Вывод при запуске контейнера записывается в `startup-stdout.txt` и `startup-stderr.txt`. Footman пытается удалить контейнер и временный снимок, затем записывает в `result.json` итог запуска, код завершения команды (если его удалось получить) и статус очистки.
 
-## Read the result
+## Просмотр результата
 
-The MCP response reports the outcome and available paths to the files _on the
-host_. Open the report at `resultPath` and use the logs to investigate failures.
-The files are stored in the run directory created from `output_dir`; existing
-run directories are not overwritten. `succeeded` means the command exited with
-code `0` and the run completed successfully, including result retention and
-cleanup. Footman does not interpret test output or count tests. See
-[retained results](docs/results.md) for failure outcomes and incomplete runs.
+Ответ MCP содержит итог запуска и доступные пути к файлам _на хосте_. Откройте отчёт по пути `resultPath` и изучите журналы, чтобы выяснить причину сбоя. Файлы сохраняются в отдельном каталоге запуска, созданном на основе `output_dir`; существующие каталоги запусков не перезаписываются. Статус `succeeded` означает, что команда завершилась с кодом `0` и запуск завершился успешно, включая сохранение результатов и очистку. Footman не анализирует вывод тестов и не подсчитывает их. Сведения о сбоях и незавершённых запусках см. в [документации по сохранённым результатам](docs/results.md).
 
-Run only code you trust: a privileged container is not a security sandbox.
-Keep the unauthenticated MCP endpoint inside your trusted environment and
-restrict access to result files, which may contain secrets.
+Запускайте только код, которому доверяете: привилегированный контейнер не является безопасной песочницей. Не открывайте доступ к MCP без аутентификации за пределами доверенной среды и ограничьте доступ к файлам результатов — в них могут быть секретные данные.
